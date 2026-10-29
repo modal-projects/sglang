@@ -69,5 +69,46 @@ class TestRawChecksumWithoutCuda(CustomTestCase):
                 )
 
 
+class TestStateChecksumWithoutCuda(CustomTestCase):
+    def test_state_checksum_hashes_params_buffers_and_attributes(self) -> None:
+        model = nn.Linear(4, 4)
+        model.register_buffer("running_mean", torch.ones(4))
+        model.register_buffer("rotary_emb_cos_sin_cache", torch.ones(4))
+        model.kernel_scales = torch.arange(16, dtype=torch.uint8)
+        model.derived = (torch.ones(4), "not a tensor")
+        skipped = torch.zeros(4)
+        skipped._skip_weight_check = True
+        model.skipped_state = skipped
+
+        with published_topology():
+            checker = WeightChecker(get_model=lambda: model)
+            first = checker.handle(action="state_checksum", role="target")
+            names = set(first["checksums"])
+            self.assertTrue(
+                {"weight", "bias", "running_mean", "kernel_scales", "derived.0"}
+                <= names
+            )
+            self.assertNotIn("rotary_emb_cos_sin_cache", names)
+            self.assertNotIn("skipped_state", names)
+
+            model.kernel_scales[3] ^= 1
+            second = checker.handle(action="state_checksum", role="target")
+            self.assertNotEqual(
+                first["checksums"]["kernel_scales"],
+                second["checksums"]["kernel_scales"],
+            )
+            self.assertNotEqual(
+                first["per_gpu_checksum"], second["per_gpu_checksum"]
+            )
+
+            model.bias.data[0] = 0.0
+            pos_zero = checker.handle(action="state_checksum", role="target")
+            model.bias.data[0] = -0.0
+            neg_zero = checker.handle(action="state_checksum", role="target")
+            self.assertNotEqual(
+                pos_zero["checksums"]["bias"], neg_zero["checksums"]["bias"]
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

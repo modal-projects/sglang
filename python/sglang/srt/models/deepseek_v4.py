@@ -5015,6 +5015,10 @@ _QUARK_CKPT_TO_SGLANG_MAPPER = WeightsMapper(
     orig_to_new_substr={".attn.": ".self_attn.", ".ffn.": ".mlp."},
     orig_to_new_suffix={".w1": ".gate_proj", ".w2": ".down_proj", ".w3": ".up_proj"},
 )
+# A ModelOpt NVFP4 ignore list names the same checkpoint modules, the LM head as `head`.
+_MODELOPT_NVFP4_CKPT_TO_SGLANG_MAPPER = _QUARK_CKPT_TO_SGLANG_MAPPER | WeightsMapper(
+    orig_to_new_prefix={"head": "lm_head"}
+)
 
 
 def _is_quark_checkpoint(config: DeepSeekV4Config) -> bool:
@@ -5037,6 +5041,15 @@ def _v41_vision_a2a_supported() -> bool:
     return backend.is_none() or (_is_cuda and backend.is_megamoe())
 
 
+def _is_modelopt_nvfp4_checkpoint(config: DeepSeekV4Config) -> bool:
+    quantization_config = getattr(config, "quantization_config", None) or {}
+    # ModelConfig rewrites the checkpoint's "modelopt" to the method it resolves.
+    return (
+        quantization_config.get("quant_method") in ("modelopt", "modelopt_fp4")
+        and quantization_config.get("quant_algo") == "NVFP4"
+    )
+
+
 class DeepseekV4ForCausalLM(
     nn.Module, LanguageModelInputPreparation, CPBoundedTailLogits
 ):
@@ -5048,6 +5061,8 @@ class DeepseekV4ForCausalLM(
             return _QUARK_CKPT_TO_SGLANG_MAPPER
         if _is_mxfp_checkpoint(config):
             return _DeepSeekV4QuantTargetMapper()
+        if _is_modelopt_nvfp4_checkpoint(config):
+            return _MODELOPT_NVFP4_CKPT_TO_SGLANG_MAPPER
         return None
 
     def __init__(

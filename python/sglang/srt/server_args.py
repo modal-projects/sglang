@@ -384,6 +384,7 @@ class ServerArgs:
         "DeepseekV4ForCausalLM",
         "Gemma4ForConditionalGeneration",
         "MuseGlimmerForConditionalGeneration",
+        "MuseSparkForConditionalGeneration",
         "Cosmos3ForConditionalGeneration",
         "Cosmos3EdgeForConditionalGeneration",
         "Gemma4ForConditionalGeneration",

@@ -260,6 +260,7 @@ class BaseTpWorker(ABC):
         return PrepareLoRAAdapterReqOutput(
             prepared=all_prepared,
             message=" | ".join(dict.fromkeys(r.message for r in replies if r.message)),
+            unsupported=any(reply.unsupported for reply in replies),
             prepare_id=recv_req.prepare_id,
         )
 

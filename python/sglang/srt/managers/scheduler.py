@@ -6934,6 +6934,7 @@ class Scheduler(
             return PrepareLoRAAdapterReqOutput(
                 prepared=False,
                 message=unsupported,
+                unsupported=True,
                 prepare_id=recv_req.prepare_id,
             )
         if recv_req.prepare_id in self.pending_lora_prepares:

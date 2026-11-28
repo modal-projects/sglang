@@ -1,6 +1,5 @@
 """Exercise the installed SGLang loading patch without allocating a model."""
 
-import os
 import sys
 import tempfile
 import threading
@@ -103,6 +102,7 @@ def test_expert_local_loading_and_collective_async_install():
             ),
         )
         scheduler = Scheduler.__new__(Scheduler)
+        scheduler.server_args = SimpleNamespace(enable_async_lora_disk_loading=True)
         scheduler.tp_worker = SimpleNamespace(
             model_runner=SimpleNamespace(lora_manager=manager),
             unload_lora_adapter=lambda req: None,
@@ -117,10 +117,7 @@ def test_expert_local_loading_and_collective_async_install():
         request = LoadLoRAAdapterReqInput(
             lora_name="test", lora_path="unused", lora_id="id"
         )
-        with (
-            patch.dict(os.environ, {"SPINDLE_GLM_ASYNC_LORA_LOADING": "1"}),
-            get_parallel().override(pp_size=1, attn_dp_enabled=False),
-        ):
+        with get_parallel().override(pp_size=1, attn_dp_enabled=False):
             try:
                 assert scheduler.load_lora_adapter(request) is None
                 assert entered.wait(5)

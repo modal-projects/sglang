@@ -2789,11 +2789,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             return
 
         async with self.is_pause_cond:
-            self.is_pause = True
-            if obj.mode != "abort":
-                await self._async_dispatch_to_scheduler(obj)
-            else:
-                await self._abort_all_until_unlocked()
+            await self._pause_generation_locked(obj)
+
+    async def _pause_generation_locked(self, obj: PauseGenerationReqInput):
+        self.is_pause = True
+        if obj.mode != "abort":
+            await self._async_dispatch_to_scheduler(obj)
+        else:
+            await self._abort_all_until_unlocked()
 
     async def _abort_all_until_unlocked(self):
         # we are using the model_update_lock to check if there is still on-going requests.
@@ -2811,9 +2814,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             return
 
         async with self.is_pause_cond:
-            self.is_pause = False
-            await self._async_dispatch_to_scheduler(obj)
-            self.is_pause_cond.notify_all()
+            await self._continue_generation_locked(obj)
+
+    async def _continue_generation_locked(self, obj: ContinueGenerationReqInput):
+        self.is_pause = False
+        await self._async_dispatch_to_scheduler(obj)
+        self.is_pause_cond.notify_all()
 
     async def _pause_continue_through_router(
         self, obj: Union[PauseGenerationReqInput, ContinueGenerationReqInput]

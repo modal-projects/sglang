@@ -15,10 +15,13 @@
 # Integrates "S-LoRA: Serving Thousands of Concurrent LoRA Adapters"
 # and "Punica: Multi-Tenant LoRA Serving"
 
+import hashlib
 import logging
 import re
-from typing import Dict, Iterable, List, Optional, Sequence
+import weakref
+from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Union
 
+import msgspec
 import torch
 
 from sglang.srt.configs.load_config import LoadConfig
@@ -35,7 +38,16 @@ from sglang.srt.lora.backend.lora_registry import get_backend_from_name
 from sglang.srt.lora.layers import BaseLayerWithLoRA, FusedMoEWithLoRA, get_lora_layer
 from sglang.srt.lora.lora import LoRAAdapter
 from sglang.srt.lora.lora_config import LoRAConfig
+from sglang.srt.lora.lora_prepare_process import LoRAPrepareClient
 from sglang.srt.lora.lora_registry import LoRARef
+from sglang.srt.lora.lora_slot_weights import (
+    AdapterFileTensor,
+    LoRASlotPlacement,
+    LoRASlotWeights,
+    SlotPlacementTracer,
+    adapter_files,
+    slot_placement_key,
+)
 from sglang.srt.lora.mem_pool import LoRAMemoryPool
 from sglang.srt.lora.utils import (
     _KNOWN_LORA_TARGET_MODULES,
@@ -50,7 +62,7 @@ from sglang.srt.lora.utils import (
     replace_submodule,
     warn_if_adapter_targets_embeddings,
 )
-from sglang.srt.managers.io_struct import LoRAUpdateOutput
+from sglang.srt.managers.io_struct import LoRAUpdateOutput, PrepareLoRAAdapterReqOutput
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.loader import DefaultModelLoader
 from sglang.srt.runtime_context import (
@@ -70,6 +82,17 @@ from sglang.srt.utils import get_available_gpu_memory
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 
 logger = logging.getLogger(__name__)
+
+
+class _PreparedLoRA(msgspec.Struct):
+    prepare_id: str
+    # Filled in as the prepare advances; reply stays None until it is done.
+    config: Optional[LoRAConfig] = None
+    placement_key: Optional[tuple] = None
+    tracing: Optional[Iterator[Optional[LoRASlotPlacement]]] = None
+    placement: Optional[LoRASlotPlacement] = None
+    weights: Optional[LoRASlotWeights] = None
+    reply: Optional[PrepareLoRAAdapterReqOutput] = None
 
 
 class LoRAManager:
@@ -135,6 +158,8 @@ class LoRAManager:
         self.lora_use_virtual_experts: bool = get_lora().lora_use_virtual_experts
         self.lora_strict_loading: bool = get_lora().lora_strict_loading
         self.lora_no_cpu_backup: bool = get_lora().lora_no_cpu_backup
+        self._prepare_client: Optional[LoRAPrepareClient] = None
+        self._prepared: Optional[_PreparedLoRA] = None
         self.speculative_algorithm: Optional[str] = get_spec().speculative_algorithm
 
         # LoRA backend for running sgemm kernels
@@ -294,6 +319,276 @@ class LoRAManager:
             f"avail mem={get_available_gpu_memory(self.device.type, self.device.index):.2f} GB"
         )
         return result
+
+    def _trace_step(self, prepared: _PreparedLoRA) -> None:
+        try:
+            placement = next(prepared.tracing)
+        except ValueError:
+            # Every adapter of this signature would fail the same way.
+            logger.warning(
+                "Adapters of this LoRA signature have no slot placement; they load "
+                "through /load_lora_adapter.",
+                exc_info=True,
+            )
+            placement = self._slot_placements[prepared.placement_key] = None
+        else:
+            if placement is None:
+                return
+            self._slot_placements[prepared.placement_key] = placement
+            logger.info(
+                f"Traced the LoRA slot placement of a rank-{prepared.config.r} adapter: "
+                f"{len(placement.copies)} copies into {len(placement.regions)} "
+                f"buffers, {placement.numel * placement.dtype.itemsize / 2**20:.1f} MiB "
+                "per adapter."
+            )
+        prepared.tracing = None
+        self._read_prepared(prepared, placement)
+
+    def _trace_slot_placement(
+        self, config: LoRAConfig, tensors: List[AdapterFileTensor]
+    ) -> Iterator[Optional[LoRASlotPlacement]]:
+        """Traced install: None after each layer, then the placement."""
+        tracer = SlotPlacementTracer(tensors, self.memory_pool.num_layer)
+        embedding_layer_names = ()
+        for layer_id in tracer.layer_ids:
+            adapter = LoRAAdapter(
+                SlotPlacementTracer.UID,
+                config,
+                self.base_hf_config,
+                self.load_config,
+                self.lora_backend,
+                base_model=self.base_model,
+            )
+            adapter.initialize_weights_from_tensors(tracer.placeholders(layer_id))
+            adapter.scaling = SlotPlacementTracer.SCALING
+            if layer_id is None:
+                embedding_layer_names = tuple(adapter.embedding_layers)
+            with self.memory_pool.tracing_writes() as writes:
+                self.memory_pool.load_lora_weight_to_buffer(
+                    SlotPlacementTracer.UID,
+                    0,
+                    adapter,
+                    self.lora_modules,
+                    self.embed_tokens_module,
+                    self.lm_head_module,
+                )
+            tracer.add(writes, layer_id)
+            yield None
+        yield tracer.placement(self.memory_pool.dtype, embedding_layer_names)
+
+    def prepin_prepare_buffer(self, node_address: str, local_ranks: int = 1) -> None:
+        """Pre-pins the node prepare buffer at startup so serving never stalls on cudaHostRegister."""
+        if (
+            self.lora_no_cpu_backup
+            or self.device.type != "cuda"
+            or getattr(self, "memory_pool", None) is None
+        ):
+            return
+        slot_bytes = self.memory_pool.slot_nbytes()
+        if slot_bytes <= 0:
+            return
+        # Hold two node-wide versions (resident + incoming), bounded by 15% of available host RAM.
+        avail = _available_host_ram_bytes()
+        cap = int(avail * 0.15) if avail > 0 else (8 << 30)
+        budget = min(2 * slot_bytes * max(1, local_ranks), cap)
+        if budget <= 0:
+            return
+        try:
+            if self._prepare_client is None:
+                self._prepare_client = LoRAPrepareClient(node_address)
+            self._prepare_client.prepin(budget)
+            logger.info(
+                "Pre-pinned %.1f MiB LoRA node prepare buffer at startup.",
+                budget / (1 << 20),
+            )
+        except Exception:
+            logger.warning(
+                "LoRA node prepare buffer pre-pinning failed; falling back to lazy pinning.",
+                exc_info=True,
+            )
+
+    def prepare_lora_adapter(
+        self, lora_ref: LoRARef, prepare_id: str, node_address: str
+    ) -> None:
+        """Start reading the adapter in the prepare process; see poll_prepare."""
+        assert self._prepared is None or self._prepared.reply is not None, (
+            "a LoRA prepare is still running"
+        )
+        self._prepared = prepared = _PreparedLoRA(prepare_id)
+        # The adapter's CPU copy is its regions in the node buffer, pinned for CUDA.
+        if self.lora_no_cpu_backup or self.device.type != "cuda":
+            prepared.reply = PrepareLoRAAdapterReqOutput(
+                prepared=False,
+                message="no CPU copy, or no CUDA to pin the node buffer for",
+            )
+            return
+        uid = lora_ref.lora_id
+        try:
+            config = LoRAConfig(
+                lora_ref.lora_path, base_vocab_size=self.base_hf_config.vocab_size
+            )
+            self.validate_new_adapter(
+                config,
+                lora_ref,
+                is_update=uid in self.loras,
+                old_ref=self.lora_refs.get(uid),
+            )
+            files = adapter_files(lora_ref.lora_path, self.load_config)
+            if files is None:
+                prepared.reply = PrepareLoRAAdapterReqOutput(
+                    prepared=False,
+                    message="not memory-mapped safetensors files",
+                    unsupported=True,
+                )
+                return
+            if self._prepare_client is None:
+                self._prepare_client = LoRAPrepareClient(node_address)
+            self._prepare_client.list_tensors(prepare_id, files)
+        except Exception as e:
+            prepared.reply = PrepareLoRAAdapterReqOutput(prepared=False, message=str(e))
+            return
+        prepared.config = config
+
+    def poll_prepare(self, prepare_id: str) -> Optional[PrepareLoRAAdapterReqOutput]:
+        """This rank's outcome of prepare `prepare_id` once it is done, else None."""
+        prepared = self._prepared
+        if prepared is None or prepared.prepare_id != prepare_id:
+            return PrepareLoRAAdapterReqOutput(
+                prepared=False, message=f"LoRA prepare {prepare_id} is not held"
+            )
+        if prepared.reply is not None:
+            return prepared.reply
+        if prepared.tracing is not None:
+            try:
+                self._trace_step(prepared)
+            except Exception as e:
+                self._not_prepared(prepared, f"{type(e).__name__}: {e}")
+            return prepared.reply
+        result = self._prepare_client.poll()
+        if result is None:
+            return None
+        try:
+            if "error" in result:
+                self._not_prepared(prepared, result["error"])
+            elif prepared.placement_key is None:
+                self._place_prepared(prepared, result["digest"])
+            elif prepared.placement is None:
+                tensors = [
+                    AdapterFileTensor(name, file, tuple(shape))
+                    for name, file, shape in result["tensors"]
+                ]
+                prepared.tracing = self._trace_slot_placement(prepared.config, tensors)
+                self._trace_step(prepared)
+            else:
+                placement = prepared.placement
+                itemsize = placement.dtype.itemsize
+                views = self._prepare_client.region_views(
+                    result, [r.numel * itemsize for r in placement.regions]
+                )
+                weights = LoRASlotWeights(
+                    prepared.config,
+                    placement,
+                    [view.view(placement.dtype) for view in views],
+                )
+                # Released with the weights; at exit the process reaps this rank.
+                weakref.finalize(
+                    weights, self._prepare_client.release, prepared.prepare_id
+                ).atexit = False
+                prepared.weights = weights
+                prepared.reply = PrepareLoRAAdapterReqOutput(prepared=True)
+        except Exception as e:
+            self._not_prepared(prepared, f"{type(e).__name__}: {e}")
+        return prepared.reply
+
+    def _place_prepared(self, prepared: _PreparedLoRA, digest: Optional[str]) -> None:
+        if digest is None:
+            self._not_prepared(
+                prepared,
+                "its files hold tensors other than uniquely named floats; use "
+                "/load_lora_adapter",
+            )
+            return
+        prepared.placement_key = slot_placement_key(prepared.config, digest)
+        if prepared.placement_key in self._slot_placements:
+            self._read_prepared(prepared, self._slot_placements[prepared.placement_key])
+        else:
+            self._prepare_client.request_tensors(prepared.prepare_id)
+
+    def _read_prepared(
+        self, prepared: _PreparedLoRA, placement: Optional[LoRASlotPlacement]
+    ) -> None:
+        if placement is None:
+            self._not_prepared(
+                prepared,
+                "its install has no slot placement (logged when traced); use "
+                "/load_lora_adapter",
+            )
+            return
+        config = prepared.config
+        layout = self._slot_layouts.get(prepared.placement_key)
+        if layout is None:
+            layout = self._slot_layouts[prepared.placement_key] = (
+                hashlib.sha256(repr(prepared.placement_key).encode()).hexdigest(),
+                (
+                    [(r.offset, r.numel) for r in placement.regions],
+                    [tuple(c) for c in placement.copies],
+                ),
+            )
+        self._prepare_client.read(
+            prepared.prepare_id,
+            *layout,
+            placement.dtype,
+            config.lora_alpha / config.r,
+        )
+        prepared.placement = placement
+
+    @staticmethod
+    def _not_prepared(prepared: _PreparedLoRA, message: str) -> None:
+        prepared.reply = PrepareLoRAAdapterReqOutput(prepared=False, message=message)
+
+    def prepared_outcome(self, prepare_id: str) -> PrepareLoRAAdapterReqOutput:
+        """What prepare `prepare_id` left on this rank, without advancing it."""
+        prepared = self._prepared
+        if prepared is None or prepared.prepare_id != prepare_id:
+            return PrepareLoRAAdapterReqOutput(
+                prepared=False, message=f"LoRA prepare {prepare_id} is not held"
+            )
+        return prepared.reply or PrepareLoRAAdapterReqOutput(
+            prepared=False, message=f"LoRA prepare {prepare_id} is still running"
+        )
+
+    def discard_prepared_lora_adapter(self, prepare_id: str) -> None:
+        """Drop what prepare `prepare_id` holds, unless it still runs."""
+        prepared = self._prepared
+        if prepared is not None and prepared.prepare_id == prepare_id:
+            if prepared.reply is not None:
+                self._prepared = None
+
+    def apply_prepared_lora_adapter(
+        self, lora_ref: LoRARef, upsert: bool
+    ) -> LoRAUpdateOutput:
+        """Serve the prepared adapter; a resident one is rewritten in its slot."""
+        new_lora, self._prepared = self._prepared.weights, None
+        uid = lora_ref.lora_id
+        is_update = upsert and uid in self.loras
+        assert is_update or uid not in self.loras, (
+            f"LoRA adapter with ID {uid} is already loaded. This should have been verified before request is sent to the backend."
+        )
+        warn_if_adapter_targets_embeddings(
+            lora_name=lora_ref.lora_name,
+            embedding_layer_names=new_lora.placement.embedding_layer_names,
+            speculative_algorithm=self.speculative_algorithm,
+        )
+        if is_update and uid in self.memory_pool.uid_to_buffer_id:
+            failure = self._rewrite_resident_slot(
+                lora_ref, new_lora, self.configs[uid], self.loras[uid]
+            )
+            if failure is not None:
+                return failure
+        self._commit_lora_adapter(
+            lora_ref, new_lora.config, new_lora, is_update, self.lora_refs.get(uid)
+        )
+        return self.create_lora_update_result(success=True)
 
     def _load_lora_adapter(self, lora_ref: LoRARef) -> LoRAUpdateOutput:
         """
@@ -801,7 +1096,7 @@ class LoRAManager:
         self.configs: Dict[str, LoRAConfig] = {}
 
         # LoRA adapter weights cached in CPU memory, indexed by LoRA ID.
-        self.loras: Dict[str, LoRAAdapter] = {}
+        self.loras: Dict[str, Union[LoRAAdapter, LoRASlotWeights]] = {}
 
         # Mapping from LoRA ID to LoRARef object.
         self.lora_refs: Dict[str, LoRARef] = {}
@@ -1181,50 +1476,78 @@ class LoRAManager:
             and getattr(self, "memory_pool", None) is not None
             and uid in self.memory_pool.uid_to_buffer_id
         ):
-            buffer_id = self.memory_pool.uid_to_buffer_id[uid]
+            failure = self._rewrite_resident_slot(
+                lora_ref, new_lora, old_config, old_lora
+            )
+            if failure is not None:
+                return failure
+
+        self._commit_lora_adapter(lora_ref, new_config, new_lora, is_update, old_ref)
+        return self.create_lora_update_result(success=True)
+
+    def _rewrite_resident_slot(
+        self,
+        lora_ref: LoRARef,
+        new_lora: Union[LoRAAdapter, LoRASlotWeights],
+        old_config: LoRAConfig,
+        old_lora: Union[LoRAAdapter, LoRASlotWeights],
+    ) -> Optional[LoRAUpdateOutput]:
+        """Rewrite a resident slot; on failure restore it and return the error."""
+        uid = lora_ref.lora_id
+        buffer_id = self.memory_pool.uid_to_buffer_id[uid]
+        try:
+            # The served buffer slot is rewritten in place. Wait for
+            # already-launched kernels first: under overlap scheduling /
+            # CUDA-graph replay a forward pass can still be executing on
+            # another stream, and it must not read a half-rewritten slot.
+            if self.device.type == "cuda":
+                torch.cuda.synchronize(self.device)
+            self.memory_pool.load_lora_weight_to_buffer(
+                uid,
+                buffer_id,
+                new_lora,
+                self.lora_modules,
+                self.embed_tokens_module,
+                self.lm_head_module,
+            )
+            self._notify_lora_slots_updated({buffer_id})
+        except Exception as e:
+            # Roll back so the adapter keeps serving its previous weights
+            # instead of a torn half-old/half-new buffer.
+            self.configs[uid] = old_config
+            self.loras[uid] = old_lora
             try:
-                # The served buffer slot is rewritten in place. Wait for
-                # already-launched kernels first: under overlap scheduling /
-                # CUDA-graph replay a forward pass can still be executing on
-                # another stream, and it must not read a half-rewritten slot.
-                if self.device.type == "cuda":
-                    torch.cuda.synchronize(self.device)
                 self.memory_pool.load_lora_weight_to_buffer(
                     uid,
                     buffer_id,
-                    new_lora,
+                    old_lora,
                     self.lora_modules,
                     self.embed_tokens_module,
                     self.lm_head_module,
                 )
                 self._notify_lora_slots_updated({buffer_id})
-            except Exception as e:
-                # Roll back so the adapter keeps serving its previous weights
-                # instead of a torn half-old/half-new buffer.
-                self.configs[uid] = old_config
-                self.loras[uid] = old_lora
-                try:
-                    self.memory_pool.load_lora_weight_to_buffer(
-                        uid,
-                        buffer_id,
-                        old_lora,
-                        self.lora_modules,
-                        self.embed_tokens_module,
-                        self.lm_head_module,
-                    )
-                    self._notify_lora_slots_updated({buffer_id})
-                except Exception:
-                    self.memory_pool.invalid_uids.add(uid)
-                    logger.exception(
-                        f"Failed to restore previous weights for LoRA adapter "
-                        f"{lora_ref.lora_name} (buffer slot {buffer_id}) after a "
-                        "failed upsert; the served buffer may be corrupted."
-                    )
-                return self.create_lora_update_result(
-                    success=False,
-                    error_message=str(e),
+            except Exception:
+                self.memory_pool.invalid_uids.add(uid)
+                logger.exception(
+                    f"Failed to restore previous weights for LoRA adapter "
+                    f"{lora_ref.lora_name} (buffer slot {buffer_id}) after a "
+                    "failed upsert; the served buffer may be corrupted."
                 )
+            return self.create_lora_update_result(
+                success=False,
+                error_message=str(e),
+            )
+        return None
 
+    def _commit_lora_adapter(
+        self,
+        lora_ref: LoRARef,
+        new_config: LoRAConfig,
+        new_lora: Union[LoRAAdapter, LoRASlotWeights],
+        is_update: bool,
+        old_ref: Optional[LoRARef],
+    ) -> None:
+        uid = lora_ref.lora_id
         self.configs[uid] = new_config
         self.loras[uid] = new_lora
         self.lora_refs[uid] = lora_ref
@@ -1235,10 +1558,11 @@ class LoRAManager:
         if getattr(self, "memory_pool", None) is not None:
             self.memory_pool.invalid_uids.discard(uid)
 
-        return self.create_lora_update_result(success=True)
-
     def init_memory_pool(self):
         """(Re)initialize the LoRA memory pool based on the current configurations."""
+        # Placements describe this pool's slots, keyed by adapter signature.
+        self._slot_placements: Dict[tuple, Optional[LoRASlotPlacement]] = {}
+        self._slot_layouts: Dict[tuple, tuple] = {}
         self.memory_pool = LoRAMemoryPool(
             base_hf_config=self.base_hf_config,
             max_loras_per_batch=self.max_loras_per_batch,
@@ -1525,3 +1849,37 @@ def init_lora_cuda_graph_moe_buffers(
                 f"(max_tokens={max_tokens}, max_loras={max_loras})"
             )
             break
+
+
+def _available_host_ram_bytes() -> int:
+    """Returns container-aware available host RAM in bytes, or 0 if unavailable."""
+    bounds: list[int] = []
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    bounds.append(int(line.split()[1]) * 1024)
+                    break
+    except OSError:
+        pass
+    # Respect cgroup v2 or v1 memory limits so containerized servers never over-pin host RAM.
+    for limit_path, usage_path in (
+        ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
+        (
+            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+            "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+        ),
+    ):
+        try:
+            raw_limit = open(limit_path, "r", encoding="utf-8").read().strip()
+            if raw_limit == "max":
+                continue
+            limit = int(raw_limit)
+            if limit <= 0 or limit >= (1 << 60):
+                continue
+            usage = int(open(usage_path, "r", encoding="utf-8").read().strip())
+            bounds.append(max(0, limit - usage))
+            break
+        except (OSError, ValueError):
+            continue
+    return min(bounds) if bounds else 0

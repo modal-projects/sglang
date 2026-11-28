@@ -75,6 +75,7 @@
   "/stop_profile": "admin_force",
   "/tokenize": "normal",
   "/unload_lora_adapter": "admin_force",
+  "/update_lora_adapter": "admin_force",
   "/update_weight_version": "admin_force",
   "/update_weights_from_disk": "admin_force",
   "/update_weights_from_distributed": "admin_force",

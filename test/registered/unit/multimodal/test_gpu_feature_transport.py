@@ -722,6 +722,7 @@ class TestSchedulerMmTransportBoundary(CustomTestCase):
         scheduler.flush_wrapper = SimpleNamespace(
             check_pending=MagicMock(return_value=False)
         )
+        scheduler.pending_lora_prepare = None
         scheduler.external_corpus_manager = None
 
     @staticmethod

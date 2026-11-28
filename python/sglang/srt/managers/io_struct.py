@@ -2907,6 +2907,35 @@ class LoadLoRAAdapterReqInput(BaseReq, kw_only=True):
         )
 
 
+class UpdateLoRAAdapterReqInput(BaseReq, kw_only=True):
+    lora_name: str
+    lora_path: str
+    pinned: bool = False
+    # "in_place": running requests go on with the new weights and their KV; "retract":
+    # they are retracted and the cache flushed. A paused engine only switches.
+    pause_mode: Literal["in_place", "retract"] = "in_place"
+    # Optional: update weight version along with the adapter
+    weight_version: Optional[str] = None
+
+
+class PrepareLoRAAdapterReqInput(BaseReq, kw_only=True):
+    load: LoadLoRAAdapterReqInput
+    prepare_id: str
+
+
+class PrepareLoRAAdapterReqOutput(BaseReq, kw_only=True):
+    prepared: bool
+    message: str = ""
+    # The server cannot prepare any adapter: its layout or its config.
+    unsupported: bool = False
+
+
+class ApplyLoRAAdapterReqInput(BaseReq, kw_only=True):
+    load: LoadLoRAAdapterReqInput
+    prepare_id: str
+    weight_version: Optional[str] = None
+
+
 class UnloadLoRAAdapterReqInput(BaseReq, kw_only=True):
     # The name of lora module to unload.
     lora_name: str
@@ -2958,6 +2987,7 @@ class LoRAUpdateOutput(BaseReq, kw_only=True):
     loaded_adapters: Optional[Dict[str, Union[str, LoRARef]]] = None
     # acks a defer_publish registration; the trainer fails closed without it
     pending: bool = False
+    timings: Optional[Dict[str, float]] = None
 
 
 LoadLoRAAdapterReqOutput = UnloadLoRAAdapterReqOutput = RegisterLoRAAdapterReqOutput = (

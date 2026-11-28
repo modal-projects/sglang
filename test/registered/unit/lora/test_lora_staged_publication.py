@@ -263,6 +263,11 @@ class TestRequestCarriedBackfill(unittest.IsolatedAsyncioTestCase):
             return SimpleNamespace(success=True, error_message="")
 
         self.tm.load_lora_adapter = AsyncMock(side_effect=load)
+        self.tm.prepare_lora_adapter_communicator = AsyncMock(
+            return_value=[
+                SimpleNamespace(prepared=False, message="stub", unsupported=True)
+            ]
+        )
 
     async def test_backfill_path_admits_an_unknown_version(self):
         obj = GenerateReqInput(

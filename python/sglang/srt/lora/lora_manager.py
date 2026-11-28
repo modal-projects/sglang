@@ -420,6 +420,7 @@ class LoRAManager:
             prepared.reply = PrepareLoRAAdapterReqOutput(
                 prepared=False,
                 message="no CPU copy, or no CUDA to pin the node buffer for",
+                unsupported=True,
             )
             return
         uid = lora_ref.lora_id

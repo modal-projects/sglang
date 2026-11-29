@@ -1011,6 +1011,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Per-adapter lock and concurrency bound for off-lock LoRA prepares.
         self._lora_name_locks: Dict[str, list] = {}
         self._lora_prepare_semaphore = asyncio.Semaphore(_MAX_CONCURRENT_LORA_PREPARES)
+        # Refcount of adapters with a queued or active op on lora_update_lock;
+        # non-resident catalog re-points skip the lock unless their own name is in flight.
+        self._lora_ops_in_flight: Dict[str, int] = {}
         # A cache for mapping the lora_name for LoRA adapters that have been loaded at any
         # point to their latest LoRARef objects, so that they can be
         # dynamically loaded if needed for inference

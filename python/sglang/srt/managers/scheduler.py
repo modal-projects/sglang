@@ -3008,6 +3008,7 @@ class Scheduler(
             enable_hicache_storage=lambda: (
                 self.enable_hicache_storage or self.enable_lmcache
             ),
+            weight_version_of=self.weight_version_of,
             rust_server=self.rust_server,
             uocr_runtime=self.uocr_runtime,
         )
@@ -3021,7 +3022,7 @@ class Scheduler(
             output_streamer=self.output_streamer,
             request_retirer=self.request_retirer,
             send_abort=lambda req, finished_reason: self.send_abort_output(
-                make_abort_req(req, finished_reason=finished_reason), req
+                self._make_abort_req(req, finished_reason=finished_reason), req
             ),
         )
 
@@ -3049,6 +3050,7 @@ class Scheduler(
             uocr_runtime=self.uocr_runtime,
             send_abort_output=self.send_abort_output,
             stream_output=self.output_streamer.stream_output,
+            weight_version_of=self.weight_version_of,
         )
 
     def maybe_init_decode_offload_manager(self) -> None:
@@ -6560,17 +6562,53 @@ class Scheduler(
         self.record_weight_version_change(new_version=recv_req.new_version)
         return UpdateWeightVersionReqOutput()
 
-    def record_weight_version_change(self, new_version: Optional[str]) -> None:
-        if new_version is None or new_version == get_serving().weight_version:
+    def record_weight_version_change(
+        self, new_version: Optional[str], lora_id: Optional[str] = None
+    ) -> None:
+        if new_version is None:
             return
 
-        old_version = get_serving().weight_version
-        get_context().override("scheduler.weight_version", weight_version=new_version)
+        old_version = self.weight_version_of(lora_id)
+        if lora_id is None:
+            get_context().override(
+                "scheduler.weight_version", weight_version=new_version
+            )
+        else:
+            self._lora_weight_versions()[lora_id] = new_version
+        if new_version == old_version:
+            return
 
         live_reqs = [req for reqs in self.request_lists().values() for req in reqs]
-        num_recorded = record_weight_version_events(live_reqs, old_version=old_version)
+        if lora_id is not None:
+            affected = [req for req in live_reqs if req.lora_id == lora_id]
+        else:
+            # A request on an adapter with a version of its own reports that version.
+            adapter_versions = self._lora_weight_versions()
+            affected = [req for req in live_reqs if req.lora_id not in adapter_versions]
+        num_recorded = record_weight_version_events(affected, old_version=old_version)
         logger.info(
-            f"Weight version changed. {old_version=} {new_version=} {num_recorded=}"
+            f"Weight version changed. {lora_id=} {old_version=} {new_version=} "
+            f"{num_recorded=}"
+        )
+
+    def weight_version_of(self, lora_id: Optional[str]) -> str:
+        engine = get_serving().weight_version
+        if lora_id is None:
+            return engine
+        return self._lora_weight_versions().get(lora_id, engine)
+
+    def _lora_weight_versions(self) -> Dict[str, str]:
+        if not self.enable_lora:
+            return {}
+        return self.tp_worker.model_runner.lora_manager.weight_versions
+
+    def _make_abort_req(
+        self, req: Req, finished_reason: Optional[FinishReasonDict] = None
+    ) -> AbortReq:
+        return make_abort_req(
+            req,
+            finished_reason=finished_reason,
+            current_version=self.weight_version_of(req.lora_id),
         )
 
     def collect_inflight_reqs(self) -> Set[Req]:
@@ -6905,6 +6943,9 @@ class Scheduler(
             self.kv_event_lora_names.register(
                 lora_id=recv_req.lora_id, lora_name=recv_req.lora_name
             )
+            self.record_weight_version_change(
+                new_version=recv_req.weight_version, lora_id=recv_req.lora_id
+            )
         return result
 
     def maybe_prepin_lora_prepare_buffer(self) -> None:
@@ -6977,8 +7018,8 @@ class Scheduler(
             self.kv_event_lora_names.register(
                 lora_id=recv_req.load.lora_id, lora_name=recv_req.load.lora_name
             )
-            self.weight_updater.record_weight_version_after_update(
-                recv_req.weight_version
+            self.record_weight_version_change(
+                new_version=recv_req.load.weight_version, lora_id=recv_req.load.lora_id
             )
         return result
 
@@ -7355,7 +7396,6 @@ def run_scheduler_process(
                 close_custom_all_reduce()
                 # Last: anything above may still need a working communicator.
                 abort_distributed_environment()
-
     # SubprocessWatchdog treats exit code 0 as a clean shutdown, so a crash must not exit 0.
     if hit_exception:
         sys.exit(1)

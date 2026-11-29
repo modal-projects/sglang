@@ -898,6 +898,10 @@ async def model_info():
             _global_state.tokenizer_manager.server_args,
         ),
     }
+    if get_lora().enable_lora:
+        result["lora_weight_versions"] = (
+            _global_state.tokenizer_manager.lora_weight_versions_by_name()
+        )
     return msgspec_to_builtins(result)
 
 

@@ -554,14 +554,21 @@ def compute_num_reserved_tokens() -> int:
 
 
 def make_abort_req(
-    req: Req, finished_reason: Optional[FinishReasonDict] = None
+    req: Req,
+    finished_reason: Optional[FinishReasonDict] = None,
+    *,
+    current_version: Optional[str] = None,
 ) -> AbortReq:
     return AbortReq(
         rid=req.rid,
         finished_reason=finished_reason,
         weight_versions=compute_weight_version_spans(
             req.weight_version_events,
-            current_version=get_serving().weight_version,
+            current_version=(
+                get_serving().weight_version
+                if current_version is None
+                else current_version
+            ),
             num_output_tokens=len(req.output_ids),
         ),
         prefill_weight_versions=req.prefill_weight_versions,

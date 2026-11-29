@@ -88,6 +88,10 @@ def _scheduler_decode_latency(time_stats: SchedulerReqTimeStats) -> Optional[flo
     return None
 
 
+def _default_weight_version_of(_lora_id: Optional[str]) -> str:
+    return get_serving().weight_version
+
+
 @dataclass(kw_only=True, slots=True)
 class SchedulerOutputStreamer:
     has_additional_customized_info: ClassVar[bool] = False
@@ -100,6 +104,7 @@ class SchedulerOutputStreamer:
     disaggregation_mode: DisaggregationMode
     skip_tokenizer_init: InitVar[bool]
     enable_hicache_storage: Callable[[], bool]
+    weight_version_of: Callable[[Optional[str]], str] = _default_weight_version_of
     # When SGLANG_RUST_SERVER is on, generation output is pushed to the embedded
     # Rust egress ring via `rust_server.push_generation` instead of the zmq
     # detokenizer. None otherwise. (Rust-specific state lives in RustServer.)
@@ -306,7 +311,7 @@ class SchedulerOutputStreamer:
                 self.is_request_level_customized_info_key
             ),
             output_sink=self.output_sink,
-            current_weight_version=get_serving().weight_version,
+            weight_version_of=self.weight_version_of,
             uocr_runtime=self.uocr_runtime,
             cached_tokens_split=(
                 [] if self._rust_frames_split_cached_tokens() else None
@@ -478,7 +483,7 @@ class _GenerationStreamAccumulator:
     default_force_stream_interval: int
     build_request_stats: Callable[[Req], RequestOutputStats]
     is_request_level_customized_info_key: Callable[[str], bool]
-    current_weight_version: Optional[str]
+    weight_version_of: Callable[[Optional[str]], str]
     rids: list = field(default_factory=list)
     output_reqs: list[Req] = field(default_factory=list)
     # By row, the http_worker_ipc the row carries, else None; see BatchTokenIDOutput.
@@ -710,7 +715,9 @@ class _GenerationStreamAccumulator:
             self.weight_versions.append(
                 compute_weight_version_spans(
                     req.weight_version_events,
-                    current_version=self.current_weight_version,
+                    current_version=self.weight_version_of(
+                        getattr(req, "lora_id", None)
+                    ),
                     num_output_tokens=len(output_ids_),
                 )
             )

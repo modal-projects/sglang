@@ -2897,6 +2897,8 @@ class LoadLoRAAdapterReqInput(BaseReq, kw_only=True):
     # The caller coordinates generation and KV/prefix-cache invalidation around
     # the swap; same-name path updates currently require PP=1.
     upsert: bool = False
+    # The version of the adapter's weights, reported on the tokens it produces.
+    weight_version: Optional[str] = None
 
     def to_ref(self) -> LoRARef:
         return LoRARef(
@@ -2933,7 +2935,6 @@ class PrepareLoRAAdapterReqOutput(BaseReq, kw_only=True):
 class ApplyLoRAAdapterReqInput(BaseReq, kw_only=True):
     load: LoadLoRAAdapterReqInput
     prepare_id: str
-    weight_version: Optional[str] = None
 
 
 class UnloadLoRAAdapterReqInput(BaseReq, kw_only=True):

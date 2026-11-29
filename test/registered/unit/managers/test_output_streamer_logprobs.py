@@ -102,7 +102,7 @@ def _make_accumulator(
         build_request_stats=lambda req: _REQUEST_STATS,
         output_sink=output_sink,
         is_request_level_customized_info_key=lambda key: False,
-        current_weight_version=None,
+        weight_version_of=lambda lora_id: None,
     )
 
 

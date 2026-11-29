@@ -141,12 +141,38 @@ def _dequantize_k_cache_fast_kernel(
         tl.store(dst_ptr, data, mask=mask)
 
 
+# Cap temporary BF16 workspace per dequant_selected chunk (~576 MiB at dim=576).
+DEQUANT_SELECTED_MAX_ROWS = 256 * 2048
+
+
+def dequant_selected_chunk_size(
+    num_tokens: int,
+    topk: int,
+    max_rows: int | None = None,
+) -> int:
+    """Query rows per chunk so dequant_selected stays within max_rows BF16 rows."""
+    budget = DEQUANT_SELECTED_MAX_ROWS if max_rows is None else max_rows
+    if num_tokens <= 0 or topk <= 0 or num_tokens * topk <= budget:
+        return num_tokens
+    chunk_rows = max(1, budget // topk)
+    if chunk_rows >= 4:
+        # Keep chunk boundaries aligned with triton_sparse_mla union groups (2 or 4).
+        chunk_rows -= chunk_rows % 4
+    return chunk_rows
+
+
 def dequant_selected(
     kv_cache: torch.Tensor, slots: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Gather packed FP8 rows by physical slot and remap top-k indices to those rows."""
-    valid = slots >= 0
-    rows = dequantize_k_cache_paged_dsa(kv_cache, slots.clamp_min(0).reshape(-1))
+    dim_quant = kv_cache.shape[-1]
+    num_physical_rows = kv_cache.numel() // dim_quant
+    if num_physical_rows == 0:
+        rows = dequantize_k_cache_paged_dsa(kv_cache, slots.new_empty(0))
+        return rows, torch.full_like(slots, -1)
+    valid = (slots >= 0) & (slots < num_physical_rows)
+    safe_slots = torch.where(valid, slots, 0).reshape(-1)
+    rows = dequantize_k_cache_paged_dsa(kv_cache, safe_slots)
     local = torch.arange(slots.numel(), dtype=slots.dtype, device=slots.device)
     return rows, torch.where(valid, local.view_as(slots), -1)
 

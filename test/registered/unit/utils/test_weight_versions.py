@@ -26,6 +26,7 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 class _ReqStub(FakeReq):
     def __init__(self, output_len: int):
+        self.lora_id = None
         self.output_ids = [0] * output_len
         self.weight_version_events = []
         self.prefill_weight_versions = None
@@ -298,6 +299,7 @@ class _ContextStub:
 class TestSchedulerRecordWeightVersionChange(CustomTestCase):
     def _scheduler(self, version, running=(), waiting=(), chunked=None):
         scheduler = Scheduler.__new__(Scheduler)
+        scheduler.enable_lora = False
         empty_request_lists(scheduler)
         move(running, scheduler.running_reqs)
         scheduler.waiting_queue = list(waiting)
@@ -423,17 +425,25 @@ class TestSpanlessAbortPaths(CustomTestCase):
         )
         sent = []
         scheduler = Scheduler.__new__(Scheduler)
+        scheduler.enable_lora = False
         scheduler.enable_priority_scheduling = False
         scheduler.abort_on_priority_when_disabled = True
         scheduler.send_abort_output = lambda obj, req_arg: sent.append(obj)
         scheduler.tree_cache = scheduler.beam_coordinator = MagicMock()
         scheduler.output_streamer = MagicMock()
         scheduler.hisparse_coordinator = None
+        scheduler.uocr_runtime = None
         scheduler.init_request_retirer()
 
-        with patch(
-            "sglang.srt.managers.utils.get_serving",
-            return_value=SimpleNamespace(weight_version="v1"),
+        with (
+            patch(
+                "sglang.srt.managers.scheduler.get_serving",
+                return_value=SimpleNamespace(weight_version="v1"),
+            ),
+            patch(
+                "sglang.srt.managers.utils.get_serving",
+                return_value=SimpleNamespace(weight_version="v1"),
+            ),
         ):
             accepted = Scheduler._set_or_validate_priority(scheduler, req)
 

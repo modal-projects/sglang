@@ -52,6 +52,7 @@ class RequestRetirer:
         sampling_params_pool: SamplingParamsPool,
         send_abort_output: Callable[[AbortReq, Req], None],
         stream_output: Callable[..., None],
+        weight_version_of: Optional[Callable[[Optional[str]], str]] = None,
     ):
         self.tree_cache = tree_cache
         self.beam_coordinator = beam_coordinator
@@ -62,6 +63,12 @@ class RequestRetirer:
         self.stream_output = stream_output
         # Called once per ended request; gamma-Ada records its latency.
         self.release_observer: Optional[Callable[[Req], None]] = None
+        self.weight_version_of = weight_version_of
+
+    def _current_version(self, req: Req) -> Optional[str]:
+        if self.weight_version_of is None:
+            return None
+        return self.weight_version_of(req.lora_id)
 
     def abort(
         self,
@@ -79,7 +86,12 @@ class RequestRetirer:
         if req.finished_reason is None:
             req.finish_outside_step(reason or FINISH_ABORT())
         self.send_abort_output(
-            make_abort_req(req, finished_reason=finished_reason), req
+            make_abort_req(
+                req,
+                finished_reason=finished_reason,
+                current_version=self._current_version(req),
+            ),
+            req,
         )
         self.release(req, checkpoint=checkpoint)
 
@@ -178,7 +190,12 @@ class RequestRetirer:
         self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
         self.beam_coordinator.retire_group(req)
         self.send_abort_output(
-            make_abort_req(req, finished_reason=reason.to_json()), req
+            make_abort_req(
+                req,
+                finished_reason=reason.to_json(),
+                current_version=self._current_version(req),
+            ),
+            req,
         )
 
     def abandon(self, req: Req, error: Exception) -> None:

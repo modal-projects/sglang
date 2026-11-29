@@ -141,6 +141,16 @@ def _dequantize_k_cache_fast_kernel(
         tl.store(dst_ptr, data, mask=mask)
 
 
+def dequant_selected(
+    kv_cache: torch.Tensor, slots: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gather packed FP8 rows by physical slot and remap top-k indices to those rows."""
+    valid = slots >= 0
+    rows = dequantize_k_cache_paged_dsa(kv_cache, slots.clamp_min(0).reshape(-1))
+    local = torch.arange(slots.numel(), dtype=slots.dtype, device=slots.device)
+    return rows, torch.where(valid, local.view_as(slots), -1)
+
+
 def dequantize_k_cache_paged_dsa(
     quant_k_cache: torch.Tensor,
     page_table_1_flattened: torch.Tensor,
@@ -169,6 +179,9 @@ def dequantize_k_cache_paged_dsa(
         dtype=torch.bfloat16,
         device=quant_k_cache.device,
     )
+
+    if num_tokens == 0:
+        return output
 
     num_blocks_per_token = num_tiles + triton.cdiv(dim_rope, group_size)
 

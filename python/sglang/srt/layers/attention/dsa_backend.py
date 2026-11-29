@@ -28,6 +28,7 @@ from sglang.srt.runtime_context import (
 logger = logging.getLogger(__name__)
 from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
     concat_cast_kv_fp8_pad,
+    dequant_selected,
     dequantize_k_cache_paged_dsa,
     gather_cast_kv_fp8_pad_paged,
     gather_dequant_requant_fp8_paged_dsa,
@@ -2449,6 +2450,8 @@ class DeepseekSparseAttnBackend(
                     )
                 else:
                     kv_cache = _cat([k, k_rope], dim=-1)
+            elif self.dsa_kv_cache_store_fp8:
+                kv_cache, page_table_1 = dequant_selected(kv_cache, page_table_1)
 
             if q_rope is not None:
                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)
@@ -2637,6 +2640,8 @@ class DeepseekSparseAttnBackend(
             )
 
         if dsa_impl == "flashmla_sparse":
+            if self.dsa_kv_cache_store_fp8:
+                kv_cache, page_table_1 = dequant_selected(kv_cache, page_table_1)
             if q_rope is not None:
                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)
             return self._forward_flashmla_sparse(

@@ -1005,6 +1005,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Please note that, unlike `model_update_lock`, this does not block inference, allowing
         # LoRA updates and inference to overlap.
         self.lora_update_lock = asyncio.Lock()
+        # Refcount of adapters with a queued or active op on lora_update_lock;
+        # non-resident catalog re-points skip the lock unless their own name is in flight.
+        self._lora_ops_in_flight: Dict[str, int] = {}
         # A cache for mapping the lora_name for LoRA adapters that have been loaded at any
         # point to their latest LoRARef objects, so that they can be
         # dynamically loaded if needed for inference

@@ -18,7 +18,7 @@ negative, which hangs it just the same (it waits for exactly zero). Covers:
 import asyncio
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
@@ -180,6 +180,10 @@ class TestUnloadRefCacheCleanup(CustomTestCase):
         tm.server_args.enable_lora = True
         tm.server_args.dp_size = 1
         tm.lora_update_lock = asyncio.Lock()
+        tm.pending_lora_unloads = {}
+        tm._pending_lora_publications = {}
+        tm.lora_registry = MagicMock()
+        tm.lora_registry.get_lora_id = AsyncMock(return_value="id-a")
         tm._unload_lora_adapter_locked = AsyncMock(
             return_value=SimpleNamespace(success=success)
         )
@@ -188,12 +192,22 @@ class TestUnloadRefCacheCleanup(CustomTestCase):
 
     def test_explicit_unload_drops_ref_cache_entry(self):
         tm = self._make_unload_tm(success=True)
-        asyncio.run(tm.unload_lora_adapter(UnloadLoRAAdapterReqInput(lora_name="a")))
+        with patch.multiple(
+            "sglang.srt.managers.tokenizer_control_mixin",
+            get_lora=lambda: SimpleNamespace(enable_lora=True),
+            get_parallel=lambda: SimpleNamespace(dp_size=1),
+        ):
+            asyncio.run(tm.unload_lora_adapter(UnloadLoRAAdapterReqInput(lora_name="a")))
         self.assertNotIn("a", tm.lora_ref_cache)
 
     def test_failed_unload_keeps_ref_cache_entry(self):
         tm = self._make_unload_tm(success=False)
-        asyncio.run(tm.unload_lora_adapter(UnloadLoRAAdapterReqInput(lora_name="a")))
+        with patch.multiple(
+            "sglang.srt.managers.tokenizer_control_mixin",
+            get_lora=lambda: SimpleNamespace(enable_lora=True),
+            get_parallel=lambda: SimpleNamespace(dp_size=1),
+        ):
+            asyncio.run(tm.unload_lora_adapter(UnloadLoRAAdapterReqInput(lora_name="a")))
         self.assertIn("a", tm.lora_ref_cache)
 
     def test_locked_helper_alone_keeps_ref_cache_entry(self):
@@ -202,6 +216,7 @@ class TestUnloadRefCacheCleanup(CustomTestCase):
         # reload-catalog entry or it can never be implicitly reloaded.
         tm = TokenizerManager.__new__(TokenizerManager)
         tm.lora_update_lock = asyncio.Lock()
+        tm.pending_lora_unloads = {}
         tm.lora_registry = MagicMock()
         tm.lora_registry.unregister = AsyncMock(return_value="id-a")
         tm.lora_registry.wait_for_unload = AsyncMock()

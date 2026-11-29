@@ -868,6 +868,24 @@ class TestPreparedRecord(CustomTestCase):
             self.assertTrue(reply.unsupported)
             self.assertTrue(reply.message)
 
+    def test_not_prepared_without_mmap_marks_unsupported(self):
+        manager = self._manager()
+        manager.base_hf_config = SimpleNamespace(vocab_size=32000)
+        manager.loras = {}
+        manager.lora_refs = {}
+        manager.load_config = SimpleNamespace(load_format="auto")
+        ref = LoRARef(lora_name="a", lora_path="/v2")
+        with (
+            patch("sglang.srt.lora.lora_manager.LoRAConfig", return_value=SimpleNamespace()),
+            patch.object(LoRAManager, "validate_new_adapter"),
+            patch("sglang.srt.lora.lora_manager.adapter_files", return_value=None),
+        ):
+            manager.prepare_lora_adapter(ref, "p1", "/tmp/node.sock")
+        reply = manager.poll_prepare("p1")
+        self.assertFalse(reply.prepared)
+        self.assertTrue(reply.unsupported)
+        self.assertIn("not memory-mapped", reply.message)
+
     def test_another_prepare_is_not_held(self):
         manager = self._manager()
         manager._prepared = _PreparedLoRA(

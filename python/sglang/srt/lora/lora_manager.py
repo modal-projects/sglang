@@ -441,7 +441,9 @@ class LoRAManager:
             files = adapter_files(lora_ref.lora_path, self.load_config)
             if files is None:
                 prepared.reply = PrepareLoRAAdapterReqOutput(
-                    prepared=False, message="not memory-mapped safetensors files"
+                    prepared=False,
+                    message="not memory-mapped safetensors files",
+                    unsupported=True,
                 )
                 return
             if self._prepare_client is None:

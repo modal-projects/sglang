@@ -184,6 +184,48 @@ def _to_2d_context_lens(seqlens_32: torch.Tensor, batch_size: int) -> torch.Tens
     return seqlens_32.contiguous().view(-1, 1)
 
 
+def _trtllm_sparse_mla_in_row_chunks(
+    *,
+    query: torch.Tensor,
+    block_tables: torch.Tensor,
+    seq_lens: torch.Tensor,
+    attention_kwargs: dict,
+) -> torch.Tensor:
+    """trtllm-gen sparse MLA in calls of at most ``SPARSE_MLA_MAX_ROWS_PER_LAUNCH``
+    rows; one launch past the grid limit fails without raising."""
+    import flashinfer.decode
+
+    from sglang.srt.layers.attention.dsa.dsa_dcp import SPARSE_MLA_MAX_ROWS_PER_LAUNCH
+
+    rows, _, heads, _ = query.shape
+    step = SPARSE_MLA_MAX_ROWS_PER_LAUNCH
+    if rows <= step:
+        return flashinfer.decode.trtllm_batch_decode_with_kv_cache_mla(
+            query=query,
+            block_tables=block_tables,
+            seq_lens=seq_lens,
+            **attention_kwargs,
+        )
+    kwargs = dict(attention_kwargs, enable_pdl=False)
+    top_k_lens = kwargs.pop("sparse_mla_top_k_lens", None)
+    out = query.new_empty(
+        (rows, 1, heads, attention_kwargs["kv_lora_rank"]), dtype=torch.bfloat16
+    )
+    for start in range(0, rows, step):
+        end = min(start + step, rows)
+        flashinfer.decode.trtllm_batch_decode_with_kv_cache_mla(
+            query=query[start:end],
+            block_tables=block_tables[start:end],
+            seq_lens=seq_lens[start:end],
+            sparse_mla_top_k_lens=(
+                None if top_k_lens is None else top_k_lens[start:end]
+            ),
+            out=out[start:end],
+            **kwargs,
+        )
+    return out
+
+
 def _trim_trtllm_decode_dp_padding(
     q_all: torch.Tensor,
     topk_indices: Optional[torch.Tensor],
@@ -3817,8 +3859,6 @@ class DeepseekSparseAttnBackend(
         is_prefill: bool = False,
     ) -> torch.Tensor:
         """Forward using TRT-LLM sparse MLA kernel."""
-        import flashinfer.decode
-
         metadata = self.forward_metadata
 
         # The BF16 no-RoPE path passes a zero-width q_rope tensor.
@@ -4002,11 +4042,11 @@ class DeepseekSparseAttnBackend(
                 )
             return _restore_trtllm_decode_dp_padding(out, num_decode_padding_rows), lse
 
-        out = flashinfer.decode.trtllm_batch_decode_with_kv_cache_mla(
+        out = _trtllm_sparse_mla_in_row_chunks(
             query=q,
             block_tables=block_tables,
             seq_lens=seq_lens,
-            **attention_kwargs,
+            attention_kwargs=attention_kwargs,
         )
 
         return _restore_trtllm_decode_dp_padding(out, num_decode_padding_rows)

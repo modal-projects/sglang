@@ -2528,6 +2528,84 @@ class ServingChatTestCase(CustomTestCase):
 
         self.assertIsNone(processed.tool_call_constraint)
 
+    def test_glm47_grammar_uses_resolved_template_thinking(self):
+        from itertools import product
+
+        from sglang.srt.entrypoints.openai.serving_chat import (
+            _template_thinking_enabled,
+        )
+
+        self.template_manager.chat_template_name = None
+        self.template_manager.jinja_template_content_format = "string"
+        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
+        self.chat.tool_call_parser = "glm47"
+        named = ToolChoice(function=ToolChoiceFuncName(name="probe"))
+        template_cases = (
+            (ReasoningToggleConfig(special_case="always"), (True, True, True, True)),
+            (
+                ReasoningToggleConfig(
+                    toggle_param="enable_thinking", default_enabled=True
+                ),
+                (False, True, True, True),
+            ),
+            (
+                ReasoningToggleConfig(
+                    toggle_param="enable_thinking", default_enabled=False
+                ),
+                (False, True, False, False),
+            ),
+            (None, (False, True, True, True)),
+        )
+        template_kwargs = (
+            {"enable_thinking": False},
+            {"enable_thinking": True},
+            {"enable_thinking": None},
+            {},
+        )
+        for (config, expected), toggle, choice in product(
+            template_cases,
+            range(4),
+            ("auto", "required", named),
+        ):
+            with self.subTest(config=config, toggle=toggle, choice=choice):
+                self.template_manager.reasoning_config = config
+                tool = Tool(
+                    function=Function(
+                        name="probe",
+                        parameters={
+                            "type": "object",
+                            "properties": {},
+                            "additionalProperties": False,
+                        },
+                        strict=False,
+                    )
+                )
+                request = ChatCompletionRequest(
+                    model="x",
+                    messages=[{"role": "user", "content": "Call probe."}],
+                    tools=[tool],
+                    tool_choice=choice,
+                    chat_template_kwargs=template_kwargs[toggle],
+                )
+                enabled = expected[toggle]
+                if config is not None:
+                    self.assertEqual(
+                        _template_thinking_enabled(request, config), enabled
+                    )
+                with patch(
+                    "sglang.srt.entrypoints.openai.serving_chat.FunctionCallParser"
+                ) as parser_cls:
+                    parser_cls.return_value.get_structure_constraint.return_value = (
+                        "full_assistant_ebnf",
+                        'root ::= ""',
+                    )
+                    self.chat._process_messages(request, is_multimodal=False)
+                parser_cls.return_value.get_structure_constraint.assert_called_once_with(
+                    request.tool_choice,
+                    parallel_tool_calls=request.parallel_tool_calls,
+                    thinking_mode=enabled,
+                )
+
     def test_jinja_tool_schema_fallback_to_flat_function(self):
         """Fallback to function-only schema when template rejects OpenAI wrapper."""
         self.template_manager.chat_template_name = None

@@ -312,11 +312,13 @@ class SWAKVPool(BaseSWAKVPool):
         )
 
     def get_index_k_with_scale_buffer(self, layer_id: int) -> torch.Tensor:
+        self._wait_for_layer(layer_id)
         layer_id_pool, is_swa_layer = self.layers_mapping[layer_id]
         assert not is_swa_layer
         return self.full_kv_pool.get_index_k_with_scale_buffer(layer_id_pool)
 
     def get_index_k_scale_buffer(self, layer_id: int, *args, **kwargs):
+        self._wait_for_layer(layer_id)
         layer_id_pool, is_swa_layer = self.layers_mapping[layer_id]
         assert not is_swa_layer
         return self.full_kv_pool.get_index_k_scale_buffer(

@@ -11,6 +11,9 @@ from sglang.kernels.ops.attention.dsa.transform_index import (
 from sglang.kernels.ops.attention.fixup_zero_kv import fixup_zero_kv_rows
 
 TRTLLM_MAX_BATCH_ROWS = 65535
+# trtllm-gen sparse MLA launches with the row count in a 16-bit grid dimension
+# (at most 65535): one launch of 65536 rows fails silently without raising.
+SPARSE_MLA_MAX_ROWS_PER_LAUNCH = 32768
 # FlashInfer carves heads * rows * 256 float2 softmax slots out of the workspace per call;
 # the rest is kernel scratch.
 _SOFTMAX_BYTES_PER_ROW_HEAD = 256 * 8

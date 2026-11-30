@@ -357,6 +357,115 @@ class TestGlm47SchemaTypes(unittest.TestCase):
             {"value": "hello"},
         )
 
+    def test_finish_flushes_plain_text_without_leaking_active_tool_call(self):
+        tools = [
+            Tool(
+                function=Function(
+                    name="plain",
+                    parameters={
+                        "type": "object",
+                        "properties": {"value": {"type": "string"}},
+                    },
+                )
+            )
+        ]
+        sample_call = "<tool_call>plain<arg_key>value</arg_key><arg_value>hello</arg_value></tool_call>"
+        for text, expected_content in (
+            ("hello", "hello"),
+            ("hello <", "hello <"),
+            ("hello <tool_", "hello <tool_"),
+            (sample_call, ""),
+            (sample_call[:20], ""),
+            (sample_call[:-14], ""),
+        ):
+            with self.subTest(text=text):
+                detector = Glm47MoeDetector()
+                inc = detector.parse_streaming_increment(text, tools)
+                end = detector.finish(tools)
+                self.assertEqual(inc.normal_text + end.normal_text, expected_content)
+                self.assertEqual(end.calls, [])
+                repeat = detector.finish(tools)
+                self.assertEqual(repeat.normal_text, "")
+                self.assertEqual(repeat.calls, [])
+
+    def test_template_thinking_enabled_matches_reasoning_toggle_config(self):
+        import sys
+        import types
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from sglang.srt.parser.template_detection import ReasoningToggleConfig
+
+        extra_modules = {}
+        if "xgrammar" not in sys.modules:
+
+            class _AnyAttrModule(types.ModuleType):
+                def __getattr__(self, name):
+                    return object
+
+            xgrammar_stub = _AnyAttrModule("xgrammar")
+            xgrammar_stub.__path__ = []
+            st_stub = _AnyAttrModule("xgrammar.structural_tag")
+            extra_modules["xgrammar"] = xgrammar_stub
+            extra_modules["xgrammar.structural_tag"] = st_stub
+
+        with patch.dict(sys.modules, extra_modules):
+            from sglang.srt.entrypoints.openai.serving_chat import (
+                _template_thinking_enabled,
+            )
+
+        cases = (
+            (ReasoningToggleConfig(special_case="always"), None, None, True),
+            (
+                ReasoningToggleConfig(special_case="always"),
+                {"enable_thinking": False},
+                None,
+                True,
+            ),
+            (ReasoningToggleConfig(special_case="mistral"), None, "high", True),
+            (ReasoningToggleConfig(special_case="mistral"), None, "none", False),
+            (ReasoningToggleConfig(special_case="mistral"), None, None, False),
+            (
+                ReasoningToggleConfig(
+                    toggle_param="enable_thinking", default_enabled=True
+                ),
+                {"enable_thinking": False},
+                None,
+                False,
+            ),
+            (
+                ReasoningToggleConfig(
+                    toggle_param="enable_thinking", default_enabled=True
+                ),
+                {},
+                None,
+                True,
+            ),
+            (
+                ReasoningToggleConfig(
+                    toggle_param="enable_thinking", default_enabled=False
+                ),
+                {"enable_thinking": True},
+                None,
+                True,
+            ),
+            (
+                ReasoningToggleConfig(
+                    toggle_param="enable_thinking", default_enabled=False
+                ),
+                {},
+                None,
+                False,
+            ),
+        )
+        for config, kwargs, effort, expected in cases:
+            with self.subTest(config=config, kwargs=kwargs, effort=effort):
+                req = SimpleNamespace(
+                    chat_template_kwargs=kwargs,
+                    reasoning_effort=effort,
+                )
+                self.assertEqual(_template_thinking_enabled(req, config), expected)
+
 
 if __name__ == "__main__":
     unittest.main()

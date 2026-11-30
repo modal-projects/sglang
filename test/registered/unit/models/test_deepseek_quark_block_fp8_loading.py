@@ -4,12 +4,18 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
+import sys
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.model_executor.model_runner_components import weight_updater
+from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    WeightUpdater,
+)
+from sglang.srt.model_loader.loader import DefaultModelLoader
 from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
     DeepseekV2WeightLoaderMixin,
     _load_fused_indexer_wk,
@@ -27,8 +33,9 @@ class _FakeParam:
         self.loaded = loaded_weight
 
 
-class _FakeDeepseekLoader(DeepseekV2WeightLoaderMixin):
+class _FakeDeepseekLoader(DeepseekV2WeightLoaderMixin, torch.nn.Module):
     def __init__(self, params):
+        super().__init__()
         self.config = SimpleNamespace(
             n_routed_experts=0,
             q_lora_rank=2048,
@@ -52,6 +59,28 @@ class _FakeDeepseekLoader(DeepseekV2WeightLoaderMixin):
 
     def post_load_weights(self, is_nextn=False, weight_names=None):
         self.post_load_called = True
+
+
+def _weight_updater(model):
+    return WeightUpdater(
+        tp_rank=0,
+        device="cpu",
+        gpu_id=0,
+        model_config=SimpleNamespace(dtype=torch.float32, model_path="/tmp/orig"),
+        custom_weight_loaders={},
+        get_model=lambda: model,
+        update_model_fields=MagicMock(),
+        recapture_cuda_graph=None,
+        get_model_runner=lambda: SimpleNamespace(rank_weight_stager=None),
+    )
+
+
+_FUSED_QKV_A_SCALE = (
+    "model.layers.0.self_attn.fused_qkv_a_proj_with_mqa.weight_scale_inv"
+)
+_FUSED_INDEXER = "model.layers.0.self_attn.indexer.wk_weights_proj.weight"
+_Q_A_SCALE = "model.layers.0.self_attn.q_a_proj.weight_scale"
+_KV_A_SCALE = "model.layers.0.self_attn.kv_a_proj_with_mqa.weight_scale"
 
 
 class TestQuarkBlockFp8WeightLoading(CustomTestCase):
@@ -119,6 +148,147 @@ class TestQuarkBlockFp8WeightLoading(CustomTestCase):
         )
         self.assertTrue(loader.post_load_called)
 
+    def test_fused_qkv_a_halves_pair_across_load_weights_calls(self):
+        """A chunked online update can send q_a_proj and kv_a_proj_with_mqa in
+        different calls, and may reuse its buffer once a call returns."""
+        target = _FakeParam()
+        loader = _FakeDeepseekLoader({_FUSED_QKV_A_SCALE: target})
+        q_scale = torch.ones((2, 3), dtype=torch.float32)
+        kv_scale = torch.full((1, 3), 2.0, dtype=torch.float32)
+
+        loader.do_load_weights([(_Q_A_SCALE, q_scale)])
+        self.assertIsNone(target.loaded)
+        q_scale.fill_(9.0)
+        loader.do_load_weights([(_KV_A_SCALE, kv_scale)])
+
+        torch.testing.assert_close(
+            target.loaded,
+            torch.cat([torch.ones((2, 3)), kv_scale], dim=0),
+        )
+        self.assertEqual(loader.discard_pending_weight_halves(), [])
+
+    def test_begin_weight_update_drops_a_half_left_by_an_earlier_load(self):
+        """A half startup left must not pair with the session's other half."""
+        target = _FakeParam()
+        loader = _FakeDeepseekLoader({_FUSED_QKV_A_SCALE: target})
+        loader.do_load_weights([(_Q_A_SCALE, torch.ones((2, 3)))])
+
+        with (
+            patch.object(DefaultModelLoader, "restore_weights_before_loading"),
+            patch.object(
+                weight_updater,
+                "get_model",
+                return_value=SimpleNamespace(weight_cache_mode="off"),
+            ),
+        ):
+            _weight_updater(loader).begin_weight_update()
+        loader.do_load_weights([(_KV_A_SCALE, torch.ones((1, 3)))])
+
+        self.assertIsNone(target.loaded)
+        self.assertEqual(loader.discard_pending_weight_halves(), [_KV_A_SCALE])
+
+    def test_ipc_update_drops_held_halves_before_and_after_it(self):
+        """An IPC update loads in several calls with no session around it."""
+        target = _FakeParam()
+        loader = _FakeDeepseekLoader({_FUSED_QKV_A_SCALE: target})
+        loader.do_load_weights([(_Q_A_SCALE, torch.ones((2, 3)))])
+
+        class _Worker:
+            def __init__(self, model_runner):
+                pass
+
+            def update_weights_from_ipc(self, zmq_handles):
+                loader.do_load_weights([(_KV_A_SCALE, torch.ones((1, 3)))])
+
+        updater = _weight_updater(loader)
+        worker_module = SimpleNamespace(
+            SGLangCheckpointEngineWorkerExtensionImpl=_Worker
+        )
+        with (
+            patch.dict(
+                sys.modules,
+                {
+                    "sglang.srt.checkpoint_engine.checkpoint_engine_worker": worker_module
+                },
+            ),
+            patch.object(
+                weight_updater,
+                "get_model",
+                return_value=SimpleNamespace(weight_cache_mode="off"),
+            ),
+        ):
+            success, message = updater.update_weights_from_ipc(
+                SimpleNamespace(zmq_handles={})
+            )
+
+        self.assertTrue(success, message)
+        self.assertIsNone(target.loaded)
+        self.assertEqual(loader.discard_pending_weight_halves(), [])
+
+    def test_fp8_indexer_wk_scale_and_weight_pair_across_load_weights_calls(self):
+        """The indexer wk pair is held apart from the a_proj pair, and is cloned too."""
+        fused_param = torch.nn.Parameter(
+            torch.zeros((4, 4), dtype=torch.bfloat16), requires_grad=False
+        )
+        loader = _FakeDeepseekLoader({_FUSED_INDEXER: fused_param})
+        loader.quant_config.weight_block_size = [128, 128]
+        wk_scale = torch.ones((1, 1), dtype=torch.float32)
+        wk_weight = torch.ones((2, 4), dtype=torch.float8_e4m3fn)
+        dequantized = torch.ones((2, 4), dtype=torch.bfloat16)
+
+        with patch(
+            "sglang.srt.models.deepseek_common.deepseek_weight_loader."
+            "block_quant_dequant",
+            return_value=dequantized,
+        ) as block_quant_dequant:
+            loader.do_load_weights(
+                [("model.layers.0.self_attn.indexer.wk.weight_scale", wk_scale)]
+            )
+            block_quant_dequant.assert_not_called()
+            wk_scale.fill_(9.0)
+            loader.do_load_weights(
+                [("model.layers.0.self_attn.indexer.wk.weight", wk_weight)]
+            )
+
+        torch.testing.assert_close(
+            block_quant_dequant.call_args.args[1], torch.ones((1, 1))
+        )
+        torch.testing.assert_close(fused_param[:2], dequantized)
+        self.assertEqual(loader.discard_pending_weight_halves(), [])
+
+        weights_proj = torch.full((2, 4), 2.0, dtype=torch.bfloat16)
+        loader.do_load_weights(
+            [("model.layers.0.self_attn.indexer.weights_proj.weight", weights_proj)]
+        )
+        torch.testing.assert_close(fused_param[-2:], weights_proj)
+        torch.testing.assert_close(fused_param[:2], dequantized)
+
+    def test_end_weight_update_reports_halves_held_by_a_wrapped_model(self):
+        """A wrapper model holds the loader as a submodule; its halves still fail the update."""
+        loader = _FakeDeepseekLoader(
+            {_FUSED_INDEXER: torch.zeros((4, 4), dtype=torch.bfloat16)}
+        )
+        wrapper = torch.nn.Module()
+        wrapper.language_model = loader
+        names = [f"model.layers.{i}.self_attn.q_a_proj.weight" for i in range(9)]
+        wk_scale_name = "model.layers.0.self_attn.indexer.wk.weight_scale_inv"
+        loader.do_load_weights(
+            [(name, torch.ones((2, 3))) for name in names]
+            + [(wk_scale_name, torch.ones((1, 1)))]
+        )
+        updater = _weight_updater(wrapper)
+
+        with patch.object(
+            weight_updater,
+            "get_model",
+            return_value=SimpleNamespace(weight_cache_mode="off"),
+        ):
+            message = updater.end_weight_update(run_post_load=False)
+            self.assertIn("one half of 10 fused weights", message)
+            self.assertIn(names[0], message)
+            self.assertIn(wk_scale_name, message)
+            self.assertIsNone(updater.end_weight_update(run_post_load=False))
+
     def test_unfused_quark_scale_loads_into_scale_inv(self):
         target_name = "model.layers.0.self_attn.o_proj.weight_scale_inv"
         target = _FakeParam()
@@ -173,12 +343,11 @@ class TestQuarkBlockFp8WeightLoading(CustomTestCase):
                 )
             )
 
-        block_quant_dequant.assert_called_once_with(
-            loaded_weight,
-            loaded_scale,
-            [128, 128],
-            torch.bfloat16,
-        )
+        block_quant_dequant.assert_called_once()
+        weight, scale, *rest = block_quant_dequant.call_args.args
+        self.assertTrue(torch.equal(weight.float(), loaded_weight.float()))
+        self.assertTrue(torch.equal(scale, loaded_scale))
+        self.assertEqual(rest, [[128, 128], torch.bfloat16])
         torch.testing.assert_close(fused_param[:2], dequantized)
         self.assertEqual(pending, {})
 

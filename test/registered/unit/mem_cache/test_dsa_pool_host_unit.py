@@ -1,5 +1,6 @@
 import inspect
 import unittest
+from types import SimpleNamespace
 
 import torch
 
@@ -13,6 +14,7 @@ from sglang.srt.mem_cache.pool_host.dsa import (
     make_dsa_indexer_pool_decl,
 )
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_cuda, is_hip, is_npu, is_xpu
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
@@ -27,6 +29,41 @@ class TestDSAOffloadSignatures(unittest.TestCase):
             with self.subTest(method_name=method_name):
                 signature = inspect.signature(getattr(DSATokenToKVPool, method_name))
                 self.assertIn("mamba_indices", signature.parameters)
+
+    def test_swa_pool_index_key_reads_wait_for_layer_load(self):
+        """Index-key getters on SWAKVPool must wait for layer_transfer_counter
+        before forwarding to full_kv_pool."""
+        events = []
+
+        class _FakeFullPool:
+            def get_index_k_with_scale_buffer(self, layer_id_pool):
+                events.append(("read_with_scale", layer_id_pool))
+                return torch.zeros(1)
+
+            def get_index_k_scale_buffer(self, layer_id_pool, *args, **kwargs):
+                events.append(("read_scale", layer_id_pool, args, kwargs))
+                return (torch.zeros(1), torch.zeros(1))
+
+        pool = SWAKVPool.__new__(SWAKVPool)
+        pool.start_layer = 0
+        pool.full_kv_pool = _FakeFullPool()
+        pool.layers_mapping = {0: (0, True), 1: (0, False), 2: (1, True), 3: (1, False)}
+        pool.layer_transfer_counter = SimpleNamespace(
+            wait_until=lambda lid: events.append(("wait", lid))
+        )
+
+        pool.get_index_k_with_scale_buffer(3)
+        pool.get_index_k_scale_buffer(1, None, None, 0, 0)
+
+        self.assertEqual(
+            events,
+            [
+                ("wait", 3),
+                ("read_with_scale", 1),
+                ("wait", 1),
+                ("read_scale", 0, (None, None, 0, 0), {}),
+            ],
+        )
 
 
 class TestDSAHiCacheTransfer(unittest.TestCase):

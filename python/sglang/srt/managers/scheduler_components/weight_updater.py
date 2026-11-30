@@ -49,6 +49,9 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightsFromTensorReqInput,
     UpdateWeightsFromTensorReqOutput,
 )
+from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    unwrap_local_serialized_tensors,
+)
 from sglang.srt.runtime_context import get_model
 from sglang.srt.utils.weight_checker import overall_checksum
 from sglang.srt.weight_sync.rank_weight_image import iter_weight_tensors
@@ -681,14 +684,22 @@ class SchedulerWeightUpdaterManager:
             named_tensors = self.tp_worker.deserialize_own_rank(
                 recv_req.serialized_named_tensors
             )
+            runners = self._select_runners(recv_req.selector)
+            # A PP stage hosting none of the selected runners must not open the handles.
+            if runners and recv_req.load_format != "flattened_bucket":
+                named_tensors = unwrap_local_serialized_tensors(
+                    named_tensors, device=self.tp_worker.model_runner.device
+                )
             success, message = True, "Success"
-            for _, runner in self._select_runners(recv_req.selector):
+            for _, runner in runners:
                 success, message = runner.weight_updater.update_weights_from_tensor(
                     named_tensors=named_tensors,
                     load_format=recv_req.load_format,
                 )
                 if not success:
                     break
+            # Dropped before the flush, so torch_empty_cache can return their blocks.
+            del named_tensors
             if success:
                 self._session = msgspec.structs.replace(
                     self._session, loaded_weights=True
@@ -776,11 +787,23 @@ class SchedulerWeightUpdaterManager:
                 message="no weight-update session is open; call begin_weight_update() first",
             )
         run_post_load = not self._session.loaded_weights
-        for _, runner in self._select_runners(self._session.selector):
-            runner.weight_updater.end_weight_update(run_post_load=run_post_load)
+        errors = []
+        for role, runner in self._select_runners(self._session.selector):
+            error = runner.weight_updater.end_weight_update(run_post_load=run_post_load)
+            if error is not None:
+                errors.append(f"{role}: {error}")
         self._session = None
+        local_error = " | ".join(errors) or None
+        if local_error is not None:
+            logger.error(local_error)
+        # Only TP rank 0 replies, so its reply must carry every rank's outcome.
+        gathered = self._all_gather(local_error, self.tp_cpu_group)
+        all_errors = list(dict.fromkeys(err for err in gathered if err is not None))
         torch.distributed.barrier(group=self.tp_cpu_group)
-        return EndWeightUpdateReqOutput(success=True, message="Success")
+        return EndWeightUpdateReqOutput(
+            success=not all_errors,
+            message=" | ".join(all_errors) or "Success",
+        )
 
     def release_memory_occupation(self, recv_req: ReleaseMemoryOccupationReqInput):
         scheduler = self.scheduler
@@ -793,15 +816,15 @@ class SchedulerWeightUpdaterManager:
         if tags is None or len(tags) == 0:
             tags = GPU_MEMORY_ALL_TYPES
 
+        # Only tags not yet released; each is recorded once its own release succeeds.
+        tags = set(tags) - self.offload_tags
+
         if GPU_MEMORY_TYPE_WEIGHTS in tags:
             if message := self._pending_preparation_message():
                 raise RuntimeError(message)
             if message := self._staged_update_conflict("releasing model-weight memory"):
                 raise RuntimeError(message)
             self._assert_weight_cache_inactive("release_memory_occupation")
-
-        for tag in tags:
-            self.offload_tags.add(tag)
 
         if GPU_MEMORY_TYPE_KV_CACHE in tags:
             if scheduler is not None:
@@ -819,6 +842,7 @@ class SchedulerWeightUpdaterManager:
                         queue.release_memory_occupation()
             self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
             self.flush_cache()
+            self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
 
         if GPU_MEMORY_TYPE_WEIGHTS in tags:
             self.stashed_model_static_state = _export_static_state(
@@ -826,9 +850,11 @@ class SchedulerWeightUpdaterManager:
             )
             torch.distributed.barrier(self.tp_cpu_group)
             self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_WEIGHTS)
+            self.offload_tags.add(GPU_MEMORY_TYPE_WEIGHTS)
 
         if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
             self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_CUDA_GRAPH)
+            self.offload_tags.add(GPU_MEMORY_TYPE_CUDA_GRAPH)
 
         torch.get_device_module().synchronize()
 
@@ -840,6 +866,9 @@ class SchedulerWeightUpdaterManager:
         if tags is None or len(tags) == 0:
             tags = GPU_MEMORY_ALL_TYPES
 
+        # Only released tags; each is cleared once its own resume succeeds.
+        tags = self.offload_tags.intersection(tags)
+
         if GPU_MEMORY_TYPE_WEIGHTS in tags:
             if message := self._pending_preparation_message():
                 raise RuntimeError(message)
@@ -847,11 +876,9 @@ class SchedulerWeightUpdaterManager:
                 raise RuntimeError(message)
             self._assert_weight_cache_inactive("resume_memory_occupation")
 
-        for tag in tags:
-            self.offload_tags.remove(tag)
-
         if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
             self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_CUDA_GRAPH)
+            self.offload_tags.discard(GPU_MEMORY_TYPE_CUDA_GRAPH)
 
         if GPU_MEMORY_TYPE_WEIGHTS in tags:
             self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_WEIGHTS)
@@ -861,6 +888,7 @@ class SchedulerWeightUpdaterManager:
                 self.stashed_model_static_state,
             )
             del self.stashed_model_static_state
+            self.offload_tags.discard(GPU_MEMORY_TYPE_WEIGHTS)
 
         if GPU_MEMORY_TYPE_KV_CACHE in tags:
             self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_KV_CACHE)
@@ -878,6 +906,7 @@ class SchedulerWeightUpdaterManager:
                     queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
                     if queue is not None:
                         queue.resume_memory_occupation()
+            self.offload_tags.discard(GPU_MEMORY_TYPE_KV_CACHE)
 
         return ResumeMemoryOccupationReqOutput()
 

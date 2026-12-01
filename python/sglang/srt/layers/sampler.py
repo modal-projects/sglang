@@ -382,11 +382,7 @@ class Sampler(nn.Module):
                     batch_rows=capture_rows,
                 )
         else:
-            backend = get_exec().kernel.sampling_backend
-            if sampling_info.sampling_seed is not None:
-                # Seeded draws must not depend on the row's batch slot; FlashInfer's seeds do,
-                # the torch sampler's hash of (seed, position) does not.
-                backend = "pytorch"
+            backend = resolve_sampling_backend(sampling_info)
             if backend in ("flashinfer", "intel_xpu"):
                 if sampling_info.facts.need_min_p:
                     # Apply top-p before top-k renormalization to preserve the original
@@ -803,6 +799,15 @@ def create_sampler(backend: Optional[str] = None) -> "Sampler":
     )
 
 
+def resolve_sampling_backend(sampling_info: SamplingBatchInfo) -> str:
+    """The backend that draws this batch's top-k/top-p/min-p tokens."""
+    if sampling_info.sampling_seed is not None:
+        # Seeded draws must not depend on the row's batch slot; FlashInfer's seeds do,
+        # the torch sampler's hash of (seed, position) does not.
+        return "pytorch"
+    return get_exec().kernel.sampling_backend
+
+
 def top_k_top_p_min_p_filter_sorted_probs_torch(
     probs_sort: torch.Tensor,
     top_ks: torch.Tensor,
@@ -822,6 +827,74 @@ def top_k_top_p_min_p_filter_sorted_probs_torch(
     if need_min_p_sampling:
         min_p_thresholds = probs_sort[:, 0] * min_ps
         probs_sort[probs_sort < min_p_thresholds.view(-1, 1)] = 0.0
+
+
+def _sort_width(
+    max_top_k: Optional[int],
+    sampling_seed: Optional[torch.Tensor],
+    return_filtered_probs: bool,
+) -> Optional[int]:
+    # The top-k mask zeroes every column at rank >= top_k, so the max_top_k leading
+    # columns carry all the mass that survives and sorting only those is exact. The
+    # seeded path keeps the full sort because the order of tied probabilities may
+    # depend on k, which is a batch-wide value, and a seeded draw must not depend on
+    # the batch composition.
+    if sampling_seed is not None or return_filtered_probs:
+        return None
+    return max_top_k
+
+
+def _top_k_top_p_min_p_filter_probs_torch(
+    probs: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+    min_ps: Optional[torch.Tensor],
+    need_min_p_sampling: bool,
+    sort_width: Optional[int],
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Descending ``(probs_sort, probs_idx)`` with the entries top-k, top-p and
+    min-p remove zeroed. ``sort_width``, when given, must be >= every top_k."""
+    if sort_width is not None and sort_width < probs.shape[-1]:
+        probs_sort, probs_idx = torch.topk(probs, k=sort_width, dim=-1, sorted=True)
+    else:
+        probs_sort, probs_idx = probs.sort(dim=-1, descending=True)
+    top_k_top_p_min_p_filter_sorted_probs_torch(
+        probs_sort, top_ks, top_ps, min_ps, need_min_p_sampling
+    )
+    return probs_sort, probs_idx
+
+
+def top_k_top_p_min_p_renorm_probs_torch(
+    probs: torch.Tensor,
+    sampling_info: SamplingBatchInfo,
+    rows_per_request: int = 1,
+) -> torch.Tensor:
+    """The renormalized distribution the pytorch sampler draws from, for
+    ``rows_per_request`` consecutive rows of ``probs`` per request.
+
+    It runs the sampler's own filter with the sampler's sort width, so the order
+    among tied probabilities, and with it the kept support, is the one the
+    sampler sees for the same rows.
+    """
+    facts = sampling_info.facts
+
+    def per_row(values: torch.Tensor) -> torch.Tensor:
+        return torch.repeat_interleave(values, rows_per_request, dim=0)
+
+    probs_sort, probs_idx = _top_k_top_p_min_p_filter_probs_torch(
+        probs,
+        per_row(sampling_info.top_ks),
+        per_row(sampling_info.top_ps),
+        per_row(sampling_info.min_ps) if facts.need_min_p else None,
+        facts.need_min_p,
+        _sort_width(
+            facts.max_top_k,
+            sampling_info.sampling_seed,
+            sampling_info.sampling_mask_batch_indices is not None,
+        ),
+    )
+    probs_sort.div_(probs_sort.sum(dim=-1, keepdim=True))
+    return torch.zeros_like(probs).scatter_(-1, probs_idx, probs_sort)
 
 
 def top_k_top_p_min_p_sampling_from_probs_torch(
@@ -846,22 +919,13 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
 
     max_top_k, when given, must be >= every value in top_ks.
     """
-    # The top-k mask below zeroes every column at rank >= top_k, so the max_top_k
-    # leading columns carry all the mass that survives and sorting only those is
-    # exact. The seeded path keeps the full sort because the order of tied
-    # probabilities may depend on k, which is a batch-wide value, and a seeded draw
-    # must not depend on the batch composition.
-    if (
-        max_top_k is not None
-        and max_top_k < probs.shape[-1]
-        and sampling_seed is None
-        and not return_filtered_probs
-    ):
-        probs_sort, probs_idx = torch.topk(probs, k=max_top_k, dim=-1, sorted=True)
-    else:
-        probs_sort, probs_idx = probs.sort(dim=-1, descending=True)
-    top_k_top_p_min_p_filter_sorted_probs_torch(
-        probs_sort, top_ks, top_ps, min_ps, need_min_p_sampling
+    probs_sort, probs_idx = _top_k_top_p_min_p_filter_probs_torch(
+        probs,
+        top_ks,
+        top_ps,
+        min_ps,
+        need_min_p_sampling,
+        _sort_width(max_top_k, sampling_seed, return_filtered_probs),
     )
 
     if sampling_seed is None:

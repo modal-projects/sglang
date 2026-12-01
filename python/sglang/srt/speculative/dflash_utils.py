@@ -16,7 +16,11 @@ from sglang.kernels.ops.speculative.verify_sampling import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
-from sglang.srt.layers.sampler import top_p_normalize_probs_torch
+from sglang.srt.layers.sampler import (
+    resolve_sampling_backend,
+    top_k_top_p_min_p_renorm_probs_torch,
+    top_p_normalize_probs_torch,
+)
 from sglang.srt.layers.sampling_renorm import (
     min_p_renorm_prob,
     top_k_renorm_prob,
@@ -1180,6 +1184,17 @@ def build_speculative_verify_target_probs(
     expanded_temperature = torch.repeat_interleave(
         sampling_info.temperatures, draft_token_num, dim=0
     )
+    if (
+        need_top_k or need_top_p or sampling_info.facts.need_min_p
+    ) and resolve_sampling_backend(sampling_info) == "pytorch":
+        # Rejection sampling is lossless only against the distribution the
+        # sampler draws from; the renorm kernels keep every tie at the top-p pivot.
+        target_probs = top_k_top_p_min_p_renorm_probs_torch(
+            F.softmax(next_token_logits / expanded_temperature, dim=-1),
+            sampling_info,
+            draft_token_num,
+        )
+        return target_probs.view(bs, draft_token_num, -1).contiguous()
     sparse_topk_applied = False
 
     if use_sparse_topk and need_top_k:

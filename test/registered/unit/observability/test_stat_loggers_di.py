@@ -48,6 +48,7 @@ from sglang.srt.observability.metrics_collector import (
     resolve_collector_class,
 )
 from sglang.srt.runtime_context import get_context, reset_context
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -357,6 +358,7 @@ class TestDeferredKVReleaseMetrics(CustomTestCase):
             seq_lens_cpu=None,
             forward_iter=1,
             dp_cooperation_info=None,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
         )
         reporter = SchedulerMetricsReporter.__new__(SchedulerMetricsReporter)
         reporter.scheduler = SimpleNamespace(

@@ -41,6 +41,8 @@ from sglang.srt.entrypoints.openai.protocol import (
 )
 from sglang.srt.entrypoints.openai.serving_chat import (
     OpenAIServingChat,
+    _normalize_qwen4_request,
+    _qwen4_reasoning_effort,
     normalize_tool_content,
 )
 from sglang.srt.environ import envs
@@ -6188,6 +6190,54 @@ class TestRequestChatTemplateTrustGate(CustomTestCase):
                         self._request(chat_template_kwargs=kwargs)
                     )
                 )
+
+
+class TestQwen4ReasoningNormalization(unittest.TestCase):
+    def test_supported_efforts(self) -> None:
+        for effort, expected in (
+            ("none", "off"),
+            ("OFF", "off"),
+            ("minimal", "low"),
+            ("medium", "high"),
+            ("max", "xhigh"),
+            (0, "off"),
+            (0.2, "low"),
+            (0.5, "high"),
+            (1, "xhigh"),
+        ):
+            with self.subTest(effort=effort):
+                self.assertEqual(_qwen4_reasoning_effort(effort), expected)
+
+    def test_invalid_efforts_explain_the_qwen4_constraint(self) -> None:
+        for effort in (True, -1, 1.1, "unknown"):
+            with self.subTest(effort=effort):
+                with self.assertRaisesRegex(
+                    ValueError, "Unsupported reasoning_effort.*Qwen4"
+                ):
+                    _qwen4_reasoning_effort(effort)
+
+    def test_template_effort_overrides_request_and_disables_thinking(self) -> None:
+        request = ChatCompletionRequest(
+            model="qwen4",
+            messages=[{"role": "user", "content": "Hi"}],
+            reasoning_effort="high",
+            chat_template_kwargs={
+                "reasoning_effort": "none",
+                "enable_thinking": True,
+                "preserve_thinking": True,
+                "documents": [],
+            },
+        )
+        _normalize_qwen4_request(request)
+        self.assertIsNone(request.reasoning_effort)
+        self.assertEqual(
+            request.chat_template_kwargs,
+            {
+                "reasoning_effort": "off",
+                "enable_thinking": False,
+                "preserve_thinking": True,
+            },
+        )
 
 
 if __name__ == "__main__":

@@ -2567,10 +2567,10 @@ class ServingChatTestCase(CustomTestCase):
         self.assertEqual(remaining, '["get_weather"]')
         self.assertEqual(finish_reason["type"], "stop")
 
-    def test_required_tool_choice_rejects_conflicting_output_constraint(self):
-        """response_format and a forced tool call cannot both be honored: the
-        tool-call constraint was dropped with only a warning, so the model was
-        constrained to a shape that can never contain a tool call."""
+    def test_named_tool_choice_rejects_conflicting_output_constraint(self):
+        """response_format and a forced named tool call cannot both be honored:
+        the tool-call constraint was dropped with only a warning, so the model
+        was constrained to a shape that can never contain a tool call."""
         tools = [{"type": "function", "function": {"name": "get_weather"}}]
         constraint = ("structural_tag", None)
         conflicting = [
@@ -2580,26 +2580,49 @@ class ServingChatTestCase(CustomTestCase):
                 "json_schema": {"name": "a", "schema": {"type": "object"}},
             },
         ]
-        for tool_choice in (
-            "required",
-            ToolChoice(function=ToolChoiceFuncName(name="get_weather")),
-        ):
-            for response_format in conflicting:
-                with self.subTest(tool_choice=tool_choice, rf=response_format["type"]):
-                    request = ChatCompletionRequest(
-                        model="x",
-                        messages=[{"role": "user", "content": "hi"}],
-                        tools=tools,
-                        tool_choice=tool_choice,
-                        response_format=response_format,
+        tool_choice = ToolChoice(function=ToolChoiceFuncName(name="get_weather"))
+        for response_format in conflicting:
+            with self.subTest(rf=response_format["type"]):
+                request = ChatCompletionRequest(
+                    model="x",
+                    messages=[{"role": "user", "content": "hi"}],
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    response_format=response_format,
+                )
+                with self.assertRaises(ValueError) as ctx:
+                    request.to_sampling_params(
+                        stop=[],
+                        model_generation_config={},
+                        tool_call_constraint=constraint,
                     )
-                    with self.assertRaises(ValueError) as ctx:
-                        request.to_sampling_params(
-                            stop=[],
-                            model_generation_config={},
-                            tool_call_constraint=constraint,
-                        )
-                    self.assertIn("cannot be combined", str(ctx.exception))
+                self.assertIn("cannot be combined", str(ctx.exception))
+
+    def test_required_tool_choice_overrides_conflicting_output_constraint(self):
+        tools = [{"type": "function", "function": {"name": "get_weather"}}]
+        tool_schema = {"type": "array", "minItems": 1}
+        conflicting = [
+            {"type": "json_object"},
+            {
+                "type": "json_schema",
+                "json_schema": {"name": "a", "schema": {"type": "object"}},
+            },
+        ]
+        for response_format in conflicting:
+            with self.subTest(rf=response_format["type"]):
+                request = ChatCompletionRequest(
+                    model="x",
+                    messages=[{"role": "user", "content": "hi"}],
+                    tools=tools,
+                    tool_choice="required",
+                    response_format=response_format,
+                )
+                params = request.to_sampling_params(
+                    stop=[],
+                    model_generation_config={},
+                    tool_call_constraint=("json_schema", tool_schema),
+                )
+                self.assertEqual(json.loads(params["json_schema"]), tool_schema)
 
     def test_auto_tool_choice_keeps_response_format_without_raising(self):
         """ "auto" means the model need not call a tool, so dropping the

@@ -28,6 +28,7 @@ from functools import partial
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Deque, Dict, List, Optional, Set, Tuple, Union
 
+from sglang.srt.observability.log_redaction import redact_exception_logs
 from sglang.srt.runtime_context import (
     SpawnRanks,
     attention_backends,
@@ -319,7 +320,11 @@ from sglang.srt.observability.scheduler_stage_metrics import (
     scheduler_stage_method,
 )
 from sglang.srt.observability.startup_time import build_scheduler_startup_time
-from sglang.srt.observability.trace import process_tracing_init, trace_set_thread_info
+from sglang.srt.observability.trace import (
+    process_tracing_init,
+    should_trace_rank,
+    trace_set_thread_info,
+)
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.platforms import current_platform
 from sglang.srt.plugins import load_plugins
@@ -2957,6 +2962,7 @@ class Scheduler(
                     else None
                 ),
                 routing_key=recv_req.routing_key,
+                kv_event_tag=recv_req.kv_event_tag,
                 extra_key=recv_req.extra_key,
                 cache_salt=recv_req.cache_salt,
                 http_worker_ipc=recv_req.http_worker_ipc,
@@ -2993,7 +2999,10 @@ class Scheduler(
                     logger.error(error_msg)
                     if not envs.SGLANG_RUST_SERVER.get():
                         recv_req.time_stats.trace_ctx.abort(
-                            abort_info={"reason": error_msg}
+                            abort_info={
+                                "reason": error_msg,
+                                "status_code": HTTPStatus.BAD_REQUEST,
+                            }
                         )
                     prepare_abort(req, error_msg, status_code=HTTPStatus.BAD_REQUEST)
                     self.output_streamer.stream_output([req], req.return_logprob)
@@ -3408,7 +3417,9 @@ class Scheduler(
         # `update_finish_state` returns early once `finished()`, so an already
         # set `finished_reason` is what the client receives; report the same.
         reason = req.finished_reason or req.to_finish
-        req.time_stats.trace_ctx.abort(abort_info={"reason": reason.message})
+        req.time_stats.trace_ctx.abort(
+            abort_info={"reason": reason.message, "status_code": reason.status_code}
+        )
         req.update_finish_state()
         self.output_streamer.stream_output([req], req.return_logprob)
 
@@ -3448,7 +3459,9 @@ class Scheduler(
     def _reject_sampling_mask_request(self, req: Req, error_msg: str) -> None:
         """Return a sampling-mask validation error without running the model."""
         logger.error(f"{error_msg}, {req.rid=}")
-        req.time_stats.trace_ctx.abort(abort_info={"reason": error_msg})
+        req.time_stats.trace_ctx.abort(
+            abort_info={"reason": error_msg, "status_code": HTTPStatus.BAD_REQUEST}
+        )
         prepare_abort(req, error_msg, status_code=HTTPStatus.BAD_REQUEST)
         self.output_streamer.stream_output([req], req.return_logprob)
 
@@ -3527,7 +3540,12 @@ class Scheduler(
             ),
             req_to_abort,
         )
-        req_to_abort.time_stats.trace_ctx.abort(abort_info={"reason": message})
+        req_to_abort.time_stats.trace_ctx.abort(
+            abort_info={
+                "reason": message,
+                "status_code": HTTPStatus.SERVICE_UNAVAILABLE,
+            }
+        )
         return req_to_abort.rid == recv_req.rid
 
     def _poll_timeout_aborts(self) -> List[AbortReq]:
@@ -3741,7 +3759,9 @@ class Scheduler(
 
         reason = req.discard_output_reason or FINISH_ABORT("Aborted")
         prepare_abort(req, reason.message, reason.status_code)
-        req.time_stats.trace_ctx.abort(abort_info={"reason": reason.message})
+        req.time_stats.trace_ctx.abort(
+            abort_info={"reason": reason.message, "status_code": reason.status_code}
+        )
         req.to_finish = None
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             self.clear_pending_chunk_send(req)
@@ -6188,6 +6208,11 @@ def run_scheduler_process(
     display_dp_rank: Optional[int] = None,
     display_moe_ep_rank: Optional[int] = None,
 ):
+    # Ignore the orchestrator's group-delivered stop bundle (SIGTERM+SIGINT):
+    # shutdown is coordinated by the tokenizer manager, which drains in-flight
+    # requests and then stops workers explicitly. SIGKILL/SIGQUIT still work.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
     # Load plugins so hooks can override Scheduler and its dependencies.
     load_plugins()
     dp_rank = resolve_spawn_dp_rank(dp_rank)
@@ -6212,7 +6237,7 @@ def run_scheduler_process(
     parent_process = psutil.Process().parent()
 
     # Set up tracing
-    if get_observability().enable_trace:
+    if get_observability().enable_trace and should_trace_rank():
         process_tracing_init(
             get_observability().otlp_traces_endpoint,
             get_observability().otlp_service_name,
@@ -6232,6 +6257,11 @@ def run_scheduler_process(
 
         # Send initialization info back to the parent process
         pipe_writer.send(scheduler.get_init_info())
+
+        # From here on exceptions come from request handling, and their messages
+        # can quote the request: a rejected token carries the schema and the
+        # output so far. Startup errors above keep their messages.
+        redact_exception_logs()
 
         # Run the event loop (blocks until a ShutdownReq sets gracefully_exit)
         scheduler.run_event_loop()

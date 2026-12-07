@@ -62,6 +62,7 @@ from sglang.srt.models.deepseek_common.utils import (
     _use_aiter_gfx95,
 )
 from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.speculative.narrow_draft_extend import narrow_draft_extend_select
 from sglang.srt.state_capturer.indexer_topk import (
     maybe_capture_indexer_topk,
 )
@@ -74,6 +75,10 @@ from sglang.srt.utils import (
 
 logger = logging.getLogger(__name__)
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
+# SGLANG_SPARSE_MLA_REDUCE_ABSORB_CHECK=1 (eager only): compare the fused split-K reduce + absorb GEMM bitwise
+# against the deployed pair on live verify batches and log running counts.
+_REDUCE_ABSORB_CHECK = envs.SGLANG_SPARSE_MLA_REDUCE_ABSORB_CHECK.get()
+_REDUCE_ABSORB_CHECK_STATS = {"calls": 0, "rows": 0, "elems": 0, "mismatched": 0, "p2": 0, "p4": 0}
 
 if TYPE_CHECKING:
     from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
@@ -251,6 +256,26 @@ def rocm_absorb_v_bmm(
     attn_output: torch.Tensor,
 ) -> torch.Tensor:
     """Absorb ``attn_output @ w_vc`` (+ optional fused flatten quant) on HIP."""
+    from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
+        _run_reduce,
+        take_deferred_sparse_mla_reduce,
+    )
+
+    # Split-K partials target-verify attention left unreduced (SGLANG_SPARSE_MLA_REDUCE_ABSORB): the fp8 absorb
+    # GEMM below combines them while loading A; every other path needs the reduced output first.
+    deferred = take_deferred_sparse_mla_reduce(attn_output)
+    absorb_config = None
+    if (
+        _use_aiter_gfx95
+        and attn.w_vc.dtype != torch.uint8
+        and attn.w_kc.dtype == torch.float8_e4m3fn
+    ):
+        absorb_config = _absorb_bmm_config(
+            attn.num_local_heads, attn_output.shape[0], attn.w_vc.shape[-1]
+        )
+    if deferred is not None and absorb_config is None:
+        _run_reduce(deferred)
+        deferred = None
     # TODO(haishaw): add bmm_fp8 to ROCm
     if _use_aiter_gfx95 and attn.w_vc.dtype == torch.uint8:
         x = attn_output.transpose(0, 1)
@@ -275,7 +300,52 @@ def rocm_absorb_v_bmm(
         )
     else:
         _bmm_buf = None
-        if _use_aiter_gfx95 and attn.w_kc.dtype == torch.float8_e4m3fn:
+        if deferred is not None:
+            from sglang.kernels.ops.attention.dsa.sparse_mla_reduce_absorb import (
+                sparse_mla_reduce_absorb_v,
+            )
+
+            _, lse_partial, acc_partial, _, active_splits, _, _ = deferred
+            _bmm_buf = torch.empty(
+                attn_output.shape[0],
+                attn.num_local_heads,
+                attn.w_vc.shape[-1],
+                device=attn_output.device,
+                dtype=torch.bfloat16,
+            )
+            sparse_mla_reduce_absorb_v(
+                lse_partial,
+                acc_partial,
+                active_splits,
+                attn.w_vc.transpose(-1, -2),
+                attn.w_scale,
+                _bmm_buf,
+                absorb_config,
+            )
+            if _REDUCE_ABSORB_CHECK and not torch.cuda.is_current_stream_capturing():
+                # Eager check: the deployed pair (reduce into attn_output, then the aiter absorb GEMM) bitwise.
+                _run_reduce(deferred)
+                ref = torch.empty_like(_bmm_buf)
+                batched_gemm_a8w8_a_per_token_group_prequant_w_per_batched_tensor_quant(
+                    X=attn_output,
+                    WQ=attn.w_vc.transpose(-1, -2),
+                    w_scale=attn.w_scale,
+                    group_size=128,
+                    YQ=ref,
+                    transpose_bm=True,
+                    transpose_bm_in=True,
+                    dtype=torch.bfloat16,
+                    config=absorb_config,
+                )
+                st = _REDUCE_ABSORB_CHECK_STATS
+                st["calls"] += 1
+                st["rows"] += ref.shape[0]
+                st["elems"] += ref.numel()
+                st["mismatched"] += int((ref.view(torch.int16) != _bmm_buf.view(torch.int16)).sum())
+                st[f"p{active_splits}"] += 1
+                if st["calls"] % 2000 == 0:
+                    logger.info("SPARSE-MLA-RA-CHECK %s", dict(st))
+        elif _use_aiter_gfx95 and attn.w_kc.dtype == torch.float8_e4m3fn:
             # As in the mxfp4 path above, write (batch, heads, dim) so the
             # post-GEMM flatten is a free view instead of a copy.
             _bmm_buf = torch.empty(
@@ -466,27 +536,132 @@ def _fused_bmm_rope_cat_and_cache(
     the first half of this kernel's grid.
     """
     kv_cache_dtype = fp8_dtype if attn.kv_cache_dtype == "fp8_e4m3" else q_nope.dtype
-    # Same weights and group size the fp8 branch of rocm_absorb_q_bmm passes to
-    # batched_gemm_a8w8_a_per_token_group_prequant_w_per_batched_tensor_quant;
-    # that call takes q_nope as (B, QH, P) and transposes internally, while this
-    # kernel wants (QH, B, P) up front.
-    return fused_fp8_bmm_rope_cat_and_cache_mla(
-        q_nope.transpose(0, 1),
-        attn.w_kc.transpose(-1, -2),
-        attn.w_scale,
-        q_pe,
-        k_nope,
-        k_pe,
-        get_token_to_kv_pool().get_key_buffer(attn.attn_mqa.layer_id),
-        out_cache_loc,
-        positions,
-        attn.rotary_emb.cos_cache,
-        attn.rotary_emb.sin_cache,
-        group_size=128,
-        k_scale=attn.attn_mqa.k_scale,
-        is_neox=attn.rotary_emb.is_neox_style,
-        q_out_dtype=kv_cache_dtype,
+    kv_buffer = get_token_to_kv_pool().get_key_buffer(attn.attn_mqa.layer_id)
+
+    def run(config):
+        # Same weights and group size the fp8 branch of rocm_absorb_q_bmm passes to
+        # batched_gemm_a8w8_a_per_token_group_prequant_w_per_batched_tensor_quant;
+        # that call takes q_nope as (B, QH, P) and transposes internally, while this
+        # kernel wants (QH, B, P) up front.
+        return fused_fp8_bmm_rope_cat_and_cache_mla(
+            q_nope.transpose(0, 1),
+            attn.w_kc.transpose(-1, -2),
+            attn.w_scale,
+            q_pe,
+            k_nope,
+            k_pe,
+            kv_buffer,
+            out_cache_loc,
+            positions,
+            attn.rotary_emb.cos_cache,
+            attn.rotary_emb.sin_cache,
+            group_size=128,
+            k_scale=attn.attn_mqa.k_scale,
+            is_neox=attn.rotary_emb.is_neox_style,
+            q_out_dtype=kv_cache_dtype,
+            config=config,
+        )
+
+    m = q_nope.shape[0]
+    if m <= _BMM_ROPE_DECODE_MIN_M or m > _BMM_ROPE_DECODE_MAX_M:
+        return run(None)
+    config = _bmm_rope_decode_config(m, attn.w_kc.shape[-1], q_nope.shape[-1])
+    if _BMM_ROPE_DECODE_CHECK and not torch.cuda.is_current_stream_capturing():
+        return _check_bmm_rope_decode(run, config, kv_buffer, out_cache_loc)
+    return run(config)
+
+
+# SGLANG_ROCM_BMM_ROPE_DECODE_MAX_M=N (default 0 = off): at 32 < M <= N the fused fp8 q-absorb BMM + RoPE + KV write
+# runs 32x256 BMM tiles (8 warps, 1 stage) instead of the 64x256 config, which leaves half the CUs idle at verify M.
+# BLOCK_SIZE_K stays group_size, so each output's per-token-group quant and fp8 MFMA K chain are unchanged.
+# Not 32x128 with 2 stages: that variant corrupts single elements in ~0.1% of calls (race, runs/gemm/bmm_rope_race.py).
+_BMM_ROPE_DECODE_MAX_M = envs.SGLANG_ROCM_BMM_ROPE_DECODE_MAX_M.get()
+_BMM_ROPE_DECODE_MIN_M = 32
+# SGLANG_ROCM_BMM_ROPE_DECODE_CHECK=1: eager calls also run the default config and count differing q / k_pe / KV bytes.
+_BMM_ROPE_DECODE_CHECK = envs.SGLANG_ROCM_BMM_ROPE_DECODE_CHECK.get()
+_bmm_rope_check_totals = {"calls": 0, "rows": 0, "bad_q": 0, "bad_kpe": 0, "bad_kv": 0}
+
+
+def _bmm_rope_decode_config(m: int, n: int, k: int) -> dict:
+    from aiter.ops.triton._triton_kernels.gemm.batched.batched_gemm_a8w8_a_per_token_group_prequant_w_per_batched_tensor_quant import (
+        _get_config,
     )
+
+    config = dict(_get_config(m, n, k)[0])
+    config.update(BLOCK_SIZE_M=32, BLOCK_SIZE_N=256, num_warps=8, num_stages=1)
+    return config
+
+
+def _check_bmm_rope_decode(run, config, kv_buffer, out_cache_loc):
+    base = run(None)
+    base_q, base_kpe = base[0].clone(), base[2].clone()
+    base_kv = kv_buffer[out_cache_loc].clone()
+    out = run(config)
+    st = _bmm_rope_check_totals
+    bad_q = int((out[0].view(torch.uint8) != base_q.view(torch.uint8)).sum())
+    bad_kpe = int((out[2].view(torch.uint8) != base_kpe.view(torch.uint8)).sum())
+    bad_kv = int((kv_buffer[out_cache_loc].view(torch.uint8) != base_kv.view(torch.uint8)).sum())
+    st["calls"] += 1
+    st["rows"] += out[0].shape[0]
+    st["bad_q"] += bad_q
+    st["bad_kpe"] += bad_kpe
+    st["bad_kv"] += bad_kv
+    if bad_q or bad_kpe or bad_kv or st["calls"] % 2000 == 0:
+        logger.info(
+            f"bmm rope decode check: M={out[0].shape[0]} differing q bytes {bad_q} k_pe {bad_kpe} kv {bad_kv}; "
+            f"totals calls {st['calls']} rows {st['rows']} bad q {st['bad_q']} k_pe {st['bad_kpe']} kv {st['bad_kv']}"
+        )
+    return out
+
+
+# SGLANG_SKINNY_QB_WQB_PAIR=1: on DSA indexer layers at verify / decode M, q_b and the indexer's wq_b (same A, both
+# 4096 x 2048 bf16 per TP4 rank) run as one skinny launch with the kernel and tiling each would get alone, so both
+# outputs are bit-identical; the indexer's exact prepare takes the wq_b output (Indexer.paired_wq_b).
+# SGLANG_SKINNY_QB_WQB_PAIR_CHECK=N: the first N eager pairs also run both GEMMs as before and count differing bytes.
+_QB_WQB_PAIR = envs.SGLANG_SKINNY_QB_WQB_PAIR.get()
+_QB_WQB_PAIR_CHECK = envs.SGLANG_SKINNY_QB_WQB_PAIR_CHECK.get()
+_QB_WQB_PAIR_MIN_ROWS = 49  # the exact verify prepare's rows (gfx950_fused_indexer.MAX_ROWS = 48 and below fuse wq_b)
+_qb_wqb_check = {"calls": 0, "rows": 0, "diff": None}
+
+
+def _paired_q_b_and_indexer_wq_b(attn, q_lora: torch.Tensor):
+    """q_b(q_lora) viewed as [M, heads, head_dim], with indexer.wq_b(q_lora) stashed for the indexer, or None."""
+    rows = q_lora.shape[0]
+    wq_b = getattr(attn.indexer, "wq_b", None)
+    if (
+        rows < _QB_WQB_PAIR_MIN_ROWS
+        or rows > envs.SGLANG_SKINNY_BF16_GEMM_MAX_M.get()
+        or attn._use_min_latency_q_b_gemm is not False  # None until q_b_proj_forward has decided
+        or wq_b is None
+        or attn.q_b_proj.bias is not None
+        or wq_b.bias is not None
+        or type(attn.q_b_proj.weight.data) is not torch.Tensor
+        or type(wq_b.weight.data) is not torch.Tensor
+    ):
+        return None
+    from sglang.srt.layers.skinny_bf16_gemm import maybe_skinny_pair
+
+    pair = maybe_skinny_pair(q_lora, attn.q_b_proj.weight, wq_b.weight)
+    if pair is None:
+        return None
+    q, query = pair
+    if _qb_wqb_check["calls"] < _QB_WQB_PAIR_CHECK and not torch.cuda.is_current_stream_capturing():
+        ref_q = attn.q_b_proj(q_lora)[0]
+        ref_query, _ = wq_b(q_lora)
+        st = _qb_wqb_check
+        if st["diff"] is None:
+            st["diff"] = torch.zeros(1, dtype=torch.int64, device=q.device)
+        st["diff"] += (q.view(torch.uint8) != ref_q.view(torch.uint8)).sum()
+        st["diff"] += (query.view(torch.uint8) != ref_query.view(torch.uint8)).sum()
+        st["calls"] += 1
+        st["rows"] += rows
+        if st["calls"] % 1000 == 0 or st["calls"] == _QB_WQB_PAIR_CHECK:
+            logger.info(
+                "q_b + wq_b pair check totals: calls=%d rows=%d diff_bytes=%d",
+                st["calls"], st["rows"], int(st["diff"].item()),
+            )
+    attn.indexer.__dict__["paired_wq_b"] = (q_lora, query)
+    return q.view(-1, attn.num_local_heads, attn.qk_head_dim)
 
 
 class DeepseekMLARocmForwardMixin:
@@ -636,7 +811,14 @@ class DeepseekMLARocmForwardMixin:
                         self.qk_head_dim,
                     )
                 else:
-                    q = self.q_b_proj_forward(q)
+                    paired = (
+                        _paired_q_b_and_indexer_wq_b(self, q_lora)
+                        if _QB_WQB_PAIR
+                        and q_lora is not None
+                        and self.should_run_indexer(prev_topk_indices)
+                        else None
+                    )
+                    q = paired if paired is not None else self.q_b_proj_forward(q)
 
                 if q_lora is not None:
                     if self.should_run_indexer(prev_topk_indices):
@@ -647,6 +829,7 @@ class DeepseekMLARocmForwardMixin:
                             forward_batch=forward_batch,
                             layer_id=self.layer_id,
                         )
+                        self.indexer.__dict__.pop("paired_wq_b", None)
                     else:
                         topk_indices = maybe_capture_indexer_topk(
                             self.layer_id, prev_topk_indices
@@ -867,21 +1050,41 @@ class DeepseekMLARocmForwardMixin:
                         # llama_4_scaling applies only to the q_nope portion;
                         # mutate in place via the slice view of q_cat.
                         q_cat[..., : self.kv_lora_rank] *= llama_4_scaling
-                    attn_output = self.attn_mqa(
-                        q_cat,
-                        None,
-                        None,
-                        forward_batch,
-                        q_rope=None,
-                        k_rope=k_pe_fused,
-                        save_kv_cache=save_kv_cache,
-                        **(
-                            dict(topk_indices=topk_indices)
-                            if topk_indices is not None
-                            else {}
-                        ),
+                    from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
+                        defer_sparse_mla_reduce,
                     )
+
+                    # Target verify: leave the split-K partials to the v-absorb GEMM
+                    # (SGLANG_SPARSE_MLA_REDUCE_ABSORB; rocm_absorb_v_bmm takes them).
+                    with defer_sparse_mla_reduce(
+                        forward_batch.forward_mode.is_target_verify()
+                        and not self.use_deep_gemm_bmm
+                        and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+                        and not self.is_dcp_mla_decode_phase(forward_batch)
+                    ):
+                        attn_output = self.attn_mqa(
+                            q_cat,
+                            None,
+                            None,
+                            forward_batch,
+                            q_rope=None,
+                            k_rope=k_pe_fused,
+                            save_kv_cache=save_kv_cache,
+                            **(
+                                dict(topk_indices=topk_indices)
+                                if topk_indices is not None
+                                else {}
+                            ),
+                        )
                 else:
+                    narrow_sel = narrow_draft_extend_select(forward_batch)
+                    if narrow_sel is not None:
+                        # Every row's KV is written above; attention onwards runs on the selected rows only.
+                        q_cat = (
+                            q_cat.view(torch.uint8)
+                            .index_select(0, narrow_sel)
+                            .view(q_cat.dtype)
+                        )
                     q_nope_fused = q_cat[..., : self.kv_lora_rank]
                     q_pe_fused = q_cat[..., self.kv_lora_rank :]
                     if llama_4_scaling is not None:

@@ -15,6 +15,7 @@
 
 import json
 import logging
+from sglang.srt.observability.log_redaction import quiet_native_warnings, redact_content
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -216,7 +217,9 @@ class BaseGrammarBackend:
         return None
 
     def _not_supported(self, key_type: str, key_string: str) -> BaseGrammarObject:
-        logger.warning(f"Skip unsupported {key_type=}, {key_string=}")
+        logger.warning(
+            f"Skip unsupported {key_type=}, key_string={redact_content(key_string)}"
+        )
         return InvalidGrammarObject()
 
     @property
@@ -276,6 +279,8 @@ class BaseGrammarBackend:
     def dispatch_structural_tag(self, key_string: str) -> BaseGrammarObject:
         return self._not_supported("structural_tag", key_string)
 
+    # Grammar compilers print warnings that quote the grammar to stderr.
+    @quiet_native_warnings
     def _init_value_dispatch(
         self, key: Tuple[str, str], require_reasoning: bool
     ) -> BaseGrammarObject:

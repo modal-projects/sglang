@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import atexit
+import functools
 import logging
 import threading
 import time
@@ -154,6 +155,31 @@ COMPONENT_REGISTRY: dict[ComponentType, type[TreeComponent]] = {
 
 logger = logging.getLogger(__name__)
 
+_request_event_failures = 0
+
+
+def _never_raises(method):
+    """Request KV events are observability: a failure to publish one must not
+    take the scheduler, and with it the engine, down. It is logged, the first
+    with its traceback, and the request goes on without the event."""
+
+    @functools.wraps(method)
+    def guarded(self, *args, **kwargs):
+        global _request_event_failures
+        try:
+            method(self, *args, **kwargs)
+        except Exception:
+            _request_event_failures += 1
+            if _request_event_failures == 1:
+                logger.exception("Publishing a request KV event failed")
+            elif _request_event_failures % 1000 == 0:
+                logger.warning(
+                    "Publishing request KV events has failed %d times",
+                    _request_event_failures,
+                )
+
+    return guarded
+
 
 class _OngoingWriteThrough(NamedTuple):
     """Tracks an in-flight D→H write-through operation."""
@@ -236,12 +262,12 @@ class UnifiedRadixCache(BasePrefixCache):
         # The TreeCore owns the tree member-var state (structure, LRUs, sizes,
         # evictable leaves) and drives the components' tree-level hooks.
         self._tree_core_backend = select_tree_core_backend(params)
-        # A disabled tree holds nothing, so it reports no KV events and never
-        # evicts; its eviction policy config is not built or validated.
+        # A disabled tree holds nothing and never evicts; its eviction policy
+        # config is not built or validated. Its only KV events are the request
+        # events of the requests it serves (a PD decode's output pages).
         tree_params = (
             replace(
                 params,
-                enable_kv_cache_events=False,
                 eviction_policy="lru",
                 eviction_policy_config=None,
             )
@@ -1123,6 +1149,57 @@ class UnifiedRadixCache(BasePrefixCache):
             return
         self.checkpoint_into_tree(req, up_to=up_to, **kwargs)
 
+    @_never_raises
+    def _record_request_cached(
+        self, req: Req, checkpoint_len: int, node_id, cached_len: int
+    ) -> None:
+        """Publish RequestCached once per tagged request, at the first
+        checkpoint that covers its whole prompt."""
+        record = getattr(self.tree_core.kv_events, "record_request_cached", None)
+        if (
+            record is None
+            or not req.kv_event_tag
+            or req.kv_event_prompt_published
+            or checkpoint_len < len(req.origin_input_ids)
+            or node_id is None
+        ):
+            return
+        req.kv_event_prompt_published = True
+        record(
+            req.kv_event_tag,
+            RadixKey(
+                req.origin_input_ids,
+                req.extra_key,
+                is_bigram=self.tree_core.is_eagle,
+                cache_salt=req.cache_salt,
+            ).page_aligned(self.page_size),
+            cached_tokens=cached_len,
+            hit_tokens=req.cached_tokens,
+            prompt_tokens=len(req.origin_input_ids),
+        )
+
+    @_never_raises
+    def _record_request_finished(self, req: Req, token_ids) -> None:
+        """Publish RequestFinished for a tagged request's finish checkpoint,
+        with the pages of ``token_ids`` past the prompt's full pages."""
+        record = getattr(self.tree_core.kv_events, "record_request_finished", None)
+        if record is None or not req.kv_event_tag:
+            return
+        record(
+            req.kv_event_tag,
+            RadixKey(
+                token_ids,
+                req.extra_key,
+                is_bigram=self.tree_core.is_eagle,
+                cache_salt=req.cache_salt,
+            ).page_aligned(self.page_size),
+            prompt_pages=len(
+                RadixKey(req.origin_input_ids, is_bigram=self.tree_core.is_eagle)
+            )
+            // self.page_size,
+            sequence_tokens=len(token_ids),
+        )
+
     def checkpoint_into_tree(self, req: Req, *, up_to: int, **kwargs) -> None:
         """Insert ``[cache_protected_len, up_to)`` of the request's record and
         move its tree lock onto the node the insert ended on."""
@@ -1131,6 +1208,8 @@ class UnifiedRadixCache(BasePrefixCache):
         is_finished = req.finished()
         token_ids = req.full_untruncated_fill_ids[:up_to]
 
+        if is_finished:
+            self._record_request_finished(req, token_ids)
         if self.disable:
             if is_finished:
                 for comp in self._components_tuple:
@@ -1183,6 +1262,11 @@ class UnifiedRadixCache(BasePrefixCache):
                 comp.free_out_of_window_slots(req, len(radix_key) - 1, insert_params)
 
         if effective_cache_len <= 0:
+            # Nothing new to keep; the request's prompt is cached up to the
+            # prefix it matched.
+            self._record_request_cached(
+                req, len(token_ids), req.last_node, req.kv.cache_protected_len
+            )
             for comp in self._components_tuple:
                 comp.cleanup_after_caching_req(
                     req, is_finished=is_finished, insert_params=insert_params
@@ -1215,6 +1299,9 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
             return
         req.kv.cache_inserted_len = max(req.kv.cache_inserted_len, page_aligned_len)
+        self._record_request_cached(
+            req, len(token_ids), result.last_device_node, page_aligned_len
+        )
 
         # Split the leaf at the prompt boundary so eviction can drop the output
         # KV without the prompt. prev_prefix_len keeps the overlapping indices

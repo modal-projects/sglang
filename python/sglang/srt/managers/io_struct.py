@@ -305,6 +305,8 @@ class GenerateReqInput:
     disagg_prefill_dp_rank: Optional[int] = None
     # Routing key for routing-key schedule policy
     routing_key: Optional[str] = None
+    # Tag for this request's RequestCached KV event
+    kv_event_tag: Optional[str] = None
     # Conversation id used for tracking requests
     conversation_id: Optional[str] = None
     # Internal IPC endpoint of the HTTP/tokenizer worker that owns this request.
@@ -1127,6 +1129,8 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
 
     # Routing key for routing-key schedule policy
     routing_key: Optional[str] = None
+    # Tag for this request's RequestCached KV event
+    kv_event_tag: Optional[str] = None
     # Require reasoning for the request (hybrid reasoning model only)
     require_reasoning: bool = False
 
@@ -1793,6 +1797,8 @@ class BatchStrOutput(BaseBatchReq, kw_only=True):
     # For observability
     # Pickled Optional[List[SchedulerReqTimeStats]]
     time_stats: Optional[PickleWrapper] = None
+    # Seconds the detokenizer spent on this batch; set only when tracing.
+    detokenize_duration: Optional[float] = None
 
     # Multimodal prompt token counts (image/audio/video). None when not applicable.
     image_tokens: Optional[List[int]] = None

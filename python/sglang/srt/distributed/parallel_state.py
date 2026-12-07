@@ -51,6 +51,7 @@ from sglang.srt.distributed.utils import (
     reduce_scatter_single,
     set_global_tcp_store,
 )
+from sglang.srt.distributed import glm_moe_deferred_combine as deferred_moe_combine
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     is_in_tc_piecewise_cuda_graph,
@@ -490,6 +491,18 @@ class GroupCoordinator:
 
         self.ca_comm: Optional[Any] = None
         self.qr_comm: Optional[QuickAllReduce] = None
+        # The TP group's one-kernel AR + RMSNorm (ROCm TP4) on its own carv2 instance, built on first use.
+        self._one_kernel_ar_rms_wanted = (
+            is_hip()
+            and group_name == "tp"
+            and self.world_size == 4
+            and use_custom_allreduce
+            and (
+                envs.SGLANG_ROCM_ONE_KERNEL_AR_RMS.get()
+                or envs.SGLANG_ROCM_ONE_KERNEL_AR_RMS_V2.get()
+            )
+        )
+        self._one_kernel_ar_rms_state = None
 
         self.pcie_ipc_comm: Optional[Any] = None
         from sglang.srt.distributed.device_communicators.pcie_ipc_ar import (
@@ -643,6 +656,10 @@ class GroupCoordinator:
         # is already collected in init() and we can capture the quick allreduce directly.
         ca_comm = self.ca_comm
         maybe_ca_context = nullcontext() if ca_comm is None else ca_comm.capture()
+        one_kernel = self._one_kernel_ar_rms()
+        maybe_one_kernel_context = (
+            nullcontext() if one_kernel is None else one_kernel.capture()
+        )
 
         # ensure all initialization operations complete before attempting to
         # capture the graph on another stream
@@ -650,7 +667,11 @@ class GroupCoordinator:
         if curr_stream != stream:
             stream.wait_stream(curr_stream)
 
-        with self.device_module.stream(stream), maybe_ca_context:
+        with (
+            self.device_module.stream(stream),
+            maybe_ca_context,
+            maybe_one_kernel_context,
+        ):
             # In graph mode, we have to be very careful about the collective
             # operations. The current status is:
             #     allreduce \ Mode   |  Eager  |  Graph  |
@@ -711,6 +732,8 @@ class GroupCoordinator:
         # Bypass the function if we are using only 1 GPU.
         if self.world_size == 1:
             return input_
+        if deferred_moe_combine.ENABLED:
+            deferred_moe_combine.materialize(input_)
 
         if input_.is_cpu:
             if is_shm_available(input_.dtype, self.world_size, self.local_size):
@@ -816,6 +839,25 @@ class GroupCoordinator:
             inplace_all_reduce(input_, group_name=self.unique_name)
             return input_
 
+    def _one_kernel_ar_rms(self):
+        """The carv2-backed one-kernel AR + RMSNorm (ROCm TP4), or None.
+
+        Built on first use outside graph capture (graph_capture() builds it before capturing); every rank
+        reaches that first use in the same call, which the instance's collective setup requires.
+        """
+        if (
+            self._one_kernel_ar_rms_state is None
+            and self._one_kernel_ar_rms_wanted
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            from sglang.srt.distributed.device_communicators.one_kernel_ar_rms import (
+                OneKernelArRms,
+            )
+
+            self._one_kernel_ar_rms_state = OneKernelArRms(self.cpu_group, self.device)
+        state = self._one_kernel_ar_rms_state
+        return None if state is None or state.disabled else state
+
     def fused_allreduce_rmsnorm(
         self,
         input_: torch.Tensor,
@@ -824,6 +866,18 @@ class GroupCoordinator:
         eps: float,
     ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
         """Attempt fused all-reduce + RMSNorm via custom all-reduce communicator. ROCm/HIP Only"""
+        if deferred_moe_combine.ENABLED:
+            # A deferred Gluon MoE output: its combine runs inside the fused kernel, or is finished here.
+            fused_outputs = deferred_moe_combine.fused_ar_rms(
+                self._one_kernel_ar_rms(),
+                self.ca_comm,
+                input_,
+                residual_inp_,
+                weight_,
+                eps,
+            )
+            if fused_outputs is not None:
+                return fused_outputs
         ca_comm = self.ca_comm
         if ca_comm is None or getattr(ca_comm, "disabled", True):
             return None
@@ -868,6 +922,12 @@ class GroupCoordinator:
                 registered=False,
                 use_1stage=use_1stage_ar,
             )
+        if not use_1stage_ar and ca_comm.should_custom_ar(input_):
+            one_kernel = self._one_kernel_ar_rms()
+            if one_kernel is not None and one_kernel.supported(
+                input_, residual_inp_, weight_
+            ):
+                return one_kernel(input_, residual_inp_, weight_, eps, ca_comm)
         fused_outputs = ca_comm.custom_fused_ar_rms(
             input_,
             residual_inp_,
@@ -964,6 +1024,15 @@ class GroupCoordinator:
                 self.pymscclpp_comm is not None
                 and self.pymscclpp_comm.should_mscclpp_allreduce(input_)
             )
+        # Opt-in: let quick-reduce take the messages it is sized for (>= its per-regime minimum) ahead of
+        # custom all-reduce, which otherwise claims everything up to its own max size.
+        if (
+            envs.SGLANG_PREFER_QUICK_REDUCE.get()
+            and self.qr_comm is not None
+            and not self.qr_comm.disabled
+            and self.qr_comm.should_quick_allreduce(input_)
+        ):
+            return "qr"
         if (
             self.ca_comm is not None
             and not self.ca_comm.disabled

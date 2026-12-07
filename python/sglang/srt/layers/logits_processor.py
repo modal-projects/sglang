@@ -24,6 +24,7 @@ import torch
 from torch import nn
 
 from sglang.kernels.ops.activation.softcap import (
+    gathered_logits_to_fp32,
     gathered_softcap_logits,
 )
 from sglang.kernels.ops.activation.softcap import (
@@ -55,6 +56,7 @@ from sglang.srt.layers.logprob_processor import (
     get_top_logprobs_raw,
 )
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from sglang.srt.speculative import vocab_shard_spec
 from sglang.srt.managers.auxiliary_output import DeviceAuxiliaryOutput
 from sglang.srt.model_executor.forward_batch_info import (
     CaptureHiddenMode,
@@ -75,6 +77,7 @@ from sglang.srt.utils.common import (
 )
 
 logger = logging.getLogger(__name__)
+_GATHER_CAST_LOGITS = envs.SGLANG_GATHER_CAST_LOGITS.get()
 
 _is_npu = is_npu()
 _is_cpu = is_cpu()
@@ -923,6 +926,12 @@ class LogitsProcessor(nn.Module):
         if self.logit_scale is not None:
             logits.mul_(self.logit_scale)
 
+        if vocab_shard_spec.draft_logits_sharded_active() and self._can_keep_vocab_shard(
+            logits, local_hidden_states, lm_head, logits_metadata
+        ):
+            # The draft proposal consumes this rank's vocab shard (vocab_shard_spec).
+            return logits
+
         if self._can_gather_softcap_fused(
             logits, local_hidden_states, lm_head, logits_metadata
         ):
@@ -934,6 +943,11 @@ class LogitsProcessor(nn.Module):
             return self._gather_softcap_fused(
                 logits, logits_metadata, use_logits_buffer
             )
+
+        if self._can_gather_cast_fused(
+            logits, local_hidden_states, lm_head, logits_metadata
+        ):
+            return self._gather_cast_fused(logits, logits_metadata, use_logits_buffer)
 
         used_tp_lm_head_all_to_all = False
         if self.do_tensor_parallel_all_gather:
@@ -1007,6 +1021,73 @@ class LogitsProcessor(nn.Module):
                 logits, local_hidden_states, lm_head, logits_metadata
             )
         )
+
+    def _can_keep_vocab_shard(
+        self,
+        logits: torch.Tensor,
+        local_hidden_states: torch.Tensor,
+        lm_head: VocabParallelEmbedding,
+        logits_metadata: LogitsMetadata,
+    ) -> bool:
+        return (
+            self.do_tensor_parallel_all_gather
+            and not self.use_attn_tp_group
+            and not self.do_tensor_parallel_all_gather_dp_attn
+            and not self.final_logit_softcapping
+            and logits.is_cuda
+            and logits.dim() == 2
+            and logits.is_contiguous()
+            and logits.shape[-1] == vocab_shard_spec.shard_width()
+            and not self._can_use_tp_lm_head_all_to_all(
+                logits, local_hidden_states, lm_head, logits_metadata
+            )
+        )
+
+    def _can_gather_cast_fused(
+        self,
+        logits: torch.Tensor,
+        local_hidden_states: torch.Tensor,
+        lm_head: VocabParallelEmbedding,
+        logits_metadata: LogitsMetadata,
+    ) -> bool:
+        # SGLANG_GATHER_CAST_LOGITS=1 (ROCm): BF16 vocab shards all-gathered rank-major, then one kernel writes the
+        # vocab-major FP32 logits, instead of the all_gather's vocab-major copy followed by the FP32 copy. Exact.
+        return (
+            _GATHER_CAST_LOGITS
+            and self.do_tensor_parallel_all_gather
+            and not self.use_attn_tp_group
+            and not self.do_tensor_parallel_all_gather_dp_attn
+            and not self.final_logit_softcapping
+            and logits.is_cuda
+            and logits.dtype == torch.bfloat16
+            and logits.dim() == 2
+            and logits.is_contiguous()
+            and not self._can_use_tp_lm_head_all_to_all(
+                logits, local_hidden_states, lm_head, logits_metadata
+            )
+        )
+
+    def _gather_cast_fused(
+        self,
+        logits: torch.Tensor,
+        logits_metadata: LogitsMetadata,
+        use_buffer: bool,
+    ) -> torch.Tensor:
+        group = get_parallel().tp_group
+        num_tokens, shard_width = logits.shape
+        gathered = torch.empty(
+            (group.world_size, num_tokens, shard_width),
+            dtype=logits.dtype,
+            device=logits.device,
+        )
+        group.all_gather_into_tensor(gathered.view(-1, shard_width), logits)
+        width = min(self.vocab_size, group.world_size * shard_width)
+        output = logits_metadata.next_token_logits_buffer if use_buffer else None
+        if output is None or tuple(output.shape) != (num_tokens, width):
+            output = torch.empty(
+                (num_tokens, width), dtype=torch.float32, device=logits.device
+            )
+        return gathered_logits_to_fp32(gathered, output)
 
     def is_deferred_shard(self, logits: torch.Tensor) -> bool:
         return self.defer_verify_gather and logits.shape[-1] < self.vocab_size

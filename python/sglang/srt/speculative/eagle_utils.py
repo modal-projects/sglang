@@ -21,7 +21,8 @@ from sglang.srt.mem_cache.allocation_sizing import (
     get_alloc_reserve_per_decode,
     page_aligned_decode_alloc_lens,
 )
-from sglang.srt.runtime_context import get_spec
+from sglang.srt.runtime_context import get_exec, get_spec
+from sglang.srt.speculative import vocab_shard_spec
 from sglang.srt.utils import (
     is_cpu,
     is_cuda,
@@ -980,7 +981,39 @@ def eagle_sample(
             next_token_logits, temperatures=expanded_temperature
         )  # (bs * num_draft_tokens, vocab_size)
         maybe_detect_nan(target_probs, "v2 verify: target_probs after softmax")
-        if sampling_info.need_top_k_sampling:
+        if get_exec().kernel.sampling_backend == "pytorch" and (
+            sampling_info.need_top_k_sampling or sampling_info.need_top_p_sampling
+        ):
+            # Rejection sampling is lossless only against the distribution the
+            # non-speculative sampler draws from, so filter with the sampler's own
+            # code (modal-projects/sglang#82). The renorm kernels keep every tie at
+            # the top-p pivot instead.
+            from sglang.srt.layers.sampler import (
+                top_k_top_p_normalize_probs_torch,
+                use_exact_top_p,
+            )
+
+            target_probs = top_k_top_p_normalize_probs_torch(
+                target_probs,
+                torch.repeat_interleave(
+                    sampling_info.top_ks, verify_input.draft_token_num, dim=0
+                ),
+                torch.repeat_interleave(
+                    sampling_info.top_ps, verify_input.draft_token_num, dim=0
+                ),
+                max_top_k=(
+                    getattr(sampling_info, "max_top_k", None)
+                    if getattr(sampling_info, "sampling_seed", None) is None
+                    else None
+                ),
+                exact_top_p=use_exact_top_p(
+                    sampling_info.need_top_k_sampling,
+                    getattr(sampling_info, "sampling_seed", None),
+                    sampling_info.need_min_p_sampling,
+                ),
+            )
+            maybe_detect_nan(target_probs, "v2 verify: target_probs after top_k_top_p")
+        elif sampling_info.need_top_k_sampling:
             target_probs = top_k_renorm_prob(
                 target_probs,
                 torch.repeat_interleave(
@@ -988,7 +1021,9 @@ def eagle_sample(
                 ),
             )  # (bs * num_draft_tokens, vocab_size)
             maybe_detect_nan(target_probs, "v2 verify: target_probs after top_k_renorm")
-        if sampling_info.need_top_p_sampling:
+        if sampling_info.need_top_p_sampling and not (
+            get_exec().kernel.sampling_backend == "pytorch"
+        ):
             target_probs = top_p_renorm_prob(
                 target_probs,
                 torch.repeat_interleave(
@@ -1002,9 +1037,13 @@ def eagle_sample(
             if use_rejection_sampling
             else torch.zeros_like(target_probs)
         )
+        # Draft distribution kept in this rank's vocab columns (SGLANG_VOCAB_SHARD_SPEC_SAMPLING).
+        sharded_draft = use_rejection_sampling and vocab_shard_spec.is_sharded_draft_probs(
+            draft_probs
+        )
         # Defense-in-depth behind the spec_hook startup allowlist: validate
         # the actual kernel inputs before the Triton kernel.
-        if use_rejection_sampling and (
+        if use_rejection_sampling and not sharded_draft and (
             draft_probs is None or draft_probs.shape[-1] != target_probs.shape[-1]
         ):
             raise ValueError(
@@ -1020,23 +1059,36 @@ def eagle_sample(
             candidates=candidates,
             device=device,
         )
-        sampling_fn(
-            predicts=predict,  # mutable
-            accept_index=accept_index,  # mutable
-            accept_token_num=num_correct_drafts,  # mutable
-            candidates=candidates,
-            # kwarg LHS retained as `retrive_*` to match sgl_kernel op schema.
-            retrive_index=verify_input.retrieve_index,
-            retrive_next_token=verify_input.retrieve_next_token,
-            retrive_next_sibling=verify_input.retrieve_next_sibling,
-            uniform_samples=coins,
-            uniform_samples_for_final_sampling=coins_for_final_sampling,
-            target_probs=target_probs,
-            draft_probs=draft_probs,
-            threshold_single=get_spec().speculative_accept_threshold_single,
-            threshold_acc=get_spec().speculative_accept_threshold_acc,
-            deterministic=True,
-        )
+        if sharded_draft:
+            vocab_shard_spec.chain_sampling_sharded(
+                predicts=predict,  # mutable
+                accept_index=accept_index,  # mutable
+                accept_token_num=num_correct_drafts,  # mutable
+                candidates=candidates,
+                retrive_index=verify_input.retrieve_index,
+                uniform_samples=coins,
+                uniform_samples_for_final_sampling=coins_for_final_sampling,
+                target_probs=target_probs,
+                draft_probs=draft_probs,
+            )
+        else:
+            sampling_fn(
+                predicts=predict,  # mutable
+                accept_index=accept_index,  # mutable
+                accept_token_num=num_correct_drafts,  # mutable
+                candidates=candidates,
+                # kwarg LHS retained as `retrive_*` to match sgl_kernel op schema.
+                retrive_index=verify_input.retrieve_index,
+                retrive_next_token=verify_input.retrieve_next_token,
+                retrive_next_sibling=verify_input.retrieve_next_sibling,
+                uniform_samples=coins,
+                uniform_samples_for_final_sampling=coins_for_final_sampling,
+                target_probs=target_probs,
+                draft_probs=draft_probs,
+                threshold_single=get_spec().speculative_accept_threshold_single,
+                threshold_acc=get_spec().speculative_accept_threshold_acc,
+                deterministic=True,
+            )
         del (
             expanded_temperature,
             target_probs,

@@ -37,6 +37,7 @@ from typing import (
 )
 
 from openai.types.responses import (
+    ResponseCustomToolCall,
     ResponseFunctionToolCall,
     ResponseInputItemParam,
     ResponseOutputItem,
@@ -1202,32 +1203,53 @@ class ChatCompletionRequest(PDRoutingFields):
             or sampling_params.get("json_schema")
         )
 
-        if tool_call_constraint and has_existing_constraints:
-            if tool_call_constraint[0] != "full_assistant_ebnf" and (
-                self.tool_choice == "required"
-                or isinstance(self.tool_choice, ToolChoice)
-            ):
-                raise ValueError(
-                    "tool_choice 'required' or a named tool cannot be combined with "
-                    "response_format, regex, or ebnf: the tool-call constraint and the "
-                    "output constraint cannot both be honored."
-                )
-            logger.warning("Constrained decoding is not compatible with tool calls.")
-        elif tool_call_constraint:
-            constraint_type, constraint_value = tool_call_constraint
+        def apply_tool_call_constraint(
+            constraint: ToolCallConstraint,
+            params: Dict[str, Any],
+        ) -> None:
+            constraint_type, constraint_value = constraint
             if constraint_type == "structural_tag":
-                sampling_params[constraint_type] = convert_json_schema_to_str(
+                params[constraint_type] = convert_json_schema_to_str(
                     constraint_value.model_dump(by_alias=True)
                 )
             elif constraint_type == "json_schema":
-                sampling_params[constraint_type] = convert_json_schema_to_str(
+                params[constraint_type] = convert_json_schema_to_str(
                     constraint_value  # type: ignore
                 )
             elif constraint_type == "full_assistant_ebnf":
-                sampling_params["ebnf"] = constraint_value
-                sampling_params["ebnf_full_assistant"] = True
+                params["ebnf"] = constraint_value
+                params["ebnf_full_assistant"] = True
             else:
-                sampling_params[constraint_type] = constraint_value
+                params[constraint_type] = constraint_value
+
+        if tool_call_constraint and has_existing_constraints:
+            if self.tool_choice == "required":
+                logger.warning(
+                    "tool_choice='required' is overriding existing constrained "
+                    "decoding parameters."
+                )
+                for constraint_type in (
+                    "regex",
+                    "ebnf",
+                    "structural_tag",
+                    "json_schema",
+                ):
+                    sampling_params.pop(constraint_type, None)
+                apply_tool_call_constraint(tool_call_constraint, sampling_params)
+            elif tool_call_constraint[0] != "full_assistant_ebnf" and isinstance(
+                self.tool_choice, ToolChoice
+            ):
+                raise ValueError(
+                    "A named tool_choice cannot be combined with response_format, "
+                    "regex, or ebnf: the tool-call constraint and the output "
+                    "constraint cannot both be honored."
+                )
+            else:
+                logger.warning(
+                    "Constrained decoding is not compatible with tool calls."
+                )
+        elif tool_call_constraint:
+            apply_tool_call_constraint(tool_call_constraint, sampling_params)
 
         return sampling_params
 
@@ -1807,9 +1829,40 @@ class ResponseTool(BaseModel):
     format: Optional[Dict[str, Any]] = None
 
     @model_validator(mode="after")
-    def validate_function_tool(self) -> ResponseTool:
+    def validate_tool(self) -> ResponseTool:
         if self.type == "function" and not self.name:
             raise ValueError("Function tools must include a name.")
+        if self.type == "namespace" and self.tools is not None:
+            if not self.name:
+                raise ValueError("Namespace tools must include a name")
+            for child in self.tools:
+                if child.get("type") not in ("function", "custom") or not child.get(
+                    "name"
+                ):
+                    raise ValueError(
+                        "Namespace entries must be named function or custom tools"
+                    )
+                ResponseTool.model_validate(child)
+        return self
+
+
+class ResponseAdditionalTools(BaseModel):
+    type: Literal["additional_tools"]
+    role: Literal["developer"]
+    tools: List[ResponseTool]
+
+    @model_validator(mode="after")
+    def validate_tools(self) -> ResponseAdditionalTools:
+        for tool in self.tools:
+            if tool.type not in ("function", "custom", "namespace"):
+                raise ValueError(
+                    "additional_tools supports function, custom and namespace tools, "
+                    f"got {tool.type!r}"
+                )
+            if not tool.name:
+                raise ValueError("additional_tools entries must include a name")
+            if tool.type == "namespace" and tool.tools is None:
+                raise ValueError("Namespace tools must include a tools list")
         return self
 
 
@@ -1827,6 +1880,7 @@ ResponseInputOutputItem: TypeAlias = Union[
     ResponseInputItemParam,
     "ResponseReasoningItem",
     ResponseFunctionToolCall,
+    ResponseCustomToolCall,
 ]
 
 
@@ -1849,7 +1903,7 @@ class ResponsesRequest(PDRoutingFields):
     ] = None
     # Accept dict-shaped items as the loose arm; downstream normalization
     # handles replayed shapes that don't satisfy every openai TypedDict.
-    input: Union[str, List[ResponseInputOutputItem], List[Dict[str, Any]]]
+    input: Union[str, List[Union[ResponseInputOutputItem, Dict[str, Any]]]]
     instructions: Optional[str] = None
     max_output_tokens: Optional[int] = None
     max_tool_calls: Optional[int] = None
@@ -1960,6 +2014,16 @@ class ResponsesRequest(PDRoutingFields):
         if not isinstance(item, dict):
             return item
 
+        if item.get("type") == "additional_tools":
+            return ResponseAdditionalTools.model_validate(item).model_dump(
+                exclude_none=True
+            )
+
+        if item.get("type") == "function_call" and item.get("namespace"):
+            return ResponseFunctionToolCall.model_validate(item)
+        if item.get("type") == "custom_tool_call" and item.get("namespace"):
+            return ResponseCustomToolCall.model_validate(item)
+
         # an output item replayed into input carries a string id; without this it'd
         # be read as an item-reference, drop its content, and fail as an empty {}.
         # input-item ids aren't resolved server-side, so just drop it.
@@ -2025,6 +2089,8 @@ class ResponsesRequest(PDRoutingFields):
             "name"
         )
         if tool_choice.get("type") in ("function", "custom") and name:
+            if tool_choice.get("namespace"):
+                name = f"{tool_choice['namespace']}.{name}"
             return {"type": "function", "name": name}
         return "auto"
 
@@ -2345,6 +2411,7 @@ ResponseInputOutputItem: TypeAlias = Union[
     ResponseInputItemParam,
     "ResponseReasoningItem",
     ResponseFunctionToolCall,
+    ResponseCustomToolCall,
 ]
 
 

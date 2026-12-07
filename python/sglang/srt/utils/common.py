@@ -2274,7 +2274,7 @@ def sample_video_frames(video, *, desired_fps: int, max_frames: int) -> list[int
 
 def encode_video(video_path, frame_count_limit=None):
     if not os.path.exists(video_path):
-        logger.error(f"Video {video_path} does not exist")
+        logger.error("Video does not exist")
         return []
 
     if frame_count_limit == 0:
@@ -2373,6 +2373,8 @@ def suppress_noisy_warnings():
     # huggingface_hub uses httpx which logs every HTTP request at INFO level.
     for name in ("httpx", "httpcore"):
         logging.getLogger(name).setLevel(logging.WARNING)
+    # urllib3 warns with the full URL of a media fetch, query string included.
+    logging.getLogger("urllib3").setLevel(logging.ERROR)
 
 
 def suppress_other_loggers():
@@ -2635,6 +2637,8 @@ def configure_logger(server_args, prefix: str = ""):
     # don't inherit the parent's logger state, so this must run here too.
     for name in ("httpx", "httpcore"):
         logging.getLogger(name).setLevel(logging.WARNING)
+    # urllib3 warns with the full URL of a media fetch, query string included.
+    logging.getLogger("urllib3").setLevel(logging.ERROR)
 
     # Server-sent hub warnings (e.g. the unauthenticated-request / HF_TOKEN
     # hint) are deduplicated per process, so a TP-N launch repeats each one N
@@ -3956,12 +3960,26 @@ def is_no_spec_infer_or_topk_one(cfg):
 
 
 # Can be more general if it is used in multiple places (keep it simple and thus not general now)
+# SGLANG_LAZY_BUMP_ALLOCATOR=1: zero the buffer on the first allocate(), so a forward that never allocates (the ROCm
+# DeepSeek / GLM paths) launches no fill kernel.
+_LAZY_BUMP_ALLOCATOR = envs.SGLANG_LAZY_BUMP_ALLOCATOR.get()
+
+
 class BumpAllocator:
     def __init__(self, buffer_size: int, dtype, device):
-        self._buffer = torch.zeros((buffer_size,), dtype=dtype, device=device)
+        self._shape = (buffer_size,)
+        self._dtype = dtype
+        self._device = device
+        self._buffer = (
+            None
+            if _LAZY_BUMP_ALLOCATOR
+            else torch.zeros((buffer_size,), dtype=dtype, device=device)
+        )
         self._pointer = 0
 
     def allocate(self, size: int):
+        if self._buffer is None:
+            self._buffer = torch.zeros(self._shape, dtype=self._dtype, device=self._device)
         assert self._pointer + size <= len(self._buffer)
         output = self._buffer[self._pointer : self._pointer + size]
         self._pointer += size

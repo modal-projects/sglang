@@ -28,6 +28,8 @@ def handle_hicache(server_args: Any):
         or cfg.unified_cache_external_linker_backend != "mooncake"
     ):
         raise ValueError("--enable-linker-mla-dedup requires the Mooncake linker.")
+    if cfg.enable_mla_hicache_host_dedup:
+        validate_mla_hicache_host_dedup(server_args)
     if cfg.enable_unified_cache_external_linker:
         if cfg.enable_hierarchical_cache:
             raise ValueError(
@@ -77,6 +79,26 @@ def handle_hicache(server_args: Any):
 
     # Step 3: DCP compatibility for the L2 (device<->host) path.
     resolve_hicache_dcp_compatibility(server_args)
+
+
+def validate_mla_hicache_host_dedup(server_args: Any):
+    # Rank 0's host copy must hold every rank's KV: only TP-replicated MLA KV
+    # on the L1/L2 path qualifies.
+    cfg = resolving_view(server_args)
+    unsupported = {
+        "--enable-hierarchical-cache is off": not cfg.enable_hierarchical_cache,
+        "--enable-dp-attention": cfg.enable_dp_attention,
+        "--attn-cp-size > 1": cfg.attn_cp_size > 1,
+        "--dcp-size > 1": cfg.dcp_size > 1,
+        "--hicache-storage-backend": cfg.hicache_storage_backend is not None,
+        "--enable-hisparse": cfg.enable_hisparse,
+        "--disaggregation-mode decode": cfg.disaggregation_mode == "decode",
+    }
+    reasons = [name for name, hit in unsupported.items() if hit]
+    if reasons:
+        raise ValueError(
+            "--enable-mla-hicache-host-dedup does not support: " + ", ".join(reasons)
+        )
 
 
 def handle_hicache_ratio_default(server_args: Any):

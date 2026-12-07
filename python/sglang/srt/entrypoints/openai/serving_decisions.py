@@ -25,7 +25,10 @@ from sglang.srt.entrypoints.openai.protocol import (
     is_blank_decision_text,
 )
 from sglang.srt.entrypoints.openai.serving_base import OpenAIServingBase
-from sglang.srt.entrypoints.openai.serving_chat import _CHAT_TEMPLATE_CLIENT_ERRORS
+from sglang.srt.entrypoints.openai.serving_chat import (
+    _CHAT_TEMPLATE_CLIENT_ERRORS,
+    untrusted_chat_template_error,
+)
 from sglang.srt.parser.jinja_template_utils import process_content_for_template_format
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.runtime_context import get_exec
@@ -150,6 +153,9 @@ class OpenAIServingDecisions(OpenAIServingBase):
                 f"prompt_format_version {version} is not served, this server "
                 f"uses version {PROMPT_FORMAT_VERSION}"
             )
+        error = untrusted_chat_template_error(request.chat_template_kwargs)
+        if error is not None:
+            return error
         return self._validate_reasoning(request.chat_template_kwargs)
 
     def _validate_server(self, model: str) -> Optional[str]:

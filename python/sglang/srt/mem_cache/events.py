@@ -20,12 +20,15 @@ it; the recorder owns the queue and needs nothing back from its owner.
 
 from __future__ import annotations
 
+import hashlib
 from typing import TYPE_CHECKING, Any, Iterable, Optional
 
 from sglang.srt.disaggregation.kv_events import (
     AllBlocksCleared,
     BlockRemoved,
     BlockStored,
+    RequestCached,
+    RequestFinished,
     StorageMedium,
     kv_event_namespace_seed,
     namespaced_block_hash,
@@ -33,6 +36,7 @@ from sglang.srt.disaggregation.kv_events import (
 from sglang.srt.mem_cache.utils import (
     compute_node_event_hash_values,
     compute_node_hash_values,
+    get_hash_str,
     hash_str_to_int64,
 )
 
@@ -116,6 +120,84 @@ class KvEventLoraNames(LoRANameTable):
         )
 
 
+def key_namespace_seed(
+    key: Any, lora_names: KvEventLoraNames, dynamo_format: bool
+) -> Optional[bytes]:
+    """The namespace seed of the pages of ``key``, as BlockStored applies it."""
+    if not dynamo_format:
+        return kv_event_namespace_seed(
+            extra_key=(
+                key.extra_key if lora_names.get(key.extra_key) is not None else None
+            ),
+            cache_salt=None,
+        )
+    return kv_event_namespace_seed(extra_key=key.extra_key, cache_salt=key.cache_salt)
+
+
+def key_block_hashes(
+    key: Any, page_size: int, lora_names: KvEventLoraNames, dynamo_format: bool
+) -> list[int]:
+    """Published hash of every full page of ``key`` from the tree root: the
+    hashes BlockStored carries for those pages, whichever node holds them.
+    Built from the key alone, so either TreeCore can publish them."""
+    prior = None
+    if key.cache_salt is not None:
+        prior = hashlib.sha256(
+            b"sglang-cache-salt-v1\0" + key.cache_salt.encode("utf-8")
+        ).hexdigest()
+    namespace_seed = key_namespace_seed(key, lora_names, dynamo_format)
+    return [
+        namespaced_block_hash(hash_str_to_int64(value), namespace_seed=namespace_seed)
+        for value in get_hash_str(key, prior, page_size=page_size)
+    ]
+
+
+def request_cached_event(
+    tag: str,
+    prompt_key: Any,
+    page_size: int,
+    lora_names: KvEventLoraNames,
+    dynamo_format: bool,
+    *,
+    cached_tokens: int,
+    hit_tokens: int,
+    prompt_tokens: int,
+) -> RequestCached:
+    """The tagged request's whole prompt is in the tree: the hashes of its
+    full pages, ``cached_tokens`` of it held by the tree, ``hit_tokens`` of it
+    matched at admission. ``block_hash`` is the last page held, 0 for none."""
+    hashes = key_block_hashes(prompt_key, page_size, lora_names, dynamo_format)
+    held = min(cached_tokens // page_size, len(hashes))
+    return RequestCached(
+        request_tag=tag,
+        block_hash=hashes[held - 1] if held else 0,
+        cached_tokens=cached_tokens,
+        hit_tokens=hit_tokens,
+        prompt_block_hashes=hashes,
+        prompt_tokens=prompt_tokens,
+    )
+
+
+def request_finished_event(
+    tag: str,
+    sequence_key: Any,
+    page_size: int,
+    lora_names: KvEventLoraNames,
+    dynamo_format: bool,
+    *,
+    prompt_pages: int,
+    sequence_tokens: int,
+) -> RequestFinished:
+    """The tagged request finished: the hashes of its sequence's full pages
+    past the first ``prompt_pages``, what its finish checkpoint added."""
+    hashes = key_block_hashes(sequence_key, page_size, lora_names, dynamo_format)
+    return RequestFinished(
+        request_tag=tag,
+        output_block_hashes=hashes[prompt_pages:],
+        sequence_tokens=sequence_tokens,
+    )
+
+
 class KVCacheEventRecorder:
     """Collects KV placement events for one cache.
 
@@ -197,18 +279,7 @@ class KVCacheEventRecorder:
         return hash_str_to_int64(parent_hash_values[-1])
 
     def _namespace_seed(self, node: Any) -> Optional[bytes]:
-        if not self.dynamo_format:
-            return kv_event_namespace_seed(
-                extra_key=(
-                    node.key.extra_key
-                    if self.lora_names.get(node.key.extra_key) is not None
-                    else None
-                ),
-                cache_salt=None,
-            )
-        return kv_event_namespace_seed(
-            extra_key=node.key.extra_key, cache_salt=node.key.cache_salt
-        )
+        return key_namespace_seed(node.key, self.lora_names, self.dynamo_format)
 
     def record_store(
         self, node: Any, medium=None, *, session_id: Optional[str] = None
@@ -269,6 +340,36 @@ class KVCacheEventRecorder:
 
             parent_block_hash = block_hash
             page_index += 1
+
+    def record_request_cached(self, tag: str, prompt_key: Any, **fields) -> None:
+        """Record RequestCached for the request tagged ``tag``: see
+        request_cached_event."""
+        if self.enabled:
+            self.enqueue(
+                request_cached_event(
+                    tag,
+                    prompt_key,
+                    self.page_size,
+                    self.lora_names,
+                    self.dynamo_format,
+                    **fields,
+                )
+            )
+
+    def record_request_finished(self, tag: str, sequence_key: Any, **fields) -> None:
+        """Record RequestFinished for the request tagged ``tag``: see
+        request_finished_event."""
+        if self.enabled:
+            self.enqueue(
+                request_finished_event(
+                    tag,
+                    sequence_key,
+                    self.page_size,
+                    self.lora_names,
+                    self.dynamo_format,
+                    **fields,
+                )
+            )
 
     def record_remove(self, node: Any, medium=None) -> None:
         # One BlockRemoved per radix node.

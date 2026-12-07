@@ -104,10 +104,12 @@ from sglang.srt.speculative.eagle_worker_common import (
     run_eagle_verify,
 )
 from sglang.srt.speculative.pp_draft_embedding import resolve_draft_embed_and_head
+from sglang.srt.speculative import vocab_shard_spec
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import (
     draft_pp_context,
     draft_tp_context,
+    fused_draft_proposal_enabled,
     fast_sample,
     get_plan_stream,
     load_token_map,
@@ -252,6 +254,36 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     f"target to share one vocab, but the draft vocab "
                     f"({draft_vocab_size}) != target vocab ({target_vocab_size})."
                 )
+        if vocab_shard_spec.requested():
+            self._configure_vocab_shard_spec()
+
+    def _configure_vocab_shard_spec(self) -> None:
+        logits_processor = self.draft_runner.model.logits_processor
+        spec = get_spec()
+        reason_off = None
+        if not spec.speculative_use_rejection_sampling:
+            reason_off = "needs rejection sampling"
+        elif spec.speculative_use_block_verification:
+            reason_off = "block verification is not covered"
+        elif self.topk != 1 or self.hot_token_id is not None:
+            reason_off = "needs topk 1 and the full draft vocab"
+        elif not fused_draft_proposal_enabled():
+            reason_off = "needs SGLANG_ROCM_FUSED_DRAFT_PROPOSAL=1 with Gumbel sampling"
+        elif (
+            self.draft_owns_attention
+            or not logits_processor.do_tensor_parallel_all_gather
+            or logits_processor.use_attn_tp_group
+            or logits_processor.do_tensor_parallel_all_gather_dp_attn
+            or logits_processor.use_tp_lm_head_all_to_all
+            or logits_processor.final_logit_softcapping
+        ):
+            reason_off = "draft logits are not a plain TP vocab shard"
+        vocab_shard_spec.configure(
+            vocab=self.target_worker.model_config.vocab_size,
+            shard_width=self.draft_runner.model.lm_head.num_embeddings_per_partition,
+            tp_group=get_parallel().tp_group,
+            reason_off=reason_off,
+        )
 
     def init_attention_backends(self):
         with (
@@ -357,6 +389,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             # Share the embedding and lm_head
             self.draft_runner.model.set_embed_and_head(embed, head)
             maybe_share_target_lm_head()
+            if envs.SGLANG_ROCM_DRAFT_LM_HEAD_FP8.get():
+                _install_fp8_draft_lm_head(self.draft_runner.model)
 
     def _resolve_shared_embed_and_head(self):
         target_runner = self.target_worker.model_runner
@@ -700,6 +734,15 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             return verify_input, parent_list, top_scores_index
         return verify_input
 
+    def _new_shard_draft_probs(self, spec_info: EagleDraftInput) -> torch.Tensor:
+        shard = vocab_shard_spec.shard_width()
+        out = vocab_shard_spec.new_draft_probs(
+            spec_info.topk_p.shape[0], self.speculative_num_steps, spec_info.topk_p.device
+        )
+        out[:, 0, :shard].copy_(vocab_shard_spec.as_shard_probs(spec_info.draft_probs))
+        out[:, 0, shard].copy_(spec_info.topk_p[:, 0])
+        return out
+
     def draft_forward(self, forward_batch: ForwardBatch):
         # Parse args
         spec_info: EagleDraftInput = forward_batch.spec_info
@@ -735,7 +778,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             get_spec().speculative_use_rejection_sampling
             and not forward_batch.sampling_info.is_all_greedy
         )
-        if needs_draft_probs:
+        # [bs, steps, shard + pad] with q(X) in column `shard` (SGLANG_VOCAB_SHARD_SPEC_SAMPLING)
+        shard_draft_probs = None
+        if needs_draft_probs and vocab_shard_spec.shard_width() is not None:
+            shard_draft_probs = self._new_shard_draft_probs(spec_info)
+        elif needs_draft_probs:
             draft_probs_list: List[torch.Tensor] = [spec_info.draft_probs]
 
         topk1_chain_fits = (
@@ -803,6 +850,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                         )
                     ),
                     canary_index_ctx,
+                    vocab_shard_spec.draft_logits_sharded(shard_draft_probs is not None),
                 ):
                     logits_output = self.draft_runner.forward(
                         forward_batch
@@ -813,7 +861,17 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 maybe_detect_inf(
                     logits_output.next_token_logits, f"draft_forward step {i}"
                 )
-                if needs_draft_probs:
+                if shard_draft_probs is not None:
+                    shard = vocab_shard_spec.shard_width()
+                    _, topk_p, topk_index = vocab_shard_spec.sample_draft_proposal_sharded(
+                        logits_output.next_token_logits,
+                        forward_batch.sampling_info.temperatures,
+                        forward_batch.sampling_info.top_ks,
+                        probs_out=shard_draft_probs[:, i + 1, :shard],
+                        qx_out=shard_draft_probs[:, i + 1, shard : shard + 1],
+                    )
+                    forward_batch.positions.add_(1)
+                elif needs_draft_probs:
                     probs, topk_p, topk_index = sample_draft_proposal(
                         logits_output.next_token_logits,
                         forward_batch.sampling_info.temperatures,
@@ -845,19 +903,27 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     forward_batch.positions.add_(1)
                 if self.draft_runner.model_config.model_is_mrope:
                     forward_batch.mrope_positions.add_(1)
+                oob_bound = (
+                    logits_output.next_token_logits.shape[-1]
+                    if shard_draft_probs is None
+                    else self.target_worker.model_config.vocab_size
+                )
                 maybe_detect_oob(
                     topk_index,
                     0,
-                    logits_output.next_token_logits.shape[-1],
-                    f"draft_forward step {i}: topk_index OOB vs vocab_size={logits_output.next_token_logits.shape[-1]}",
+                    oob_bound,
+                    f"draft_forward step {i}: topk_index OOB vs vocab_size={oob_bound}",
                 )
                 if self.hot_token_id is not None:
                     topk_index = self.hot_token_id[topk_index]
                 hidden_states = logits_output.hidden_states
 
-        draft_probs = (
-            torch.stack(draft_probs_list, dim=1) if needs_draft_probs else None
-        )
+        if shard_draft_probs is not None:
+            draft_probs = shard_draft_probs
+        else:
+            draft_probs = (
+                torch.stack(draft_probs_list, dim=1) if needs_draft_probs else None
+            )
 
         # Organize the results
         if draft_tokens_topk1 is not None:
@@ -1037,7 +1103,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         return EagleDraftInput(
             topk_p=topk_p,
             topk_index=topk_index,
-            draft_probs=probs if use_rejection_sampling else None,
+            draft_probs=(
+                vocab_shard_spec.as_shard_probs(probs) if use_rejection_sampling else None
+            ),
             hidden_states=logits_output.hidden_states,
             bonus_tokens=next_token_ids,
             num_tokens_per_req=1,
@@ -1159,9 +1227,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     forward_batch, select_index
                 )
             else:
-                draft_logits_output = self.draft_runner.forward(
-                    forward_batch
-                ).logits_output
+                with vocab_shard_spec.draft_logits_sharded(
+                    get_spec().speculative_use_rejection_sampling
+                ):
+                    draft_logits_output = self.draft_runner.forward(
+                        forward_batch
+                    ).logits_output
 
         maybe_detect_nan(
             draft_logits_output.next_token_logits,
@@ -1180,8 +1251,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 dsa_extend_topk_capture = self.cuda_graph_runner_for_draft_extend.buffers.dsa_seed_topk_capture
             else:
                 dsa_extend_topk_capture = forward_batch.spec_info.dsa_seed_topk_capture
-            # Fancy indexing returns a fresh tensor (detached from the buffer).
-            dsa_seed_topk_indices = dsa_extend_topk_capture[select_index]
+            if can_run_decode_cuda_graph and self.cuda_graph_runner_for_draft_extend.narrow:
+                # The narrow graph publishes one seed row per request, in request order.
+                dsa_seed_topk_indices = dsa_extend_topk_capture[: select_index.shape[0]].clone()
+            else:
+                # Fancy indexing returns a fresh tensor (detached from the buffer).
+                dsa_seed_topk_indices = dsa_extend_topk_capture[select_index]
 
         # Reorganize the spec info for the next batch
         if not can_run_decode_cuda_graph:
@@ -1235,12 +1310,53 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             ret_hidden_states,
         )
         if get_spec().speculative_use_rejection_sampling:
-            next_draft_input.draft_probs = ret_draft_probs
+            next_draft_input.draft_probs = vocab_shard_spec.as_shard_probs(ret_draft_probs)
         if self.seed_dsa_topk_from_draft_extend:
             next_draft_input.dsa_topk_indices = dsa_seed_topk_indices
         next_draft_input.cuda_graph_compatible = not (
             self.seed_dsa_topk_from_draft_extend and dsa_seed_topk_indices is None
         )
+
+
+
+class _Fp8DraftLmHeadMethod:
+    """Draft-only lm_head: per-token dynamic FP8 activations x per-vocab-row FP8 weights (torch._scaled_mm rowwise).
+    Only the draft's proposal distribution changes; target verify keeps the BF16 head, so outputs stay exact."""
+
+    def apply(self, layer, x, bias=None):
+        from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
+
+        x2 = x.reshape(-1, x.shape[-1]).contiguous()
+        xq, xs = scaled_fp8_quant(x2, use_per_token_if_dynamic=True)
+        out = torch._scaled_mm(
+            xq,
+            layer.draft_fp8_weight.t(),
+            scale_a=xs.float().view(-1, 1),
+            scale_b=layer.draft_fp8_scale.view(1, -1),
+            out_dtype=x.dtype,
+        )
+        if bias is not None:
+            out = out + bias
+        return out.view(*x.shape[:-1], out.shape[-1])
+
+
+def _install_fp8_draft_lm_head(draft_model) -> None:
+    """SGLANG_ROCM_DRAFT_LM_HEAD_FP8=1: give the draft its own lm_head object (a shallow copy, so the target's module
+    and BF16 weight are untouched) carrying a per-row FP8 copy of the shared head weight and the FP8 method above."""
+    import copy
+
+    from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype, fp8_max
+
+    head = draft_model.lm_head
+    w = head.weight.detach()
+    scale = (w.float().abs().amax(dim=1) / fp8_max).clamp(min=1e-12)
+    wq = (w.float() / scale[:, None]).clamp(-fp8_max, fp8_max).to(fp8_dtype).contiguous()
+    draft_head = copy.copy(head)
+    object.__setattr__(draft_head, "quant_method", _Fp8DraftLmHeadMethod())
+    object.__setattr__(draft_head, "draft_fp8_weight", wq)
+    object.__setattr__(draft_head, "draft_fp8_scale", scale.contiguous())
+    draft_model.lm_head = draft_head
+    logger.info("Draft lm_head: FP8 per-row copy %s (target head stays BF16)", tuple(wq.shape))
 
 
 class EAGLEWorkerV2(BaseSpecWorker):

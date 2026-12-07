@@ -32,7 +32,10 @@ from sglang.srt.mem_cache.pool_host.mha import (
     MHATokenToKOnlyPoolHost,
     get_mha_host_pool_cls,
 )
-from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
+from sglang.srt.mem_cache.pool_host.mla import (
+    MLAHostAllocation,
+    MLATokenToKVPoolHost,
+)
 from sglang.srt.mem_cache.pool_host.qsa import QSAIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
@@ -165,6 +168,7 @@ def build_kv_host_pool(
     host_size: Optional[float] = None,
     mtp_draft_device_pools: tuple[Any, ...] = (),
     pool_label: str = "kv",
+    is_dummy: bool = False,
 ):
     if use_mla is None:
         use_mla = is_mla_pool(kv_pool)
@@ -208,6 +212,23 @@ def build_kv_host_pool(
         )
     else:
         kwargs.update(mha_kwargs)
+    if is_dummy:
+        # MLA host dedup: an allocator-only pool with the source rank's
+        # geometry, so every rank makes the same host-slot decisions.
+        assert use_mla, "MLA host dedup builds MLA host pools only"
+        draft_layer_num = len(kwargs["draft_buffer_infos"])
+        host_input = MLAHostAllocation(
+            dtype=host_input.dtype,
+            kv_lora_rank=host_input.kv_lora_rank,
+            qk_rope_head_dim=host_input.qk_rope_head_dim,
+            kv_cache_dim=override_kv_cache_dim,
+            size_per_token=override_kv_cache_dim
+            * host_input.dtype.itemsize
+            * (kwargs["target_layer_num"] + draft_layer_num),
+            draft_layer_num=draft_layer_num,
+            packed_fp8=host_input.packed_fp8,
+        )
+        kwargs["draft_buffer_infos"] = ()
     parallel = get_parallel()
     if parallel.dcp_enabled:
         assert use_mla, (
@@ -1524,21 +1545,28 @@ def build_hybrid_mamba_swa_stack(
 def build_host_pool_group(
     *,
     config: HostPoolGroupConfig,
+    is_dummy: bool = False,
 ) -> HostPoolGroup:
-    """Allocate host pools and transfer entries from prepared configs."""
+    """Allocate host pools and transfer entries from prepared configs.
+
+    is_dummy builds allocator-only pools (MLA host dedup, non-source ranks).
+    """
     root = config.pools[0]
     root_host_pool = build_kv_host_pool(
         kv_pool=root.decl.device_pool,
         page_size=config.transfer_page_size,
         mtp_draft_device_pools=root.packed_draft_device_pools,
+        is_dummy=is_dummy,
     )
     return HostPoolGroup(
-        _build_pool_entries(config=config, root_host_pool=root_host_pool)
+        _build_pool_entries(
+            config=config, root_host_pool=root_host_pool, is_dummy=is_dummy
+        )
     )
 
 
 def _build_pool_entries(
-    *, config: HostPoolGroupConfig, root_host_pool: Any
+    *, config: HostPoolGroupConfig, root_host_pool: Any, is_dummy: bool = False
 ) -> list[PoolEntry]:
     host_pools = {config.pools[0].decl.pool_name: root_host_pool}
     entries = []
@@ -1550,6 +1578,7 @@ def _build_pool_entries(
                 anchor_host=host_pools[decl.layout_source],
                 allocator_type=_get_allocator_type(),
                 packed_draft_device_pools=pool_config.packed_draft_device_pools,
+                **({"is_dummy": True} if is_dummy else {}),
             )
         entries.append(
             build_pool_entry(
@@ -2282,6 +2311,47 @@ class _PlainKvStrategy(StackStrategy):
         )
 
 
+def _build_dedup_host_pool_group(
+    config: HostPoolGroupConfig, mla_host_dedup: Any, tp_group: Any
+) -> HostPoolGroup:
+    """Build host pools, allocating them only on the dedup source rank.
+
+    The source rank's pools hold the KV for its whole dedup group, so its host
+    budget is the group's combined share of this node.
+    """
+    if mla_host_dedup is None:
+        return build_host_pool_group(config=config)
+    import torch
+
+    from sglang.srt.mem_cache.mla_host_dedup import mla_dedup_rank_and_size
+    from sglang.srt.mem_cache.pool_host.base import (
+        host_memory_budget_bytes,
+        host_memory_budget_scope,
+    )
+
+    if mla_host_dedup.is_src:
+        budget = host_memory_budget_bytes() * mla_dedup_rank_and_size()[1]
+        with host_memory_budget_scope(budget):
+            group = build_host_pool_group(config=config)
+    else:
+        group = build_host_pool_group(config=config, is_dummy=True)
+    # Allocator-only pools must match the source's slot counts exactly, or
+    # ranks would place the same KV in different host slots.
+    sizes = torch.tensor(
+        [entry.host_pool.size for entry in group.entry_map.values()],
+        dtype=torch.int64,
+    )
+    lo, hi = sizes.clone(), sizes.clone()
+    torch.distributed.all_reduce(lo, op=torch.distributed.ReduceOp.MIN, group=tp_group)
+    torch.distributed.all_reduce(hi, op=torch.distributed.ReduceOp.MAX, group=tp_group)
+    if not torch.equal(lo, hi):
+        raise RuntimeError(
+            f"MLA host dedup: host pool sizes differ across ranks "
+            f"(min={lo.tolist()}, max={hi.tolist()})"
+        )
+    return group
+
+
 class _DsaStrategy(StackStrategy):
     def matches(self, kvcache, components):
         from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
@@ -2320,7 +2390,21 @@ class _DsaStrategy(StackStrategy):
             transfer_page_size=params.page_size,
             packed_draft_device_pools=params.mtp_draft_device_pools,
         )
-        host_pool_group = build_host_pool_group(config=config)
+        from sglang.srt.mem_cache.mla_host_dedup import (
+            maybe_create_mla_host_dedup_context,
+        )
+
+        mla_host_dedup = maybe_create_mla_host_dedup_context(
+            kvcache,
+            params.tp_cache_group,
+            params.attn_cp_cache_group,
+            params.attn_tp_cache_group,
+            storage_backend,
+            enabled=get_memory().enable_mla_hicache_host_dedup,
+        )
+        host_pool_group = _build_dedup_host_pool_group(
+            config, mla_host_dedup, params.tp_cache_group
+        )
         cache_controller = HybridCacheController(
             params.token_to_kv_pool_allocator,
             host_pool_group,
@@ -2340,6 +2424,7 @@ class _DsaStrategy(StackStrategy):
             transfer_layer_id_max=kvcache.layer_num,
             enable_storage_metrics=enable_storage_metrics,
             host_memory_mode=get_memory().hicache_host_memory_mode,
+            mla_host_dedup=mla_host_dedup,
         )
         return StackBuildResult(
             host_pool_group=host_pool_group,

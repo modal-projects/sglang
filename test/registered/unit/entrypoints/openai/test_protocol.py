@@ -70,6 +70,7 @@ class TestChatCompletionRequest(unittest.TestCase):
 
     def test_full_assistant_ebnf_preserves_explicit_output_constraints(self):
         constraint = ("full_assistant_ebnf", 'root ::= "generated"')
+        tools = [{"type": "function", "function": {"name": "search"}}]
         for explicit in (
             {},
             {"ebnf": 'root ::= "OK"'},
@@ -79,7 +80,8 @@ class TestChatCompletionRequest(unittest.TestCase):
                 request = ChatCompletionRequest(
                     model="test",
                     messages=[{"role": "user", "content": "Hi"}],
-                    tool_choice="required",
+                    tools=tools,
+                    tool_choice="auto",
                     **explicit,
                 )
                 params = request.to_sampling_params([], {}, constraint)
@@ -92,6 +94,64 @@ class TestChatCompletionRequest(unittest.TestCase):
                     )
                 else:
                     self.assertEqual(params["ebnf"], constraint[1])
+
+    def test_required_full_assistant_ebnf_overrides_output_constraints(self):
+        constraint = ("full_assistant_ebnf", 'root ::= "generated"')
+        for explicit in (
+            {"ebnf": 'root ::= "OK"'},
+            {"response_format": {"type": "json_object"}},
+        ):
+            with self.subTest(explicit=explicit):
+                request = ChatCompletionRequest(
+                    model="test",
+                    messages=[{"role": "user", "content": "Hi"}],
+                    tool_choice="required",
+                    **explicit,
+                )
+                params = request.to_sampling_params([], {}, constraint)
+                self.assertTrue(params["ebnf_full_assistant"])
+                self.assertEqual(params["ebnf"], constraint[1])
+                self.assertNotIn("json_schema", params)
+
+    def test_required_tool_constraint_overrides_response_format(self):
+        req = ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "user", "content": "Hi"}],
+            tool_choice="required",
+            response_format={
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "final_answer",
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "answer": {"type": "string"},
+                        },
+                        "required": ["answer"],
+                    },
+                },
+            },
+        )
+        tool_schema = {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "enum": ["search"]},
+                    "parameters": {"type": "object", "properties": {}},
+                },
+                "required": ["name", "parameters"],
+            },
+        }
+
+        params = req.to_sampling_params(
+            stop=[],
+            model_generation_config={},
+            tool_call_constraint=("json_schema", tool_schema),
+        )
+
+        self.assertEqual(json.loads(params["json_schema"]), tool_schema)
 
     def test_json_schema_strict_requires_json_boolean(self):
         base_request = {

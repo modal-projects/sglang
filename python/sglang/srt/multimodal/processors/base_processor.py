@@ -25,6 +25,7 @@ from PIL import Image
 from transformers import BaseImageProcessor
 
 from sglang.srt import platforms
+from sglang.srt.observability.log_redaction import redact_exception
 from sglang.srt.managers.schedule_batch import (
     Modality,
     MultimodalDataItem,
@@ -1371,11 +1372,12 @@ class BaseMultimodalProcessor(ABC):
             try:
                 result = await asyncio.wrap_future(future)
             except ValueError as e:
+                # The message quotes the media source the client sent.
                 logger.info(
                     "[load_mm_data(simple)] invalid %s data at index=%d: %s",
                     modality.name,
                     idx,
-                    e,
+                    redact_exception(e),
                 )
                 raise ValueError(
                     f"An exception occurred while loading {modality.name} data "
@@ -1898,7 +1900,7 @@ class BaseMultimodalProcessor(ABC):
                     )
                 except Exception as e:
                     logger.warning(
-                        f"Due to {e}, falling back to decode+retokenize, which may change prompt length (token drift)."
+                        f"Due to {redact_exception(e)}, falling back to decode+retokenize, which may change prompt length (token drift)."
                     )
         else:
             ret = None

@@ -52,6 +52,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     ToolChoice,
     ToolChoiceFuncName,
 )
+from sglang.srt.observability.log_redaction import redact_content, redact_text
 from sglang.srt.observability.req_time_stats import monotonic_time
 
 if TYPE_CHECKING:
@@ -555,6 +556,7 @@ class AnthropicServing:
             "model": anthropic_request.model,
             "max_tokens": anthropic_request.max_tokens,
             "stream": anthropic_request.stream or False,
+            "cache_salt": anthropic_request.cache_salt,
             **anthropic_request.pd_routing_kwargs(),
         }
 
@@ -637,7 +639,7 @@ class AnthropicServing:
         if anthropic_request.betas:
             logger.info(
                 "Anthropic request opted into betas %s — no-op locally",
-                anthropic_request.betas,
+                redact_content(anthropic_request.betas),
             )
 
         # Convert tools. Deferred tools stay in the list with defer_loading=True;
@@ -759,7 +761,9 @@ class AnthropicServing:
             raise
         except HTTPException as e:
             logger.warning(
-                "Non-streaming request rejected: %s %s", e.status_code, e.detail
+                "Non-streaming request rejected: %s %s",
+                e.status_code,
+                redact_text(e.detail),
             )
             return self._error_response(
                 status_code=e.status_code,
@@ -1097,7 +1101,7 @@ class AnthropicServing:
                     logger.warning(
                         "Forwarding upstream stream error (%s): %s",
                         error_type,
-                        error_message,
+                        redact_text(error_message),
                     )
                     for frame in _flush_on_error(error_type, error_message):
                         yield frame
@@ -1106,7 +1110,7 @@ class AnthropicServing:
                 logger.warning(
                     "Failed to parse Anthropic stream chunk (%s): %s",
                     type(e).__name__,
-                    data_str[:200],
+                    redact_text(data_str[:200]),
                 )
                 for frame in _flush_on_error("api_error", "Stream processing error"):
                     yield frame
@@ -1223,8 +1227,8 @@ class AnthropicServing:
                         if content_block_type != "tool_use":
                             logger.warning(
                                 "Dropping tool_call argument delta with no "
-                                "open tool_use block: %r",
-                                (tc_func.arguments or "")[:100],
+                                "open tool_use block: %s",
+                                redact_content(tc_func.arguments[:100]),
                             )
                             continue
                         yield _emit(
@@ -1289,10 +1293,10 @@ class AnthropicServing:
                     # tool call is never indistinguishable from a real
                     # one when something downstream goes wrong.
                     logger.warning(
-                        "Tool %r emitted invalid JSON arguments: %r — "
+                        "Tool %s emitted invalid JSON arguments: %s — "
                         "defaulting to empty input",
-                        tool_call.function.name,
-                        (raw_args or "")[:200],
+                        redact_content(tool_call.function.name),
+                        redact_content((raw_args or "")[:200]),
                     )
                     tool_input = {}
 
@@ -1400,7 +1404,7 @@ class AnthropicServing:
                 "Anthropic error response %s (exception=%s): %s",
                 error_type,
                 exception_name,
-                message,
+                redact_text(message),
             )
         error_resp = AnthropicErrorResponse(
             error=AnthropicError(type=error_type, message=message)

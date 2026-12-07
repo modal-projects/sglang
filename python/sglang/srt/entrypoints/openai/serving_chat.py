@@ -12,6 +12,7 @@ from enum import Enum
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, AsyncGenerator, Dict, List, Optional, Union
 
+from sglang.srt.observability.log_redaction import redact_effort, redact_exception
 from sglang.srt.runtime_context import get_model, get_serving
 
 
@@ -268,6 +269,20 @@ def _build_video_config(request: ChatCompletionRequest) -> dict[str, Any] | None
         # a model-specific public processor option.
         config["_question"] = question
     return config or None
+
+
+def untrusted_chat_template_error(chat_template_kwargs: dict | None) -> str | None:
+    """Error for a client-supplied ``chat_template`` the server does not accept."""
+    if (
+        chat_template_kwargs
+        and "chat_template" in chat_template_kwargs
+        and not get_serving().trust_request_chat_template
+    ):
+        return (
+            "Request-supplied chat_template is not allowed. Start the server "
+            "with --trust-request-chat-template to permit it."
+        )
+    return None
 
 
 class OpenAIServingChat(OpenAIServingBase):
@@ -644,9 +659,9 @@ class OpenAIServingChat(OpenAIServingBase):
                 "max",
             ):
                 logger.warning(
-                    "Kimi K3 does not support reasoning_effort=%r; using the "
+                    "Kimi K3 does not support reasoning_effort=%s; using the "
                     "encoder default.",
-                    request.reasoning_effort,
+                    redact_effort(request.reasoning_effort),
                 )
 
             effective_tools = self._effective_tools(request)
@@ -751,10 +766,10 @@ class OpenAIServingChat(OpenAIServingBase):
             return effort
         if value is not None and value != "none":
             logger.warning(
-                "DeepSeek-V4.1 does not support reasoning_effort=%r; using the "
+                "DeepSeek-V4.1 does not support reasoning_effort=%s; using the "
                 "default %r (low/high/xhigh/max, a float in [0, 0.99], or an "
                 "integer budget in [1, 100] via chat_template_kwargs are accepted).",
-                value,
+                redact_effort(value),
                 self._dsv41_default_reasoning_effort,
             )
         return self._dsv41_default_reasoning_effort
@@ -1369,6 +1384,10 @@ class OpenAIServingChat(OpenAIServingBase):
         self, request: ChatCompletionRequest, is_multimodal: bool
     ) -> MessageProcessingResult:
         """Process chat messages and apply chat template"""
+        # Only what the client sent, before server defaults are merged in.
+        error = untrusted_chat_template_error(request.chat_template_kwargs)
+        if error is not None:
+            raise ValueError(error)
         if self.default_chat_template_kwargs:
             ctk = dict(request.chat_template_kwargs or {})
             for k, v in self.default_chat_template_kwargs.items():
@@ -1400,6 +1419,7 @@ class OpenAIServingChat(OpenAIServingBase):
         # `ignore_eos`, so only install it when the request allows tool calls.
         glm_constraint = (
             self.tool_call_parser == "glm47"
+            and envs.SGLANG_ENABLE_GLM47_FULL_ASSISTANT_CONSTRAINT.get()
             and bool(effective_tools)
             and request.tool_choice != "none"
             and not any(tool.function.strict for tool in effective_tools)
@@ -1712,6 +1732,8 @@ class OpenAIServingChat(OpenAIServingBase):
             for msg_dict in copy.deepcopy(messages):
                 if msg_dict.get("content") is None:
                     msg_dict["content"] = ""
+                if msg_dict.get("role") == "developer":
+                    msg_dict["role"] = "system"
 
                 # Process content based on detected template format
                 processed_msg = process_content_for_template_format(
@@ -1968,21 +1990,23 @@ class OpenAIServingChat(OpenAIServingBase):
         """Handle streaming chat completion request"""
         generator = self._generate_chat_stream(adapted_request, request, raw_request)
 
-        # Kick-start the generator to trigger validation before HTTP 200 is sent.
-        # If validation fails (e.g., context length exceeded), we can still return
-        # a proper HTTP 400 error response instead of streaming it as SSE payload.
+        # Prime the stream: an immediate validation error (e.g. context length
+        # exceeded) still returns HTTP 400, while a slow first token commits
+        # the response after one keep-alive interval and emits SSE comments
+        # during every silence, so upstream proxies do not time out the
+        # connection while the request queues or prefills.
+        from sglang.srt.entrypoints.sse_keepalive import (
+            prime_sse_stream,
+            stream_sse_with_keepalives,
+        )
+
         try:
-            first_chunk = await generator.__anext__()
+            primed = await prime_sse_stream(generator)
         except ValueError as e:
             return self.create_error_response(str(e))
 
-        async def prepend_first_chunk():
-            yield first_chunk
-            async for chunk in generator:
-                yield chunk
-
         return StreamingResponse(
-            prepend_first_chunk(),
+            stream_sse_with_keepalives(generator, primed=primed),
             media_type="text/event-stream",
             background=self.tokenizer_manager.create_abort_task(adapted_request),
         )
@@ -2463,7 +2487,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     )
                     reasoning_text, text = parser.parse_non_stream(text)
                 except Exception as e:
-                    logger.error(f"Reasoning parsing error: {e}")
+                    logger.error(f"Reasoning parsing error: {redact_exception(e)}")
                     return self.create_error_response(
                         "Failed to parse reasoning content",
                         err_type="InternalServerError",
@@ -2719,7 +2743,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         finish_reason["matched"] = None
                     return ToolCallProcessingResult(tool_calls, text, finish_reason)
                 except Exception as e:
-                    logger.error(f"Tool call parsing error: {e}")
+                    logger.error(f"Tool call parsing error: {redact_exception(e)}")
                     return ToolCallProcessingResult(None, text, finish_reason)
 
             if is_required and detector_owns_format:
@@ -2777,7 +2801,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     )
                 return ToolCallProcessingResult(tool_calls, "", finish_reason)
             except Exception as e:
-                logger.error(f"Tool call parsing error: {e}")
+                logger.error(f"Tool call parsing error: {redact_exception(e)}")
                 logger.debug("Unparsed required tool call output: %r", text[:2000])
                 finish_reason["type"] = original_finish_type
                 return ToolCallProcessingResult(None, text, finish_reason)

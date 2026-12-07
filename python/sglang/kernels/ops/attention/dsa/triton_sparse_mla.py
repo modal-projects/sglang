@@ -10,6 +10,7 @@ for native CDNA MFMA tile alignment.
 """
 
 import contextlib
+import os
 import functools
 
 import torch
@@ -1030,6 +1031,65 @@ def _sparse_mla_reduce_kernel(
     )
 
 
+# SGLANG_SPARSE_MLA_REDUCE_ABSORB=1: target-verify attention leaves its split-K partials unreduced and the MLA
+# v-absorb GEMM combines them while loading its A tiles (sparse_mla_reduce_absorb.py, bit-identical to this reduce
+# followed by the aiter absorb GEMM). forward_absorb_rocm_core arms the deferral around its attention call; the next
+# split-K launch with 2 or 4 active splits records its partials instead of reducing, and rocm_absorb_v_bmm takes them.
+# Anything else that reaches a pending output first gets it reduced here, as before.
+_REDUCE_ABSORB = os.environ.get("SGLANG_SPARSE_MLA_REDUCE_ABSORB", "0") == "1"
+_reduce_absorb_state = {"armed": False, "pending": None}
+
+
+@contextlib.contextmanager
+def defer_sparse_mla_reduce(enabled: bool):
+    st = _reduce_absorb_state
+    finish_deferred_sparse_mla_reduce()
+    st["armed"] = enabled and _REDUCE_ABSORB
+    try:
+        yield
+    finally:
+        st["armed"] = False
+
+
+def _run_reduce(p) -> None:
+    out, lse_partial, acc_partial, kv_splits, active_splits, d_chunk, block_k = p
+    seq, H, d_v = out.shape
+    with _no_async_copy():
+        _sparse_mla_reduce_kernel[(seq, H, (d_v + d_chunk - 1) // d_chunk)](
+            lse_partial,
+            acc_partial,
+            out,
+            H=H,
+            D_V=d_v,
+            KV_SPLITS=kv_splits,
+            ACTIVE_SPLITS=active_splits,
+            ACTIVE_SPLITS_POW2=_next_pow2(active_splits),
+            D_CHUNK=d_chunk,
+            BLOCK_K=block_k,
+            num_warps=4,
+        )
+
+
+def finish_deferred_sparse_mla_reduce() -> None:
+    p = _reduce_absorb_state["pending"]
+    _reduce_absorb_state["pending"] = None
+    if p is not None:
+        _run_reduce(p)
+
+
+def take_deferred_sparse_mla_reduce(attn_output: torch.Tensor):
+    """The pending split-K record whose reduce would have written attn_output, or None (the caller then either
+    consumes it, or runs it with _run_reduce). A pending reduce for any other tensor is run first."""
+    p = _reduce_absorb_state["pending"]
+    _reduce_absorb_state["pending"] = None
+    if p is None:
+        return None
+    if p[0].data_ptr() != attn_output.data_ptr() or p[0].numel() != attn_output.numel():
+        _run_reduce(p)
+        return None
+    return p
+
+
 def _triton_sparse_mla_fwd_splitk(
     q_nope: torch.Tensor,
     q_rope: torch.Tensor,
@@ -1169,19 +1229,18 @@ def _triton_sparse_mla_fwd_splitk(
         )
 
         D_CHUNK = _reduce_d_chunk(active_splits, seq * H) if optimize_gfx950_fp8 else 64
-        _sparse_mla_reduce_kernel[(seq, H, (d_v + D_CHUNK - 1) // D_CHUNK)](
-            lse_partial,
-            acc_partial,
-            out,
-            H=H,
-            D_V=d_v,
-            KV_SPLITS=kv_splits,
-            ACTIVE_SPLITS=active_splits,
-            ACTIVE_SPLITS_POW2=_next_pow2(active_splits),
-            D_CHUNK=D_CHUNK,
-            BLOCK_K=BLOCK_K,
-            num_warps=4,
-        )
+        pending = (out, lse_partial, acc_partial, kv_splits, active_splits, D_CHUNK, BLOCK_K)
+        if (
+            _reduce_absorb_state["armed"]
+            and optimize_gfx950_fp8
+            and active_splits in (2, 4)
+            and h_padded == 16
+            and d_v == 512
+        ):
+            _reduce_absorb_state["armed"] = False
+            _reduce_absorb_state["pending"] = pending
+            return out.unsqueeze(0)
+        _run_reduce(pending)
     return out.unsqueeze(0)
 
 

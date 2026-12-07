@@ -19,6 +19,7 @@ import msgspec
 import torch
 
 from sglang.srt.distributed import GroupCoordinator
+from sglang.srt.distributed import glm_moe_deferred_combine as deferred_moe_combine
 
 
 class OutputTransform(msgspec.Struct, frozen=True):
@@ -89,6 +90,8 @@ class UnreducedOutput(msgspec.Struct, frozen=True):
 
     def complete(self) -> torch.Tensor:
         """Complete the sum, on the destination rows when it moves them."""
+        if deferred_moe_combine.ENABLED:
+            deferred_moe_combine.materialize(self.partial)
         if self.complete_sum is not None:
             return self.complete_sum(self.partial)
         if self.reduce_to_dp_local is not None:

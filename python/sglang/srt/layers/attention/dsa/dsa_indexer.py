@@ -21,7 +21,11 @@ from sglang.kernels.ops.kvcache.dsa_fused_store_index_cache import (
 from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype, is_fp8_fnuz
 from sglang.srt.compilation.compilation_config import register_split_op
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import BaseIndexerMetadata
+from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import (
+    BaseIndexerMetadata,
+    DSAIndexerMetadata,
+)
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 from sglang.srt.layers.attention.dsa.dsa_npu_indexer import DSANPUIndexerMixin
 from sglang.srt.layers.attention.dsa.dsa_prefill_cuda_graph import (
     GRAPH_WEIGHTS_PROJ_LORA_ERROR,
@@ -84,6 +88,74 @@ from sglang.srt.utils import (
 from sglang.srt.utils.custom_op import register_custom_op
 
 logger = logging.getLogger(__name__)
+
+# Opt-in prefill indexer row split (SGLANG_DSA_INDEXER_ROW_SPLIT=1): the indexer weights are replicated, so every
+# attention-TP rank otherwise scores all prefill rows. Each rank instead runs the logits + top-k for one contiguous
+# block of rows and an all-gather assembles the full result. Rows are independent, so the indices are bit-identical;
+# SGLANG_DSA_INDEXER_ROW_SPLIT_CHECK=N compares the first N split calls per rank against the replicated path.
+_ROW_SPLIT = envs.SGLANG_DSA_INDEXER_ROW_SPLIT.get()
+_ROW_SPLIT_MIN_ROWS = envs.SGLANG_DSA_INDEXER_ROW_SPLIT_MIN_ROWS.get()
+_ROW_SPLIT_CHECK = [envs.SGLANG_DSA_INDEXER_ROW_SPLIT_CHECK.get()]
+# Opt-in target-verify indexer request split (SGLANG_DSA_VERIFY_INDEXER_SPLIT=1): every attention-TP rank otherwise
+# scores all verify rows against each request's whole index-K context and runs their top-k. Each rank instead takes
+# one contiguous block of ceil(bs / tp) requests (K-reuse logits + top-k v2 on views of its rows), and an all-gather
+# assembles the top-k. Rows are independent and HIP's top-k v2 has no cross-row (cluster) path, so the indices are
+# bit-identical. SGLANG_DSA_VERIFY_INDEXER_SPLIT_MIN_BS: smallest batch that splits. SGLANG_DSA_VERIFY_INDEXER_SPLIT_CHECK=N
+# compares the first N eager split calls per rank against the replicated path.
+_VERIFY_SPLIT = envs.SGLANG_DSA_VERIFY_INDEXER_SPLIT.get()
+_VERIFY_SPLIT_MIN_BS = envs.SGLANG_DSA_VERIFY_INDEXER_SPLIT_MIN_BS.get()
+_VERIFY_SPLIT_CHECK = [envs.SGLANG_DSA_VERIFY_INDEXER_SPLIT_CHECK.get()]
+# SGLANG_DSA_VERIFY_SPLIT_HOIST=1: the split's per-forward inputs (each request's last seqlen, its page-table row, the top-k
+# plan, the -1 padded local buffer) are built in the first indexer layer of a forward and reused by the later ones,
+# instead of two copies and a fill per indexer layer. Rebuilt at the first layer of every forward, so graph capture
+# records the build once per replay.
+_VERIFY_SPLIT_HOIST = envs.SGLANG_DSA_VERIFY_SPLIT_HOIST.get()
+_verify_split_prep = {"first_layer": None, "key": None, "val": None}
+# SGLANG_DSA_VERIFY_SPLIT_BALANCED=1 (with the verify split and its hoist): the ranks take count-capped LPT shares of the
+# requests by context length instead of contiguous blocks (contiguous blocks leave the slowest rank's indexer 1.3x the
+# mean on mixed contexts, and every top-k all-gather waits for it). The logits kernel reads its requests' q rows through
+# a request map and one all-gather writes each top-k row to its request's row, so no kernel is added per layer.
+# SGLANG_DSA_VERIFY_SPLIT_BALANCED_CHECK=N checks the first N eager calls per rank: own logits against the replicated
+# logits bit for bit, own rows' selected slots against the replicated top-k values, and the gather against aiter's.
+_VERIFY_SPLIT_BALANCED = envs.SGLANG_DSA_VERIFY_SPLIT_BALANCED.get()
+_VERIFY_SPLIT_BALANCED_CHECK = [envs.SGLANG_DSA_VERIFY_SPLIT_BALANCED_CHECK.get()]
+_verify_balanced_prep = {"first_layer": None, "key": None, "val": None}
+_verify_balanced_check_stats = {
+    "calls": 0, "rows": 0, "own_rows": 0, "rows_differing": 0, "logit_elems_differing": 0, "gather_elems_differing": 0,
+    "peer_rows_view_differing": 0,
+}
+_VERIFY_SPLIT_BALANCED_LOGGED = [False]
+# SGLANG_DSA_TOPK_GATHER_CHECK=N: the first N eager verify-split gathers also run the int32 (RCCL) gather and count
+# differing slots against the float32-view aiter gather.
+_TOPK_GATHER_CHECK = [envs.SGLANG_DSA_TOPK_GATHER_CHECK.get()]
+_topk_gather_check_totals = {"calls": 0, "elems": 0, "bad": 0}
+
+
+def _check_topk_gather(group, gathered, local):
+    _TOPK_GATHER_CHECK[0] -= 1
+    ref = torch.empty_like(gathered)
+    group.all_gather_into_tensor(ref, local)
+    bad = int((ref != gathered).sum())
+    st = _topk_gather_check_totals
+    st["calls"] += 1
+    st["elems"] += gathered.numel()
+    st["bad"] += bad
+    if bad or st["calls"] % 500 == 0 or _TOPK_GATHER_CHECK[0] == 0:
+        logger.info(
+            f"DSA top-k gather check: differing slots {bad}; totals calls {st['calls']} elems {st['elems']} bad {st['bad']}"
+        )
+_VERIFY_SPLIT_LOGGED = [False]
+# Opt-in (SGLANG_DSA_DRAFT_INDEXER_SPLIT=1): the same split for the paged aiter indexer path the EAGLE draft uses (draft
+# decode and draft extend): every row is its own request there, so each attention-TP rank scores ceil(rows / tp)
+# rows and an all-gather assembles the top-k. Bit-identical rows (the draft only proposes; the target verifies).
+_DRAFT_SPLIT = envs.SGLANG_DSA_DRAFT_INDEXER_SPLIT.get()
+_DRAFT_SPLIT_MIN_ROWS = envs.SGLANG_DSA_DRAFT_INDEXER_SPLIT_MIN_ROWS.get()
+_DRAFT_SPLIT_LOGGED = [False]
+# SGLANG_DSA_DRAFT_SPLIT_AITER_GATHER=1: the draft split's top-k all-gather on AITER's custom all-gather (float32 view)
+_DRAFT_SPLIT_AITER_GATHER = envs.SGLANG_DSA_DRAFT_SPLIT_AITER_GATHER.get()
+_DRAFT_SPLIT_CHECK = [envs.SGLANG_DSA_DRAFT_INDEXER_SPLIT_CHECK.get()]
+_draft_split_check_stats = {"calls": 0, "rows": 0, "rows_differing": 0, "logit_elems_differing": 0}
+_verify_split_check_stats = {"calls": 0, "rows": 0, "rows_differing": 0}
 _FUSED_FP8_WRITER_LOGGED = False
 
 _is_cuda = is_cuda()
@@ -132,6 +204,23 @@ _is_gfx1250_supported = is_gfx1250_supported()
 # KVBlockSize=64) can be used. Falls back to the legacy page_size=1 / KVBlockSize=1
 # path when the gluon kernel is unavailable (Triton<3.5 and no AOT bundle).
 _use_aiter_preshuffle = aiter_can_use_preshuffle_paged_mqa()
+# SGLANG_DSA_GFX950_EXACT_PREPARE=1: verify rows above the fused indexer's 48-row cap run the layers' own wq_b / wk /
+# weights_proj GEMMs and k_norm as the standard chain does; one kernel then replaces rope, Hadamard, act_quant and
+# index-K quant + store with the standard chain's arithmetic, bit for bit, and the standard compiled head gate runs on
+# its q scale (see _gfx950_exact_prepare).
+_GFX950_EXACT_PREPARE = envs.SGLANG_DSA_GFX950_EXACT_PREPARE.get()
+# SGLANG_DSA_GFX950_EXACT_PREPARE_FUSED=1: the exact prepare kernel also runs k_norm (aiter's ck LayerNorm, op for op)
+# on the wk output and the compiled head gate on the weights_proj output, so each verify indexer layer launches two
+# fewer kernels. SGLANG_DSA_GFX950_EXACT_PREPARE_FUSED_CHECK=N compares the first N eager calls per rank byte for byte
+# (q fp8, q scale, head-gate weights, the written index-K pages) against the unfused chain.
+_GFX950_EXACT_PREPARE_FUSED = envs.SGLANG_DSA_GFX950_EXACT_PREPARE_FUSED.get()
+_GFX950_EXACT_PREPARE_FUSED_CHECK = [envs.SGLANG_DSA_GFX950_EXACT_PREPARE_FUSED_CHECK.get()]
+_prepare_fused_check_stats = {"calls": 0, "rows": 0, "q": 0, "q_scale": 0, "weights": 0, "kv": 0, "gemm_rerun": 0}
+# Target-verify rows of a request share one K cache: score them in one program per request (K loaded once) instead of
+# one program per row. Same per-token math as the aiter call; CHECK runs both on eager calls and logs any difference.
+_dsa_reuse_logits = _use_aiter_preshuffle and envs.SGLANG_DSA_REUSE_LOGITS.get()
+_dsa_reuse_logits_check = _dsa_reuse_logits and envs.SGLANG_DSA_REUSE_LOGITS_CHECK.get()
+_dsa_reuse_check_stats = {"calls": 0, "mismatch_calls": 0, "max_abs": 0.0}
 if _use_aiter and not _use_aiter_preshuffle:
     logger.warning(
         "ROCm DSA indexer: aiter preshuffle paged-MQA path is unavailable "
@@ -163,6 +252,7 @@ from sglang.srt.model_executor.forward_context import (
     get_token_to_kv_pool,
 )
 from sglang.srt.model_executor.runner import get_is_capture_mode
+from sglang.srt.speculative.narrow_draft_extend import narrow_draft_extend_select
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
@@ -834,6 +924,216 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             rows=rows,
         )
 
+    def _gfx950_exact_prepare(
+        self,
+        x,
+        q_lora: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        layer_id: int,
+        metadata: Optional[BaseIndexerMetadata],
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        """Verify/decode rows beyond the fused indexer's 48-row cap, bit-identical to the standard chain those rows
+        take: the same wq_b / wk GEMM calls and k_norm, one kernel (prepare_exact.cuh) for aiter rope,
+        fast_hadamard_transform on q and k, act_quant(q) and indexer_k_quant_and_cache(k) with the standard chain's
+        formulas and bf16 rounding points, then the standard compiled head gate (its own weights_proj GEMM) on the
+        kernel's q scale. Returns (q_fp8, head-gate weights) for the standard logits/top-k path, or None to fall back
+        to the standard chain."""
+        from sglang.srt.layers.attention.dsa.gfx950_fused_indexer import (
+            CACHE_TOK_STRIDE,
+            MAX_ROWS,
+            PAGE_SIZE,
+            _rope_2d,
+        )
+        from sglang.kernels.ops.attention.dsa.hip_gfx950.loader import (
+            prepare_exact_module,
+        )
+
+        if metadata is None or self._gfx950_fused is None:
+            return None
+        if not (
+            forward_batch.forward_mode.is_decode_or_idle()
+            or forward_batch.forward_mode.is_target_verify()
+        ):
+            return None
+        if metadata.force_unfused_topk or forward_batch.attn_cp_metadata is not None:
+            return None
+        if isinstance(x, tuple) and len(x) != 3:
+            return None
+        x_bf16 = x[2] if isinstance(x, tuple) else x
+        if not isinstance(x_bf16, torch.Tensor) or x_bf16.dtype != torch.bfloat16:
+            return None
+        rows = x_bf16.shape[0]
+        if rows <= MAX_ROWS:  # the four-kernel path owns these rows (it declined for another reason)
+            return None
+        from sglang.srt.mem_cache.dsa_cache_layer_split import (
+            LayerSplitDSATokenToKVPool,
+        )
+
+        pool = get_token_to_kv_pool()
+        if pool.index_page_size != PAGE_SIZE or isinstance(pool, LayerSplitDSATokenToKVPool):
+            return None
+        out_cache_loc = forward_batch.out_cache_loc
+        if (
+            out_cache_loc.dtype != torch.int64
+            or positions.dtype != torch.int64
+            or out_cache_loc.shape[0] < rows
+            or positions.shape[0] < rows
+        ):
+            return None
+        # The standard chain's own node-1 calls (_get_q_k_bf16), in its order; wq_b may have run paired with q_b.
+        paired = self.__dict__.pop("paired_wq_b", None)
+        if paired is not None and paired[0] is q_lora:
+            query = paired[1]
+        else:
+            query, _ = self.wq_b(q_lora)
+        key, _ = self.wk(x_bf16)
+        cos2d, sin2d = _rope_2d(self.rotary_emb, self.rope_head_dim)
+        if _GFX950_EXACT_PREPARE_FUSED and self._exact_prepare_fusable(key):
+            return self._gfx950_exact_prepare_fused(
+                x=x, query=query, key=key, rows=rows, positions=positions, out_cache_loc=out_cache_loc, pool=pool,
+                layer_id=layer_id, cos2d=cos2d, sin2d=sin2d,
+            )
+        key = self.k_norm(key)
+        q_fp8 = torch.empty((rows, self.n_heads, self.head_dim), dtype=fp8_dtype, device=x_bf16.device)
+        # [rows, heads, 1] fp32, as act_quant returns it for the [rows, heads, 128] query
+        q_scale = torch.empty((rows, self.n_heads, 1), dtype=torch.float32, device=x_bf16.device)
+        if hasattr(pool, "invalidate_index_buffer_for_layer"):
+            pool.invalidate_index_buffer_for_layer(layer_id)
+        kv_write = pool.get_index_k_with_scale_buffer(layer_id=layer_id).view(fp8_dtype)
+        prepare_exact_module().indexer_prepare_exact(
+            query[:rows].view(rows, self.n_heads, self.head_dim),
+            q_fp8,
+            q_scale,
+            key[:rows],
+            kv_write.view(-1, PAGE_SIZE, CACHE_TOK_STRIDE),
+            out_cache_loc[:rows].contiguous(),
+            positions[:rows].contiguous(),
+            cos2d,
+            sin2d,
+            float(self.head_dim) ** -0.5,
+        )
+        # The standard chain's head gate, unchanged (x as the standard path hands it over).
+        return q_fp8, self._get_logits_head_gate(x, q_scale)
+
+    def _exact_prepare_fusable(self, key: torch.Tensor) -> bool:
+        """The fused kernel replays aiter's bf16 N = 128 ck LayerNorm instance and the HIP head gate (bf16 weights_proj
+        output, fp32 gate); anything else keeps the unfused chain."""
+        from sglang.srt.layers.layernorm import LayerNorm, _has_aiter_layer_norm
+
+        norm = self.k_norm
+        return (
+            _is_hip
+            and _has_aiter_layer_norm
+            and isinstance(norm, LayerNorm)
+            and norm.elementwise_affine
+            and norm.use_bias
+            and norm.hidden_size == 128
+            and norm.weight.dtype == torch.bfloat16
+            and norm.bias.dtype == torch.bfloat16
+            and key.dtype == torch.bfloat16
+            and key.dim() == 2
+            and key.stride(1) == 1
+            and not self.use_dsa_indexer_fusion
+        )
+
+    def _gfx950_exact_prepare_fused(
+        self, *, x, query, key, rows, positions, out_cache_loc, pool, layer_id, cos2d, sin2d
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """_gfx950_exact_prepare with k_norm and the head gate folded into the prepare kernel (same GEMM calls)."""
+        from sglang.kernels.ops.attention.dsa.hip_gfx950.loader import (
+            prepare_exact_fused_module,
+        )
+        from sglang.srt.layers.attention.dsa.gfx950_fused_indexer import (
+            CACHE_TOK_STRIDE,
+            PAGE_SIZE,
+        )
+
+        weights_raw = self._weights_proj_bf16_in_fp32_out(x)
+        if hasattr(pool, "invalidate_index_buffer_for_layer"):
+            pool.invalidate_index_buffer_for_layer(layer_id)
+        kv_write = pool.get_index_k_with_scale_buffer(layer_id=layer_id).view(fp8_dtype)
+        kv3 = kv_write.view(-1, PAGE_SIZE, CACHE_TOK_STRIDE)
+        slots = out_cache_loc[:rows].contiguous()
+        pos = positions[:rows].contiguous()
+        check = _GFX950_EXACT_PREPARE_FUSED_CHECK[0] > 0 and not torch.cuda.is_current_stream_capturing()
+        if check:
+            ref = self._exact_prepare_fused_reference(
+                x=x, query=query, key=key, weights_raw=weights_raw, rows=rows, slots=slots, pos=pos, kv3=kv3,
+                cos2d=cos2d, sin2d=sin2d,
+            )
+        dev = query.device
+        q_fp8 = torch.empty((rows, self.n_heads, self.head_dim), dtype=fp8_dtype, device=dev)
+        q_scale = torch.empty((rows, self.n_heads, 1), dtype=torch.float32, device=dev)
+        weights = torch.empty((rows, self.n_heads, 1), dtype=torch.float32, device=dev)
+        prepare_exact_fused_module().indexer_prepare_exact_fused(
+            query[:rows].view(rows, self.n_heads, self.head_dim),
+            q_fp8,
+            q_scale,
+            key[:rows],
+            kv3,
+            slots,
+            pos,
+            cos2d,
+            sin2d,
+            self.k_norm.weight,
+            self.k_norm.bias,
+            float(self.k_norm.variance_epsilon),
+            weights_raw[:rows],
+            weights,
+            float(self.n_heads**-0.5),
+            float(self.softmax_scale),
+            float(self.head_dim) ** -0.5,
+        )
+        if check:
+            self._exact_prepare_fused_compare(ref=ref, q_fp8=q_fp8, q_scale=q_scale, weights=weights, kv3=kv3, rows=rows)
+        return q_fp8, weights
+
+    def _exact_prepare_fused_reference(self, *, x, query, key, weights_raw, rows, slots, pos, kv3, cos2d, sin2d):
+        """The unfused chain (k_norm, prepare_exact, compiled head gate) into scratch outputs; snapshots the index-K
+        pages it writes (the fused kernel then rewrites the same slots). wk and weights_proj run FlyDSL split-K GEMMs
+        whose bf16 atomics make them differ from call to call, so the reference reuses the fused path's GEMM outputs:
+        the head gate is the compiled _scale_head_gates (the same pointwise tail as _get_logits_head_gate)."""
+        from sglang.kernels.ops.attention.dsa.hip_gfx950.loader import (
+            prepare_exact_module,
+        )
+
+        dev = query.device
+        q_fp8 = torch.empty((rows, self.n_heads, self.head_dim), dtype=fp8_dtype, device=dev)
+        q_scale = torch.empty((rows, self.n_heads, 1), dtype=torch.float32, device=dev)
+        prepare_exact_module().indexer_prepare_exact(
+            query[:rows].view(rows, self.n_heads, self.head_dim), q_fp8, q_scale, self.k_norm(key)[:rows], kv3,
+            slots, pos, cos2d, sin2d, float(self.head_dim) ** -0.5,
+        )
+        weights = self._scale_head_gates(weights_raw[:rows], q_scale)
+        rerun = self._weights_proj_bf16_in_fp32_out(x)
+        gemm_rerun_diff = int((rerun.view(torch.int16) != weights_raw.view(torch.int16)).sum())
+        pages = torch.unique(slots[slots >= 0] // kv3.shape[1])
+        return q_fp8, q_scale, weights, pages, kv3[pages].view(torch.uint8).clone(), gemm_rerun_diff
+
+    def _exact_prepare_fused_compare(self, *, ref, q_fp8, q_scale, weights, kv3, rows) -> None:
+        _GFX950_EXACT_PREPARE_FUSED_CHECK[0] -= 1
+        r_q, r_qs, r_w, pages, r_kv, gemm_rerun_diff = ref
+        st = _prepare_fused_check_stats
+        st["calls"] += 1
+        st["rows"] += rows
+        d = (
+            int((r_q.view(torch.uint8) != q_fp8.view(torch.uint8)).sum()),
+            int((r_qs.view(torch.int32) != q_scale.view(torch.int32)).sum()),
+            int((r_w.reshape(rows, -1).view(torch.int32) != weights.reshape(rows, -1).view(torch.int32)).sum()),
+            int((r_kv != kv3[pages].view(torch.uint8)).sum()),
+        )
+        for k, v in zip(("q", "q_scale", "weights", "kv"), d):
+            st[k] += v
+        st["gemm_rerun"] += gemm_rerun_diff
+        if any(d) or st["calls"] % 500 == 0 or _GFX950_EXACT_PREPARE_FUSED_CHECK[0] == 0:
+            logger.info(
+                f"DSA fused exact prepare check: rows {rows} differing q_fp8 {d[0]} q_scale {d[1]} weights {d[2]} "
+                f"kv bytes {d[3]}; totals calls {st['calls']} rows {st['rows']} q_fp8 {st['q']} q_scale "
+                f"{st['q_scale']} weights {st['weights']} kv bytes {st['kv']} (weights_proj GEMM rerun differing "
+                f"elements {st['gemm_rerun']}: the split-K GEMM's own call-to-call nondeterminism, informational)"
+            )
+
     def _should_skip_logits_computation(self, forward_batch: ForwardBatch) -> bool:
         # topk_transform selects every valid page slot when kv_len <= index_topk;
         # logits are unnecessary in that case.
@@ -1319,6 +1619,19 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         assert len(weights.shape) == 3
         weights = weights.squeeze(2)
 
+        narrow_sel = narrow_draft_extend_select(forward_batch)
+        if narrow_sel is not None:
+            return self._get_topk_narrow_rows(
+                q_fp8=q_fp8.view(torch.uint8).index_select(0, narrow_sel).view(q_fp8.dtype),
+                kv_cache_fp8=kv_cache_fp8,
+                weights=weights.index_select(0, narrow_sel),
+                seqlens_rows=seqlens_32.reshape(-1).index_select(0, narrow_sel),
+                block_tables=block_tables.index_select(0, narrow_sel),
+                max_seq_len=max_seq_len,
+                block_kv=block_kv,
+                metadata=metadata,
+            )
+
         # SM100 DeepGEMM paged MQA requires batch_size <= num_sms; chunk larger batches.
         def _chunked_fp8_paged_mqa_logits(
             q: torch.Tensor,
@@ -1365,7 +1678,107 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 )
             return torch.cat(logits_chunks, dim=0)
 
-        if self.paged_mqa_logits_backend.is_aiter():
+        reuse_rows = (
+            _dsa_reuse_logits
+            and self.paged_mqa_logits_backend.is_aiter()
+            and forward_batch.forward_mode.is_target_verify()
+            and next_n >= 2
+            and block_kv == 64
+            and B > 0
+            and q_fp8.shape[0] == B * next_n
+            and block_tables.shape[0] == B * next_n
+            and seqlens_32.numel() == B * next_n
+        )
+        if (
+            reuse_rows
+            and _VERIFY_SPLIT
+            and B >= _VERIFY_SPLIT_MIN_BS
+            and get_parallel().attn_tp_group.world_size > 1
+            and isinstance(metadata, DSAIndexerMetadata)
+            and metadata.topk_backend.should_use_topk_v2()
+            and envs.SGLANG_DSA_FUSE_TOPK.get()
+            and not metadata.force_unfused_topk
+            and metadata.topk_transform_method == TopkTransformMethod.PAGED
+            and self.index_topk <= 2048
+        ):
+            return self._get_topk_verify_request_split(
+                q_fp8=q_fp8,
+                kv_cache_fp8=kv_cache_fp8,
+                weights=weights,
+                seqlens_32=seqlens_32,
+                block_tables=block_tables,
+                max_seq_len=max_seq_len,
+                next_n=next_n,
+                B=B,
+                metadata=metadata,
+            )
+        if reuse_rows:
+            from sglang.kernels.ops.attention.dsa.gfx950_reuse_paged_mqa_logits import (
+                reuse_paged_mqa_logits,
+            )
+
+            # rows are request-major with the request's next_n draft tokens consecutive (repeat_interleave'd page
+            # table, seqlens_expand); the last row of each request carries the full context length
+            logits = reuse_paged_mqa_logits(
+                q_fp8,
+                kv_cache_fp8,
+                weights,
+                seqlens_32.reshape(B, next_n)[:, -1].contiguous(),
+                block_tables[::next_n].contiguous(),
+                max_seq_len,
+                next_n,
+            )
+            if _dsa_reuse_logits_check and not torch.cuda.is_current_stream_capturing():
+                ref = aiter_paged_mqa_logits(
+                    q_fp8,
+                    kv_cache_fp8,
+                    weights,
+                    seqlens_32,
+                    block_tables,
+                    max_seq_len,
+                    preshuffle=_use_aiter_preshuffle,
+                    kv_block_size=block_kv,
+                )
+                lens = seqlens_32.reshape(-1).long()
+                cols = torch.arange(logits.shape[1], device=logits.device)
+                valid = cols[None, :] < lens[:, None]
+                diff = torch.where(valid, (logits - ref).abs(), torch.zeros_like(logits)).max().item()
+                st = _dsa_reuse_check_stats
+                st["calls"] += 1
+                st["mismatch_calls"] += int(diff > 0)
+                st["max_abs"] = max(st["max_abs"], diff)
+                if st["calls"] % 200 == 0 or diff > 0:
+                    logger.info(
+                        "DSA reuse logits check: calls %d, calls with a difference %d, max |diff| %.3g "
+                        "(this call: bs %d next_n %d max_len %d diff %.3g)",
+                        st["calls"], st["mismatch_calls"], st["max_abs"], B, next_n, max_seq_len, diff,
+                    )
+        elif (
+            self.paged_mqa_logits_backend.is_aiter()
+            and _DRAFT_SPLIT
+            and not forward_batch.forward_mode.is_target_verify()
+            and q_fp8.shape[0] >= _DRAFT_SPLIT_MIN_ROWS
+            and get_parallel().attn_tp_group.world_size > 1
+            and isinstance(metadata, DSAIndexerMetadata)
+            and metadata.topk_backend.should_use_topk_v2()
+            and envs.SGLANG_DSA_FUSE_TOPK.get()
+            and not metadata.force_unfused_topk
+            and metadata.topk_transform_method == TopkTransformMethod.PAGED
+            and self.index_topk <= 2048
+            and block_tables.shape[0] == q_fp8.shape[0]
+            and seqlens_32.numel() == q_fp8.shape[0]
+        ):
+            return self._get_topk_rows_split_aiter(
+                q_fp8=q_fp8,
+                kv_cache_fp8=kv_cache_fp8,
+                weights=weights,
+                seqlens_rows=seqlens_32.reshape(-1),
+                block_tables=block_tables,
+                max_seq_len=max_seq_len,
+                block_kv=block_kv,
+                metadata=metadata,
+            )
+        elif self.paged_mqa_logits_backend.is_aiter():
             logits = aiter_paged_mqa_logits(
                 q_fp8,
                 kv_cache_fp8,
@@ -1447,6 +1860,584 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
             topk_result = torch.cat([topk_result, padding], dim=0)
         return topk_result
+
+    def _verify_rows_topk(
+        self,
+        *,
+        q_fp8: torch.Tensor,
+        kv_cache_fp8: torch.Tensor,
+        weights: torch.Tensor,
+        seqlens_rows: torch.Tensor,
+        page_table_rows: torch.Tensor,
+        max_seq_len: int,
+        next_n: int,
+        page_size: int,
+        out: torch.Tensor,
+        seqlens_last: Optional[torch.Tensor] = None,
+        page_table_req: Optional[torch.Tensor] = None,
+        plan: Optional[torch.Tensor] = None,
+    ) -> None:
+        """K-reuse logits + top-k v2 for whole requests' verify rows (request-major, next_n consecutive rows)."""
+        from sglang.kernels.ops.attention.dsa.gfx950_reuse_paged_mqa_logits import (
+            reuse_paged_mqa_logits,
+        )
+        from sglang.kernels.ops.attention.dsv4.topk import (
+            plan_topk_v2,
+            topk_transform_paged_v2,
+        )
+
+        n_req = seqlens_rows.shape[0] // next_n
+        if seqlens_last is None:
+            seqlens_last = seqlens_rows.reshape(n_req, next_n)[:, -1].contiguous()
+            page_table_req = page_table_rows[::next_n].contiguous()
+            plan = plan_topk_v2(seqlens_rows)
+        logits = reuse_paged_mqa_logits(
+            q_fp8,
+            kv_cache_fp8,
+            weights,
+            seqlens_last,
+            page_table_req,
+            max_seq_len,
+            next_n,
+        )
+        self._mask_init_and_local_tokens(logits, seqlens_rows)
+        topk_transform_paged_v2(logits, seqlens_rows, page_table_rows, out, page_size, plan)
+
+    def _hoisted_verify_split_prep(self, *, seqlens_rows, block_tables, rows, begin, stop, c, next_n, metadata):
+        from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
+
+        st = _verify_split_prep
+        if st["first_layer"] is None or self.layer_id < st["first_layer"]:
+            st["first_layer"] = self.layer_id
+        key = (
+            metadata.attn_metadata, begin, stop, c, next_n, seqlens_rows.data_ptr(), block_tables.data_ptr(),
+            tuple(block_tables.shape), self.index_topk,
+        )
+        if self.layer_id != st["first_layer"] and st["key"] is not None and all(
+            x is y if i == 0 else x == y for i, (x, y) in enumerate(zip(st["key"], key))
+        ):
+            return st["val"]
+        local = torch.empty((c * next_n, self.index_topk), device=seqlens_rows.device, dtype=torch.int32)
+        n_rows = (stop - begin) * next_n
+        if n_rows < local.shape[0]:
+            local[n_rows:].fill_(-1)
+        seqlens_last = page_table_req = plan = None
+        if stop > begin:
+            seq_rows = seqlens_rows[rows]
+            seqlens_last = seq_rows.reshape(stop - begin, next_n)[:, -1].contiguous()
+            page_table_req = block_tables[rows][::next_n].contiguous()
+            plan = plan_topk_v2(seq_rows)
+        st["key"] = key
+        st["val"] = (local, seqlens_last, page_table_req, plan)
+        return st["val"]
+
+    def _get_topk_verify_request_split(
+        self,
+        *,
+        q_fp8: torch.Tensor,
+        kv_cache_fp8: torch.Tensor,
+        weights: torch.Tensor,
+        seqlens_32: torch.Tensor,
+        block_tables: torch.Tensor,
+        max_seq_len: int,
+        next_n: int,
+        B: int,
+        metadata: DSAIndexerMetadata,
+    ) -> torch.Tensor:
+        """Target verify: score requests [rank * c, (rank + 1) * c) on each attention-TP rank, then all-gather the top-k.
+
+        c = ceil(B / tp) depends only on B, so every rank joins the collective with the same buffer size; a short last
+        block is padded with -1 rows that the gather's [:B * next_n] slice drops.
+        """
+        group = get_parallel().attn_tp_group
+        world, rank = group.world_size, group.rank_in_group
+        c = -(-B // world)
+        begin, stop = min(rank * c, B), min((rank + 1) * c, B)
+        rows = slice(begin * next_n, stop * next_n)
+        seqlens_rows = seqlens_32.reshape(-1)
+        page_size = metadata.attn_metadata.page_size
+        if _VERIFY_SPLIT_BALANCED and _VERIFY_SPLIT_HOIST and self._balanced_split_usable(group, c * next_n):
+            return self._get_topk_verify_balanced_split(
+                q_fp8=q_fp8, kv_cache_fp8=kv_cache_fp8, weights=weights, seqlens_32=seqlens_32,
+                block_tables=block_tables, max_seq_len=max_seq_len, next_n=next_n, B=B, c=c, group=group,
+                page_size=page_size, metadata=metadata,
+            )
+        if _VERIFY_SPLIT_HOIST:
+            local, seqlens_last, page_table_req, plan = self._hoisted_verify_split_prep(
+                seqlens_rows=seqlens_rows, block_tables=block_tables, rows=rows, begin=begin, stop=stop, c=c,
+                next_n=next_n, metadata=metadata,
+            )
+        else:
+            local = torch.full(
+                (c * next_n, self.index_topk), -1, device=q_fp8.device, dtype=torch.int32
+            )
+            seqlens_last = page_table_req = plan = None
+        if stop > begin:
+            self._verify_rows_topk(
+                q_fp8=q_fp8[rows],
+                kv_cache_fp8=kv_cache_fp8,
+                weights=weights[rows],
+                seqlens_rows=seqlens_rows[rows],
+                page_table_rows=block_tables[rows],
+                max_seq_len=max_seq_len,
+                next_n=next_n,
+                page_size=page_size,
+                out=local[: (stop - begin) * next_n],
+                seqlens_last=seqlens_last,
+                page_table_req=page_table_req,
+                plan=plan,
+            )
+        gathered = torch.empty(
+            (c * next_n * world, self.index_topk), device=q_fp8.device, dtype=torch.int32
+        )
+        # The aiter custom all-gather takes float dtypes only (int32 falls back to RCCL); top-k slots are copied
+        # bit for bit, so gather them as float32 views.
+        group.all_gather_into_tensor(gathered.view(torch.float32), local.view(torch.float32))
+        if _TOPK_GATHER_CHECK[0] > 0 and not torch.cuda.is_current_stream_capturing():
+            _check_topk_gather(group, gathered, local)
+        topk_result = gathered[: B * next_n]
+        if not _VERIFY_SPLIT_LOGGED[0]:
+            _VERIFY_SPLIT_LOGGED[0] = True
+            logger.info(
+                f"DSA verify indexer request split active: rank {rank}/{world} bs {B} next_n {next_n} "
+                f"requests [{begin}, {stop}) per-rank block {c}"
+            )
+        if _VERIFY_SPLIT_CHECK[0] > 0 and not torch.cuda.is_current_stream_capturing() and stop > begin:
+            _VERIFY_SPLIT_CHECK[0] -= 1
+            self._check_verify_split(
+                own_slots=local[: (stop - begin) * next_n],
+                q_fp8=q_fp8,
+                kv_cache_fp8=kv_cache_fp8,
+                weights=weights,
+                seqlens_32=seqlens_32,
+                block_tables=block_tables,
+                max_seq_len=max_seq_len,
+                next_n=next_n,
+                B=B,
+                rows=rows,
+                page_size=page_size,
+                rank=rank,
+            )
+        return topk_result
+
+    def _balanced_split_usable(self, group, local_rows: int) -> bool:
+        from sglang.kernels.ops.communication.dsa_verify_balanced_split_hip import (
+            allgather_rows_supported,
+        )
+
+        probe = torch.empty((local_rows, self.index_topk), dtype=torch.int32, device="meta")
+        return group.world_size == 4 and allgather_rows_supported(group.ca_comm, probe)
+
+    def _hoisted_balanced_prep(self, *, seqlens_rows, block_tables, c, next_n, metadata, world, rank):
+        """The balanced split's per-forward inputs, built at the first indexer layer of a forward (as the hoisted
+        contiguous split's are) and reused by the later ones."""
+        from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
+        from sglang.kernels.ops.communication.dsa_verify_balanced_split_hip import (
+            balanced_split_prep,
+        )
+
+        st = _verify_balanced_prep
+        if st["first_layer"] is None or self.layer_id < st["first_layer"]:
+            st["first_layer"] = self.layer_id
+        key = (
+            metadata.attn_metadata, c, next_n, seqlens_rows.data_ptr(), block_tables.data_ptr(),
+            tuple(block_tables.shape), self.index_topk,
+        )
+        if self.layer_id != st["first_layer"] and st["key"] is not None and all(
+            x is y if i == 0 else x == y for i, (x, y) in enumerate(zip(st["key"], key))
+        ):
+            return st["val"]
+        split = balanced_split_prep(
+            seqlens_rows, block_tables, next_n=next_n, world=world, rank=rank, cap=c
+        )
+        plan = plan_topk_v2(split.seqlens_local)
+        local = torch.empty((c * next_n, self.index_topk), device=seqlens_rows.device, dtype=torch.int32)
+        st["key"] = key
+        st["val"] = (split, plan, local)
+        return st["val"]
+
+    def _get_topk_verify_balanced_split(
+        self, *, q_fp8, kv_cache_fp8, weights, seqlens_32, block_tables, max_seq_len, next_n, B, c, group, page_size,
+        metadata,
+    ) -> torch.Tensor:
+        """Each rank scores its LPT share of the requests (K-reuse logits through the request map + top-k v2) and one
+        all-gather writes every top-k row to its request's row of the [B * next_n, topk] result."""
+        from sglang.kernels.ops.attention.dsa.gfx950_reuse_paged_mqa_logits import (
+            reuse_paged_mqa_logits,
+        )
+        from sglang.kernels.ops.attention.dsv4.topk import topk_transform_paged_v2
+        from sglang.kernels.ops.communication.dsa_verify_balanced_split_hip import (
+            allgather_rows,
+        )
+        from sglang.srt.distributed.parallel_state import _AITER_CAPTURE_COPY_IN
+
+        world, rank = group.world_size, group.rank_in_group
+        split, plan, local = self._hoisted_balanced_prep(
+            seqlens_rows=seqlens_32.reshape(-1), block_tables=block_tables, c=c, next_n=next_n, metadata=metadata,
+            world=world, rank=rank,
+        )
+        logits = reuse_paged_mqa_logits(
+            q_fp8, kv_cache_fp8, weights, split.ctx_local, split.pt_req_local, max_seq_len, next_n,
+            req_idx=split.req_ids,
+        )
+        self._mask_init_and_local_tokens(logits, split.seqlens_local)
+        topk_transform_paged_v2(logits, split.seqlens_local, split.pt_rows_local, local, page_size, plan)
+        ca = group.ca_comm
+        capturing = torch.cuda.is_current_stream_capturing()
+        if ca._IS_CAPTURING and not capturing:
+            # graph warmup runs no collective, as the custom all-gather path does
+            topk_result = torch.zeros((B * next_n, self.index_topk), device=q_fp8.device, dtype=torch.int32)
+        else:
+            staged = not capturing or envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get() or _AITER_CAPTURE_COPY_IN
+            topk_result = allgather_rows(ca, local, split.dst_rows, B * next_n, staged)
+        if not _VERIFY_SPLIT_BALANCED_LOGGED[0]:
+            _VERIFY_SPLIT_BALANCED_LOGGED[0] = True
+            logger.info(f"DSA verify indexer balanced split active: rank {rank}/{world} bs {B} next_n {next_n} cap {c}")
+        if _VERIFY_SPLIT_BALANCED_CHECK[0] > 0 and not capturing:
+            _VERIFY_SPLIT_BALANCED_CHECK[0] -= 1
+            self._check_balanced_split(
+                topk_result=topk_result, local=local, logits=logits, split=split, q_fp8=q_fp8,
+                kv_cache_fp8=kv_cache_fp8, weights=weights, seqlens_32=seqlens_32, block_tables=block_tables,
+                max_seq_len=max_seq_len, next_n=next_n, B=B, page_size=page_size, rank=rank, group=group,
+            )
+        return topk_result
+
+    def _check_balanced_split(
+        self, *, topk_result, local, logits, split, q_fp8, kv_cache_fp8, weights, seqlens_32, block_tables,
+        max_seq_len, next_n, B, page_size, rank, group, chunk: int = 56,
+    ) -> None:
+        """Balanced split check, H001's criterion plus the gather. Each rank scores its own rows against its own
+        index-K cache and head gates (wk / weights_proj are call-to-call nondeterministic split-K GEMMs, so ranks hold
+        different bits and only the owner's view of a row is defined):
+        (1) own logits rows equal the replicated logits of their requests bit for bit on every valid column;
+        (2) own rows' selected slots map back (through the page table) to exactly the replicated top-k values;
+        (3) the row-mapped all-gather equals the aiter all-gather of the same local buffers, permuted, bit for bit.
+        Peer rows checked against this rank's replicated logits are logged as cross-rank GEMM nondeterminism only."""
+        lens_all = seqlens_32.reshape(-1)
+        full = self._mask_init_and_local_tokens(
+            self._reuse_logits_all_rows(q_fp8, kv_cache_fp8, weights, seqlens_32, block_tables, max_seq_len, next_n, B),
+            lens_all,
+        )
+        req = split.req_ids.long()
+        dev = req.device
+        own = (req >= 0).nonzero().flatten()
+        src = (req[own][:, None] * next_n + torch.arange(next_n, device=dev)[None, :]).reshape(-1)
+        loc = (own[:, None] * next_n + torch.arange(next_n, device=dev)[None, :]).reshape(-1)
+        logits_diff = 0
+        if src.numel():
+            width = int(lens_all[src].max().item())
+            valid = torch.arange(width, device=dev)[None, :] < lens_all[src].long()[:, None]
+            logits_diff = int(
+                ((logits[loc, :width].view(torch.int32) != full[src, :width].view(torch.int32)) & valid).sum()
+            )
+        bad = self._topk_rows_value_mismatch(
+            topk_result=topk_result, full=full, lens_all=lens_all, block_tables=block_tables,
+            n_pages=kv_cache_fp8.shape[0], next_n=next_n, B=B, page_size=page_size, chunk=chunk,
+        )
+        own_bad = int(bad[src].sum()) if src.numel() else 0
+        peer_bad = int(bad.sum()) - own_bad
+        # (3) reference: aiter all-gather of the same local buffers, rows placed by the same map in torch
+        gathered = torch.empty((local.shape[0] * group.world_size, local.shape[1]), dtype=local.dtype, device=dev)
+        group.all_gather_into_tensor(gathered.view(torch.float32), local.view(torch.float32))
+        expect = torch.empty((B * next_n + 1, local.shape[1]), dtype=local.dtype, device=dev)
+        expect[split.dst_rows.long()] = gathered
+        gather_diff = int((expect[: B * next_n] != topk_result).sum())
+        st = _verify_balanced_check_stats
+        st["calls"] += 1
+        st["rows"] += B * next_n
+        st["own_rows"] += int(src.numel())
+        st["rows_differing"] += own_bad
+        st["logit_elems_differing"] += logits_diff
+        st["gather_elems_differing"] += gather_diff
+        st["peer_rows_view_differing"] += peer_bad
+        if logits_diff or own_bad or gather_diff or st["calls"] % 500 == 0 or _VERIFY_SPLIT_BALANCED_CHECK[0] == 0:
+            logger.info(
+                f"DSA verify balanced split check: rank {rank} bs {B} own rows {int(src.numel())} logit elements "
+                f"differing {logits_diff}, own rows whose selected top-k values differ {own_bad}, gather elements "
+                f"differing {gather_diff}; totals calls {st['calls']} gathered rows {st['rows']} own rows "
+                f"{st['own_rows']} own rows differing {st['rows_differing']} logit elements differing "
+                f"{st['logit_elems_differing']} gather elements differing {st['gather_elems_differing']} (peer rows "
+                f"differing from this rank's view {st['peer_rows_view_differing']}: cross-rank GEMM nondeterminism)"
+            )
+
+    def _topk_rows_value_mismatch(
+        self, *, topk_result, full, lens_all, block_tables, n_pages, next_n, B, page_size, chunk
+    ) -> torch.Tensor:
+        """[B * next_n] bool: the row's selected slots do not map back (through an inverse page map per request) to
+        exactly its top-k values of `full` (tie order is the top-k kernel's own, so it is not compared)."""
+        dev = topk_result.device
+        lens_req = lens_all.reshape(B, next_n)[:, -1].long()
+        bt_req = block_tables[::next_n].long()
+        blk = torch.arange(bt_req.shape[1], device=dev)
+        valid_blk = blk[None, :] < ((lens_req + page_size - 1) // page_size)[:, None]
+        inv = torch.full((B, n_pages + 1), -1, dtype=torch.long, device=dev)
+        inv.scatter_(1, torch.where(valid_blk, bt_req, n_pages), blk.expand(B, -1).contiguous())
+        inv[:, n_pages] = -1
+        neg = torch.tensor(float("-inf"), device=dev)
+        bad = torch.zeros(B * next_n, dtype=torch.bool, device=dev)
+        for r0 in range(0, B * next_n, chunk):
+            r1 = min(r0 + chunk, B * next_n)
+            lens = lens_all[r0:r1].long()
+            width = max(int(lens.max().item()), 1)
+            vals = full[r0:r1, :width]
+            sel = topk_result[r0:r1].long()
+            rq = torch.arange(r0, r1, device=dev) // next_n
+            page_blk = inv[rq[:, None], (sel // page_size).clamp(0, n_pages)]
+            col = page_blk * page_size + sel % page_size
+            found = (sel >= 0) & (page_blk >= 0) & (col < lens[:, None])
+            s_sel = torch.where(found, sel, -1).sort(dim=1).values
+            dup = ((s_sel[:, 1:] == s_sel[:, :-1]) & (s_sel[:, 1:] >= 0)).any(dim=1)
+            k_eff = torch.clamp(lens, max=self.index_topk)
+            sel_vals = torch.where(found, vals.gather(1, col.clamp(0, width - 1)), neg).sort(dim=1, descending=True).values
+            valid = torch.arange(width, device=dev)[None, :] < lens[:, None]
+            ref_vals = torch.where(valid, vals, neg).topk(min(self.index_topk, width), dim=1).values
+            kk = ref_vals.shape[1]
+            within = torch.arange(kk, device=dev)[None, :] < k_eff[:, None]
+            bad[r0:r1] = ((sel_vals[:, :kk] != ref_vals) & within).any(dim=1) | (found.sum(dim=1) != k_eff) | dup
+        return bad
+
+    def _get_topk_rows_split_aiter(
+        self, *, q_fp8, kv_cache_fp8, weights, seqlens_rows, block_tables, max_seq_len, block_kv, metadata
+    ) -> torch.Tensor:
+        """Draft paged aiter path: rank r scores rows [r * c, (r + 1) * c), c = ceil(rows / tp), then all-gather."""
+        from sglang.kernels.ops.attention.dsv4.topk import (
+            plan_topk_v2,
+            topk_transform_paged_v2,
+        )
+
+        group = get_parallel().attn_tp_group
+        world, rank = group.world_size, group.rank_in_group
+        n_rows = q_fp8.shape[0]
+        c = -(-n_rows // world)
+        begin, stop = min(rank * c, n_rows), min((rank + 1) * c, n_rows)
+        local = torch.full((c, self.index_topk), -1, device=q_fp8.device, dtype=torch.int32)
+        if stop > begin:
+            own_lens = seqlens_rows[begin:stop]
+            logits = aiter_paged_mqa_logits(
+                q_fp8[begin:stop],
+                kv_cache_fp8,
+                weights[begin:stop],
+                own_lens,
+                block_tables[begin:stop],
+                max_seq_len,
+                preshuffle=_use_aiter_preshuffle,
+                kv_block_size=block_kv,
+            )
+            self._mask_init_and_local_tokens(logits, own_lens)
+            topk_transform_paged_v2(
+                logits,
+                own_lens,
+                block_tables[begin:stop],
+                local[: stop - begin],
+                metadata.attn_metadata.page_size,
+                plan_topk_v2(own_lens),
+            )
+        gathered = torch.empty((c * world, self.index_topk), device=q_fp8.device, dtype=torch.int32)
+        if _DRAFT_SPLIT_AITER_GATHER:
+            # int32 is not on AITER's all-gather dtype list (NCCL); a float32 view of the same bytes is (a bit copy)
+            group.all_gather_into_tensor(gathered.view(torch.float32), local.view(torch.float32))
+        else:
+            group.all_gather_into_tensor(gathered, local)
+        if not _DRAFT_SPLIT_LOGGED[0]:
+            _DRAFT_SPLIT_LOGGED[0] = True
+            logger.info(f"DSA draft indexer row split active: rank {rank}/{world} rows {n_rows} per-rank block {c}")
+        if _DRAFT_SPLIT_CHECK[0] > 0 and stop > begin and not torch.cuda.is_current_stream_capturing():
+            _DRAFT_SPLIT_CHECK[0] -= 1
+            self._check_draft_split(
+                own_slots=local[: stop - begin], q_fp8=q_fp8, kv_cache_fp8=kv_cache_fp8, weights=weights,
+                seqlens_rows=seqlens_rows, block_tables=block_tables, max_seq_len=max_seq_len, block_kv=block_kv,
+                begin=begin, stop=stop, page_size=metadata.attn_metadata.page_size, rank=rank,
+            )
+        return gathered[:n_rows]
+
+    def _get_topk_narrow_rows(
+        self, *, q_fp8, kv_cache_fp8, weights, seqlens_rows, block_tables, max_seq_len, block_kv, metadata
+    ) -> torch.Tensor:
+        """Narrow draft-extend: the selected rows' logits + top-k (physical slots), with each row's own causal length
+        and page-table row. Same kernels as the wide draft path: the TP row split when it applies, else every rank
+        scores every row."""
+        from sglang.kernels.ops.attention.dsv4.topk import (
+            plan_topk_v2,
+            topk_transform_paged_v2,
+        )
+
+        assert (
+            self.paged_mqa_logits_backend.is_aiter()
+            and isinstance(metadata, DSAIndexerMetadata)
+            and metadata.topk_backend.should_use_topk_v2()
+            and envs.SGLANG_DSA_FUSE_TOPK.get()
+            and not metadata.force_unfused_topk
+            and metadata.topk_transform_method == TopkTransformMethod.PAGED
+            and self.index_topk <= 2048
+        ), "narrow draft-extend needs the aiter paged logits + fused paged top-k v2 path"
+        n_rows = q_fp8.shape[0]
+        if (
+            _DRAFT_SPLIT
+            and n_rows >= _DRAFT_SPLIT_MIN_ROWS
+            and get_parallel().attn_tp_group.world_size > 1
+        ):
+            return self._get_topk_rows_split_aiter(
+                q_fp8=q_fp8,
+                kv_cache_fp8=kv_cache_fp8,
+                weights=weights,
+                seqlens_rows=seqlens_rows,
+                block_tables=block_tables,
+                max_seq_len=max_seq_len,
+                block_kv=block_kv,
+                metadata=metadata,
+            )
+        out = torch.full((n_rows, self.index_topk), -1, device=q_fp8.device, dtype=torch.int32)
+        logits = aiter_paged_mqa_logits(
+            q_fp8,
+            kv_cache_fp8,
+            weights,
+            seqlens_rows,
+            block_tables,
+            max_seq_len,
+            preshuffle=_use_aiter_preshuffle,
+            kv_block_size=block_kv,
+        )
+        self._mask_init_and_local_tokens(logits, seqlens_rows)
+        topk_transform_paged_v2(
+            logits,
+            seqlens_rows,
+            block_tables,
+            out,
+            metadata.attn_metadata.page_size,
+            plan_topk_v2(seqlens_rows),
+        )
+        return out
+
+    def _check_draft_split(
+        self, *, own_slots, q_fp8, kv_cache_fp8, weights, seqlens_rows, block_tables, max_seq_len, block_kv,
+        begin, stop, page_size, rank,
+    ) -> None:
+        """Draft split check: own rows' logits from the split call vs the replicated (all-rows) aiter call, bit for bit,
+        and the split's selected slots map back to exactly the row's top-k logit values."""
+        n_rows = q_fp8.shape[0]
+        full = aiter_paged_mqa_logits(
+            q_fp8, kv_cache_fp8, weights, seqlens_rows, block_tables, max_seq_len,
+            preshuffle=_use_aiter_preshuffle, kv_block_size=block_kv,
+        )
+        self._mask_init_and_local_tokens(full, seqlens_rows)
+        own_lens = seqlens_rows[begin:stop]
+        own = aiter_paged_mqa_logits(
+            q_fp8[begin:stop], kv_cache_fp8, weights[begin:stop], own_lens, block_tables[begin:stop], max_seq_len,
+            preshuffle=_use_aiter_preshuffle, kv_block_size=block_kv,
+        )
+        self._mask_init_and_local_tokens(own, own_lens)
+        lens = own_lens.long()
+        width = max(int(lens.max().item()), 1)
+        cols = torch.arange(width, device=own.device)
+        valid = cols[None, :] < lens[:, None]
+        own_v, full_v = own[:, :width], full[begin:stop, :width]
+        logits_diff = int(((own_v.view(torch.int32) != full_v.view(torch.int32)) & valid).sum())
+        pages = block_tables[begin:stop][:, : (width + page_size - 1) // page_size].long()
+        col_slot = (pages[:, cols // page_size] * page_size + cols % page_size).masked_fill(~valid, -1)
+        sorted_slot, order = col_slot.sort(dim=1)
+        sel = own_slots.long()
+        pos = torch.searchsorted(sorted_slot, sel.clamp(min=0)).clamp(max=width - 1)
+        found = (sorted_slot.gather(1, pos) == sel) & (sel >= 0)
+        k_eff = torch.clamp(lens, max=self.index_topk)
+        neg = torch.tensor(float("-inf"), device=own.device)
+        sel_vals = torch.where(found, own_v.gather(1, order.gather(1, pos)), neg).sort(dim=1, descending=True).values
+        ref_vals = torch.where(valid, own_v, neg).topk(min(self.index_topk, width), dim=1).values
+        kk = ref_vals.shape[1]
+        within = torch.arange(kk, device=own.device)[None, :] < k_eff[:, None]
+        bad_rows = int(((sel_vals[:, :kk] != ref_vals) & within).any(dim=1).sum() + (found.sum(dim=1) != k_eff).sum())
+        st = _draft_split_check_stats
+        st["calls"] += 1; st["rows"] += stop - begin; st["rows_differing"] += bad_rows
+        st["logit_elems_differing"] += logits_diff
+        if logits_diff or bad_rows or st["calls"] % 500 == 0:
+            logger.info(
+                f"DSA draft indexer split check: rank {rank} rows {n_rows} own {stop - begin} logits differing "
+                f"{logits_diff}, rows with differing top-k values {bad_rows}; total calls {st['calls']} rows "
+                f"{st['rows']} rows differing {st['rows_differing']} logit elements differing {st['logit_elems_differing']}"
+            )
+
+    def _check_verify_split(
+        self, *, own_slots, q_fp8, kv_cache_fp8, weights, seqlens_32, block_tables, max_seq_len, next_n, B, rows,
+        page_size, rank,
+    ) -> None:
+        """Split check on this rank's rows: (1) the split logits equal the replicated path's bit for bit on every valid
+        column; (2) the split's selected slots map back (through the page table) to logit columns whose values are
+        exactly the row's top-k values. Tie order inside top-k v2 is the deployed kernel's own, so it is not compared."""
+        from sglang.kernels.ops.attention.dsa.gfx950_reuse_paged_mqa_logits import (
+            reuse_paged_mqa_logits,
+        )
+
+        lens_all = seqlens_32.reshape(-1)
+        full = self._mask_init_and_local_tokens(
+            self._reuse_logits_all_rows(
+                q_fp8, kv_cache_fp8, weights, seqlens_32, block_tables, max_seq_len, next_n, B
+            ),
+            seqlens_32,
+        )[rows]
+        lens = lens_all[rows].long()
+        n_req = lens.shape[0] // next_n
+        own = reuse_paged_mqa_logits(
+            q_fp8[rows],
+            kv_cache_fp8,
+            weights[rows],
+            lens_all[rows].reshape(n_req, next_n)[:, -1].contiguous(),
+            block_tables[rows][::next_n].contiguous(),
+            max_seq_len,
+            next_n,
+        )
+        self._mask_init_and_local_tokens(own, lens_all[rows])
+        width = int(lens.max().item())
+        cols = torch.arange(width, device=own.device)
+        valid = cols[None, :] < lens[:, None]
+        own_v, full_v = own[:, :width], full[:, :width]
+        logits_diff = int(((own_v.view(torch.int32) != full_v.view(torch.int32)) & valid).sum())
+        # column -> physical slot for every valid column, then invert the split's selected slots
+        pages = block_tables[rows][:, : (width + page_size - 1) // page_size].long()
+        col_slot = (pages[:, cols // page_size] * page_size + cols % page_size).masked_fill(~valid, -1)
+        sorted_slot, order = col_slot.sort(dim=1)
+        sel = own_slots.long()
+        pos = torch.searchsorted(sorted_slot, sel.clamp(min=0)).clamp(max=width - 1)
+        found = (sorted_slot.gather(1, pos) == sel) & (sel >= 0)
+        sel_col = order.gather(1, pos)
+        k_eff = torch.clamp(lens, max=self.index_topk)
+        neg = torch.tensor(float("-inf"), device=own.device)
+        sel_vals = torch.where(found, own_v.gather(1, sel_col), neg).sort(dim=1, descending=True).values
+        ref_vals = torch.where(valid, own_v, neg).topk(min(self.index_topk, width), dim=1).values
+        kk = ref_vals.shape[1]
+        within = torch.arange(kk, device=own.device)[None, :] < k_eff[:, None]
+        bad_rows = int(
+            ((sel_vals[:, :kk] != ref_vals) & within).any(dim=1).sum()
+            + (found.sum(dim=1) != k_eff).sum()
+        )
+        st = _verify_split_check_stats
+        st["calls"] += 1
+        st["rows"] += lens.shape[0]
+        st["rows_differing"] += bad_rows
+        st["logit_elems_differing"] = st.get("logit_elems_differing", 0) + logits_diff
+        if logits_diff or bad_rows or st["calls"] % 500 == 0:
+            logger.info(
+                f"DSA verify indexer split check: rank {rank} bs {B} own rows {lens.shape[0]} "
+                f"logits elements differing {logits_diff}, rows whose selected top-k values differ {bad_rows}; "
+                f"total calls {st['calls']} rows {st['rows']} rows differing {st['rows_differing']} "
+                f"logit elements differing {st['logit_elems_differing']}"
+            )
+
+    def _reuse_logits_all_rows(
+        self, q_fp8, kv_cache_fp8, weights, seqlens_32, block_tables, max_seq_len, next_n, B
+    ) -> torch.Tensor:
+        """The replicated path's logits, exactly as _get_topk_paged computes them (for the split check)."""
+        from sglang.kernels.ops.attention.dsa.gfx950_reuse_paged_mqa_logits import (
+            reuse_paged_mqa_logits,
+        )
+
+        return reuse_paged_mqa_logits(
+            q_fp8,
+            kv_cache_fp8,
+            weights,
+            seqlens_32.reshape(B, next_n)[:, -1].contiguous(),
+            block_tables[::next_n].contiguous(),
+            max_seq_len,
+            next_n,
+        )
 
     def _get_mqa_logits_budget_bytes(self, device_index: int) -> int:
         cached_budget = self._mqa_logits_budget_bytes.get(device_index)
@@ -1553,6 +2544,27 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         token_to_batch_idx = metadata.get_token_to_batch_idx()
         q_offset = ks.shape[0]
         k_offset = k_fp8.shape[0]
+        if (
+            _ROW_SPLIT
+            and _is_hip
+            and q_offset >= _ROW_SPLIT_MIN_ROWS
+            and get_parallel().attn_tp_group.world_size > 1
+        ):
+            return self._get_topk_ragged_row_split(
+                q_fp8,
+                weights,
+                kv_fp8,
+                ks,
+                ke,
+                seq_lens_expanded,
+                token_to_batch_idx,
+                metadata,
+                topk_result,
+                q_offset,
+                k_offset,
+                device_index,
+            )
+
         need_chunk, logits_budget_bytes = mqa_logits_should_chunk(
             num_rows=q_offset,
             num_cols=k_offset,
@@ -1694,6 +2706,122 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             topk_result[start:end] = raw_topk_chunk
             start = end
 
+        return topk_result
+
+    def _topk_rows(
+        self,
+        q_fp8: torch.Tensor,
+        weights: torch.Tensor,
+        kv_fp8: Tuple[torch.Tensor, torch.Tensor],
+        ks: torch.Tensor,
+        ke: torch.Tensor,
+        seq_lens_expanded: torch.Tensor,
+        token_to_batch_idx: Optional[torch.Tensor],
+        metadata: BaseIndexerMetadata,
+        start: int,
+        end: int,
+    ) -> torch.Tensor:
+        """Logits + top-k for rows [start, end), with the chunked path's per-row-range top-k contract."""
+        from aiter.ops.triton.fp8_mqa_logits import fp8_mqa_logits
+
+        kv, scale = kv_fp8
+        with self._with_real_sm_count():
+            logits = fp8_mqa_logits(
+                q_fp8[start:end],
+                kv,
+                scale,
+                weights[start:end],
+                ks[start:end],
+                ke[start:end],
+                clean_logits=False,
+            )
+        lengths = seq_lens_expanded[start:end]
+        self._mask_init_and_local_tokens(logits, lengths, ks[start:end])
+        global_topk_offset = metadata.attn_metadata.topk_indices_offset
+        if global_topk_offset is not None:
+            return metadata.topk_transform(
+                logits,
+                self.index_topk,
+                ks=ks[start:end],
+                cu_seqlens_q=None,
+                ke_offset=lengths,
+                batch_idx_list=None,
+                topk_indices_offset_override=global_topk_offset[start:end],
+            )
+        return metadata.topk_transform(
+            logits,
+            self.index_topk,
+            ks=ks[start:end],
+            cu_seqlens_q=torch.ones(end - start, dtype=torch.int32, device=q_fp8.device),
+            ke_offset=lengths,
+            batch_idx_list=token_to_batch_idx[start:end],
+            topk_indices_offset_override=None,
+        )
+
+    def _get_topk_ragged_row_split(
+        self,
+        q_fp8: torch.Tensor,
+        weights: torch.Tensor,
+        kv_fp8: Tuple[torch.Tensor, torch.Tensor],
+        ks: torch.Tensor,
+        ke: torch.Tensor,
+        seq_lens_expanded: torch.Tensor,
+        token_to_batch_idx: Optional[torch.Tensor],
+        metadata: BaseIndexerMetadata,
+        topk_result: torch.Tensor,
+        q_offset: int,
+        k_offset: int,
+        device_index: int,
+    ) -> torch.Tensor:
+        """Score rows [rank * R, (rank + 1) * R) on each attention-TP rank, then all-gather the top-k.
+
+        Blocks depend only on q_offset, so every rank joins the collective the same way; the logits memory chunking
+        inside a block is local.
+        """
+        group = get_parallel().attn_tp_group
+        world, rank = group.world_size, group.rank_in_group
+        rows = -(-q_offset // world)
+        begin, stop = rank * rows, min((rank + 1) * rows, q_offset)
+        budget = min(
+            self._get_mqa_logits_budget_bytes(device_index),
+            self._MQA_LOGITS_MAX_BYTES_ROCM,
+        )
+        max_rows = max(1, budget // max(k_offset * self._MQA_LOGITS_BYTES_PER_ELEM, 1))
+        local = torch.full(
+            (rows, self.index_topk), -1, device=q_fp8.device, dtype=torch.int32
+        )
+        for start in range(begin, stop, max_rows):
+            end = min(start + max_rows, stop)
+            local[start - begin : end - begin] = self._topk_rows(
+                q_fp8, weights, kv_fp8, ks, ke, seq_lens_expanded,
+                token_to_batch_idx, metadata, start, end,
+            )
+        gathered = torch.empty(
+            (rows * world, self.index_topk), device=q_fp8.device, dtype=torch.int32
+        )
+        group.all_gather_into_tensor(gathered.view(torch.float32), local.view(torch.float32))
+        topk_result[:q_offset] = gathered[:q_offset]
+
+        if _ROW_SPLIT_CHECK[0] > 0:
+            _ROW_SPLIT_CHECK[0] -= 1
+            full = torch.cat(
+                [
+                    self._topk_rows(
+                        q_fp8, weights, kv_fp8, ks, ke, seq_lens_expanded,
+                        token_to_batch_idx, metadata, s, min(s + max_rows, q_offset),
+                    )
+                    for s in range(0, q_offset, max_rows)
+                ]
+            )
+            split = topk_result[:q_offset]
+            exact = int((full != split).any(dim=1).sum())
+            as_sets = int(
+                (full.sort(dim=1).values != split.sort(dim=1).values).any(dim=1).sum()
+            )
+            logger.info(
+                f"DSA indexer row-split check: rank {rank} rows {q_offset} keys {k_offset} "
+                f"rows differing exact={exact} as_sets={as_sets}"
+            )
         return topk_result
 
     def _forward_cuda_k_only(
@@ -1994,7 +3122,19 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             self.weights_proj, "set_lora", False
         )
 
+        exact = None
         if (
+            _GFX950_EXACT_PREPARE
+            and self.use_gfx950_fused_indexer
+            and not in_piecewise_or_breakable_cuda_graph
+            and not weights_proj_lora
+        ):
+            exact = self._gfx950_exact_prepare(
+                x, q_lora, positions, forward_batch, layer_id, metadata
+            )
+        if exact is not None:
+            q_fp8, weights = exact
+        elif (
             self._aiter_fused_fp8_active(forward_batch)
             and not in_piecewise_or_breakable_cuda_graph
             and not weights_proj_lora

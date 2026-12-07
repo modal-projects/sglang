@@ -5,6 +5,7 @@ import logging
 import os
 import time
 from contextlib import contextmanager
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Callable, List, Literal, Optional, Tuple
 
 import torch
@@ -36,6 +37,10 @@ from sglang.kernels.ops.speculative.eagle import (
     fill_accept_out_cache_loc_func as fill_accept_out_cache_loc_func,
 )
 from sglang.kernels.ops.speculative.row_argmax import row_argmax
+from sglang.kernels.ops.speculative.draft_proposal import (
+    can_use_fused_draft_proposal,
+    fused_draft_proposal,
+)
 from sglang.srt.arg_groups.overrides import resolving_view
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.constrained.base_grammar_backend import GrammarMask
@@ -45,8 +50,12 @@ from sglang.srt.distributed.parallel_state import (
     patch_tensor_parallel_group,
 )
 from sglang.srt.environ import envs
+from sglang.srt.speculative import vocab_shard_spec
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
-from sglang.srt.managers.schedule_batch import set_mamba_track_indices_from_reqs
+from sglang.srt.managers.schedule_batch import (
+    FINISH_ABORT,
+    set_mamba_track_indices_from_reqs,
+)
 from sglang.srt.managers.utils import _async_d2h
 from sglang.srt.mem_cache.allocation import (
     assign_req_to_token_pool as assign_req_to_token_pool,
@@ -91,6 +100,7 @@ if TYPE_CHECKING:
 
 if _is_cpu:
     from sgl_kernel import assign_extend_cache_locs_cpu
+from sglang.srt.observability.log_redaction import redact_exception
 
 
 logger = logging.getLogger(__name__)
@@ -166,6 +176,13 @@ def renorm_draft_probs(
     return sampling_softmax(next_token_logits, temperatures=sampling_info.temperatures)
 
 
+_FUSED_DRAFT_PROPOSAL = os.environ.get("SGLANG_ROCM_FUSED_DRAFT_PROPOSAL", "0") == "1"
+
+
+def fused_draft_proposal_enabled() -> bool:
+    return _FUSED_DRAFT_PROPOSAL and envs.SGLANG_OPT_USE_GUMBEL_SAMPLE.get()
+
+
 def sample_draft_proposal(
     next_token_logits: torch.Tensor,
     temperatures: torch.Tensor,
@@ -191,6 +208,20 @@ def sample_draft_proposal(
     (p - q)+ it resamples from is p itself. Both arms commit the target argmax,
     which is what greedy means. Drop that renorm and this stops holding.
     """
+    if vocab_shard_spec.is_shard_logits(next_token_logits):
+        # This rank's vocab shard (SGLANG_VOCAB_SHARD_SPEC_SAMPLING): returns the shard of q, not the full row.
+        return vocab_shard_spec.sample_draft_proposal_sharded(
+            next_token_logits, temperatures, top_ks
+        )
+    # Opt-in (SGLANG_ROCM_FUSED_DRAFT_PROPOSAL=1, backport of sglang#41651 6e1cac9b): the same proposal from a
+    # vocabulary-split reduction with the same per-element Exp(1) draw; probs differ only by summation order.
+    if (
+        _FUSED_DRAFT_PROPOSAL
+        and next_token_logits.dtype == torch.float32
+        and envs.SGLANG_OPT_USE_GUMBEL_SAMPLE.get()
+        and can_use_fused_draft_proposal(next_token_logits, temperatures, top_ks)
+    ):
+        return fused_draft_proposal(next_token_logits, temperatures, top_ks)
     probs = sampling_softmax(next_token_logits, temperatures=temperatures)
     topk_p, topk_index = fast_sample(probs, num_samples=1)
     if top_ks is not None:
@@ -422,6 +453,26 @@ def _select_top_k_tokens_later(
     return input_ids, hidden_states, topk_cs_p, tree_info
 
 
+# SGLANG_ROCM_DRAFT_TOPK1_SELECT=1: at topk == 1 the later-step selection is an identity (one candidate per row):
+# one multiply for the chain score instead of the compiled four-kernel select and a hidden-state gather; same values.
+_DRAFT_TOPK1_SELECT = envs.SGLANG_ROCM_DRAFT_TOPK1_SELECT.get()
+_topk1_parents = {}  # (rows, step, device) -> (rows, 1) int64 filled with the step, made outside graph capture
+
+
+def _select_top_k_tokens_later_topk1(i, topk_p, topk_index, hidden_states, scores):
+    rows = topk_p.shape[0]
+    key = (rows, i, topk_p.device)
+    parents = _topk1_parents.get(key)
+    if parents is None:
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        parents = torch.full((rows, 1), i, dtype=torch.int64, device=topk_p.device)
+        _topk1_parents[key] = parents
+    expand_scores = scores.unsqueeze(2) * topk_p.view(-1, 1, 1)  # (b, 1, 1)
+    tree_info = (expand_scores, topk_index.view(-1, 1), parents)
+    return topk_index.flatten(), hidden_states, expand_scores.view(rows, 1), tree_info
+
+
 def select_top_k_tokens(
     i: int,
     topk_p: torch.Tensor,
@@ -432,6 +483,10 @@ def select_top_k_tokens(
 ):
     if i == 0:
         return _select_top_k_tokens_first(topk_p, topk_index, hidden_states, topk)
+    if _DRAFT_TOPK1_SELECT and topk == 1 and hidden_states is not None:
+        selected = _select_top_k_tokens_later_topk1(i, topk_p, topk_index, hidden_states, scores)
+        if selected is not None:
+            return selected
     return _select_top_k_tokens_later(
         i, topk_p, topk_index, hidden_states, scores, topk
     )
@@ -560,6 +615,7 @@ def traverse_tree(
             if curr != 0:
                 # Accept the current token
                 grammar.accept_token(int(draft_tokens[curr]))
+                depth[0] += 1
             if not grammar.is_terminated():
                 # Generate the bitmask for the current token
                 grammar.fill_vocab_mask(allocate_token_bitmask, curr)
@@ -575,6 +631,7 @@ def traverse_tree(
             if curr != 0:
                 # Rollback the current token
                 grammar.rollback(1)
+                depth[0] -= 1
 
         if retrieve_next_sibling[curr] != -1:
             # Visit the sibling node
@@ -585,7 +642,15 @@ def traverse_tree(
                 parent_pos,
             )
 
-    dfs(0, retrieve_next_token, retrieve_next_sibling, -1)
+    depth = [0]
+    try:
+        dfs(0, retrieve_next_token, retrieve_next_sibling, -1)
+    except ValueError:
+        # Undo the draft tokens accepted along the failing path so the grammar
+        # is back at its pre-traversal state.
+        if depth[0] > 0:
+            grammar.rollback(depth[0])
+        raise
 
 
 def generate_token_bitmask(
@@ -618,16 +683,30 @@ def generate_token_bitmask(
                 )
             grammar = req.grammar
             s = time.perf_counter()
-            traverse_tree(
-                retrieve_next_token_cpu[i],
-                retrieve_next_sibling_cpu[i],
-                draft_tokens_cpu[i],
-                req.grammar,
-                allocate_token_bitmask[
-                    i * num_draft_tokens : (i + 1) * num_draft_tokens
-                ],
-                vocab_size=vocab_size,
-            )
+            req_bitmask = allocate_token_bitmask[
+                i * num_draft_tokens : (i + 1) * num_draft_tokens
+            ]
+            try:
+                traverse_tree(
+                    retrieve_next_token_cpu[i],
+                    retrieve_next_sibling_cpu[i],
+                    draft_tokens_cpu[i],
+                    req.grammar,
+                    req_bitmask,
+                    vocab_size=vocab_size,
+                )
+            except ValueError as e:
+                # The grammar rejected a draft token its own mask allowed. Abort
+                # this request instead of crashing the scheduler.
+                logger.error(
+                    f"Grammar traversal failed for req {req.rid}, aborting: {redact_exception(e)}"
+                )
+                req_bitmask.fill_(-1)
+                req.to_finish = FINISH_ABORT(
+                    "Grammar rejected a speculative draft token",
+                    status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                )
+                continue
             tree_traverse_time = time.perf_counter() - s
             if tree_traverse_time > TREE_TRAVERSE_TIME_THRESHOLD:
                 logger.warning(

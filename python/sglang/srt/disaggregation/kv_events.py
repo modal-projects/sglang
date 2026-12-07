@@ -340,8 +340,38 @@ def namespaced_block_hash(block_hash: int, *, namespace_seed: Optional[bytes]) -
     return int.from_bytes(digest[:8], "big", signed=True)
 
 
+class RequestCached(KVCacheEvent):
+    """A finished request's prompt is in the radix tree up to ``block_hash``,
+    the published hash of its last full page."""
+
+    request_tag: str
+    block_hash: int
+    cached_tokens: int
+    hit_tokens: int
+    # Published hash of every full page of the prompt, root first, whether the
+    # request hit it or stored it. Same hashes as BlockStored.block_hashes, so
+    # a consumer can replay which pages each request needed without token ids.
+    prompt_block_hashes: Optional[list[int]] = None
+    prompt_tokens: Optional[int] = None
+
+
+class RequestFinished(KVCacheEvent):
+    """A finished request checkpointed its sequence into the radix tree.
+
+    ``output_block_hashes`` are the published hashes of the full pages of the
+    checkpointed sequence past the prompt's full pages: the output a colocated
+    engine caches, and on a PD prefill at most the page its first token ends.
+    """
+
+    request_tag: str
+    output_block_hashes: list[int]
+    sequence_tokens: int
+
+
 class KVEventBatch(EventBatch):
-    events: list[Union[BlockStored, BlockRemoved, AllBlocksCleared]]
+    events: list[
+        Union[BlockStored, BlockRemoved, AllBlocksCleared, RequestCached, RequestFinished]
+    ]
 
 
 class EventPublisher(ABC):

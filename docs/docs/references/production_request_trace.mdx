@@ -7,6 +7,8 @@ SGLang exports request trace data based on the OpenTelemetry Collector. You can 
 
 You can find example screenshots of the visualization in https://github.com/sgl-project/sglang/issues/8965.
 
+Health check requests (`/health`, `/health_generate`) are not traced.
+
 ## Setup Guide
 This section explains how to configure the request tracing and export the trace data.
 1. Install the required packages and tools
@@ -37,6 +39,8 @@ This section explains how to configure the request tracing and export the trace 
     ```
 
     Replace `0.0.0.0:4317` with the actual endpoint of the OpenTelemetry collector. If you launched the openTelemetry collector with tracing_compose.yaml, the default receiving port is 4317.
+
+    The model gateway continues an incoming W3C `traceparent`, so its `http_request` span joins the caller's trace. It records the request headers named in `SGLANG_TRACE_REQUEST_HEADERS` on that span as `http.request.header.<name>`, and forwards the headers named in `SGLANG_TRACE_REQUEST_HEADERS` or `SGLANG_LOG_REQUEST_HEADERS` to workers so they can record them too; set these variables in the gateway's environment as well. Hop-by-hop headers (such as `host`, `connection` or `transfer-encoding`) and `content-length` are not forwarded even when a list names them, since the client's values would misframe the request to the worker.
 
     To use the HTTP/protobuf span exporter, set the following environment variable and point to an HTTP endpoint, for example, `http://0.0.0.0:4318/v1/traces`.
     ```bash Command
@@ -70,6 +74,17 @@ This section explains how to configure the request tracing and export the trace 
 
     **Note**: You must set the parameter `--enable-trace`; otherwise, the trace capability will not be enabled regardless of any dynamic adjustments to the trace level.
 
+## Finding a Request's Trace
+
+To find the trace of a given request, name the request headers that carry its IDs. Each named header present on a request is recorded on its root span as `http.request.header.<name>`, cut to 1024 characters:
+```bash Command
+export SGLANG_TRACE_REQUEST_HEADERS=x-request-id,x-correlation-id
+```
+
+| Environment Variable | Description | Default |
+| --- | --- | --- |
+| `SGLANG_TRACE_REQUEST_HEADERS` | Comma-separated request headers recorded on each request's root span | Not set |
+
 ## Async Tracing (Reducing Performance Overhead)
 
 When batch sizes are large, synchronous OTel span creation can degrade inference throughput due to thread-safe locking and background export threads. Async tracing moves all span creation to a dedicated exporter process via ZMQ, keeping the scheduler and tokenizer hot paths free of OTel overhead.
@@ -91,6 +106,10 @@ SGLANG_TRACE_ASYNC=1 python -m sglang.launch_server --enable-trace --otlp-traces
 | --- | --- | --- |
 | `SGLANG_TRACE_ASYNC` | Enable async tracing | `false` |
 | `SGLANG_TRACE_ASYNC_FLUSH_THRESHOLD` | Max buffered ops before auto-flush | `100` |
+
+## Failed Requests
+
+When a request is aborted, its root span records `error.type`: the HTTP status code the request ended with (e.g. `503`), or `abort` when there is none, as when the client aborts it. As for HTTP server spans in the OpenTelemetry semantic conventions, only a 5xx sets the span status to `ERROR`; a rejected request (4xx) or a client abort is recorded but not marked as an error. Aborted thread spans follow the same rule. A request rejected before it reaches the scheduler (e.g. invalid input, `400`) is recorded the same way.
 
 ## How to add Tracing for slices you're interested in?(API introduction)
 We have already inserted instrumentation points in the tokenizer and scheduler main threads. If you wish to trace additional request execution segments or perform finer-grained tracing, please use the APIs from the tracing package as described below.
@@ -144,6 +163,10 @@ We have already inserted instrumentation points in the tokenizer and scheduler m
         trace_ctx.rebuild_thread_context()
         ```
 
+## Span Names
+
+Each request's root span is named `Req` (`prefill Req` or `decode Req` under PD disaggregation) and records SGLang's request ID as the `rid` attribute. Thread spans are named after the thread and its ranks, e.g. `Scheduler [TP 0] [DP 1]`; the host and pid are attributes.
+
 ## How to Extend the Tracing Framework to Support Complex Tracing Scenarios
 
 The currently provided tracing package still has potential for further development. If you wish to build more advanced features upon it, you must first understand its existing design principles.
@@ -159,5 +182,7 @@ TraceReqContext (req_id="req-123")
 ```
 
 Each traced request maintains a global `TraceReqContext` and creates a corresponding request span. For every thread that processes the request, a `TraceThreadContext` is recorded and a thread span is created. The `TraceThreadContext` is nested within the `TraceReqContext`, and each currently traced code slice—potentially nested—is stored in its associated `TraceThreadContext`.
+
+The ranks of an attention TP/CP group run the same requests in lockstep, so by default only the first rank of each group exports spans (`TP 0` above). Set `SGLANG_TRACE_ALL_RANKS=1` to trace every rank, as in the diagram.
 
 In addition to the above hierarchy, each slice also records its previous slice via Span.add_link(), which can be used to trace the execution flow.

@@ -2,6 +2,11 @@ from __future__ import annotations
 
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.observability.log_redaction import (
+    log_request_content_on_error,
+    redact_content,
+    redact_exception,
+)
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
@@ -1089,6 +1094,7 @@ class Req(ReqDllmMixin):
         metrics_collector: Optional[SchedulerMetricsCollector] = None,
         extra_key: Optional[str] = None,
         routing_key: Optional[str] = None,
+        kv_event_tag: Optional[str] = None,
         dimensions: Optional[int] = None,
         http_worker_ipc: Optional[str] = None,
         time_stats: Optional[
@@ -1186,6 +1192,9 @@ class Req(ReqDllmMixin):
         self.cache_salt = cache_salt or None
         self.lora_id = lora_id
         self.routing_key = routing_key
+        self.kv_event_tag = kv_event_tag
+        # Whether this request published its RequestCached KV event.
+        self.kv_event_prompt_published = False
 
         # Lazy extra buffer: skip radix cache insert when prealloc failed at
         # boundary — the forward overwrites the only slot, corrupting the state.
@@ -1955,10 +1964,10 @@ class Req(ReqDllmMixin):
                         matched = re.search(stop_regex_str, tail_str)
                     except (re.error, RecursionError) as e:
                         logger.warning(
-                            "req %s: invalid stop_regex %r (%s); aborting the request",
+                            "req %s: invalid stop_regex %s (%s); aborting the request",
                             self.rid,
-                            stop_regex_str,
-                            e,
+                            redact_content(stop_regex_str),
+                            redact_exception(e),
                         )
                         self.finished_reason = FINISH_ABORT(
                             f"invalid stop_regex {stop_regex_str!r}: {e}",
@@ -2236,9 +2245,12 @@ class Req(ReqDllmMixin):
         error_msg: str,
         status_code: int = HTTPStatus.BAD_REQUEST,
         err_type: str = "BadRequestError",
+        *,
+        log_msg: Optional[str] = None,
     ):
+        # log_msg replaces error_msg in the server log; the client gets error_msg.
         if get_parallel().tp_rank == 0:
-            logger.error(f"{error_msg}, {self.rid=}")
+            logger.error(f"{error_msg if log_msg is None else log_msg}, {self.rid=}")
         # Session requests share historical multimodal inputs with their prior
         # request. The session owns and releases those features when it closes.
         self.release_mm_inputs_on_abort()
@@ -2272,6 +2284,13 @@ class Req(ReqDllmMixin):
         self.reasoning_tokens += len(token_id)
 
     def __repr__(self):
+        if not log_request_content_on_error():
+            return (
+                f"Req(rid={self.rid}, "
+                f"input_len={len(self.origin_input_ids)}, "
+                f"output_len={len(self.output_ids)}, "
+                f"grammar={None if self.grammar is None else type(self.grammar).__name__})"
+            )
         return (
             f"Req(rid={self.rid}, "
             f"input_ids={self.origin_input_ids}, output_ids={self.output_ids}, "

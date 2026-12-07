@@ -1,8 +1,15 @@
 from typing import Optional
 
+import os
+
 import torch
 import triton
 import triton.language as tl
+
+# Column block of the page-table writers below. Under CUDA graphs max_seqlen_k is the capture limit (up to the context
+# length), so 128-wide blocks launched ~1.8M mostly-idle programs per verify at 32 users; wider blocks write the same
+# entries with a fraction of the dispatch.
+_METADATA_BLOCK_N = int(os.environ.get("SGLANG_DSA_METADATA_BLOCK_N", "1024"))
 
 
 @triton.jit(
@@ -169,7 +176,7 @@ def fused_dsa_decode_metadata(
         assert page_table_1.is_cuda
 
     block_bs = triton.next_power_of_2(bs)
-    block_n = 128
+    block_n = _METADATA_BLOCK_N
     num_col_blocks = triton.cdiv(max_len, block_n)
     grid = (1 + bs * num_col_blocks,)
 
@@ -404,7 +411,7 @@ def fused_dsa_target_verify_metadata(
     expanded_size = bs * next_n
     block_bs = triton.next_power_of_2(bs)
     block_expanded = triton.next_power_of_2(expanded_size)
-    block_n = 128
+    block_n = _METADATA_BLOCK_N
     num_col_blocks = triton.cdiv(max_seqlen_k, block_n)
     grid = (1 + expanded_size * num_col_blocks,)
 
@@ -683,7 +690,7 @@ def fused_dsa_draft_extend_metadata(
     block_bs = triton.next_power_of_2(bs)
     block_expanded = triton.next_power_of_2(max_total_len)
     block_rows = triton.next_power_of_2(max_extend_len)
-    block_n = 128
+    block_n = _METADATA_BLOCK_N
     num_col_blocks = triton.cdiv(max_seqlen_k, block_n)
     grid = (1 + bs * num_col_blocks,)
 

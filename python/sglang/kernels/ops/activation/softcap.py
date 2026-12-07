@@ -131,3 +131,49 @@ def gathered_softcap_logits(gathered, final_logit_softcapping, output):
         BLOCK_SIZE=BLOCK_SIZE,
     )
     return output
+
+
+@triton.jit
+def _gathered_logits_to_fp32_kernel(
+    gathered_ptr,
+    output_ptr,
+    num_tokens,
+    shard_width,
+    vocab_size,
+    output_row_stride,
+    BLOCK_SIZE: tl.constexpr,
+):
+    row = tl.program_id(1).to(tl.int64)
+    cols = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = cols < vocab_size
+    shard = cols // shard_width
+    x = tl.load(
+        gathered_ptr
+        + (shard * num_tokens + row) * shard_width
+        + cols
+        - shard * shard_width,
+        mask=mask,
+    )
+    tl.store(output_ptr + row * output_row_stride + cols, x.to(tl.float32), mask=mask)
+
+
+def gathered_logits_to_fp32(gathered, output):
+    """Rank-major all-gathered logits ``[world, tokens, shard]`` into vocab-major FP32 ``output[tokens, :vocab]``
+    in one pass: the vocab-major copy and the FP32 cast the unfused path runs as two kernels (both exact)."""
+    world, num_tokens, shard_width = gathered.shape
+    vocab_size = output.shape[1]
+    assert gathered.is_contiguous() and output.stride(1) == 1
+    assert output.dtype == torch.float32
+    assert output.shape[0] == num_tokens and vocab_size <= world * shard_width
+    BLOCK_SIZE = 1024
+    grid = (triton.cdiv(vocab_size, BLOCK_SIZE), num_tokens)
+    _gathered_logits_to_fp32_kernel[grid](
+        gathered,
+        output,
+        num_tokens,
+        shard_width,
+        vocab_size,
+        output.stride(0),
+        BLOCK_SIZE=BLOCK_SIZE,
+    )
+    return output

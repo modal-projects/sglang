@@ -17,7 +17,7 @@ from sglang.srt.mem_cache.memory_pool import (
     MLATokenToKVPoolFP4,
 )
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import is_cuda
+from sglang.srt.utils import is_cuda, is_hip
 
 logger = logging.getLogger(__name__)
 
@@ -40,12 +40,12 @@ def mla_dedup_rank_and_size() -> tuple[int, int]:
 
 
 def mla_host_dedup_eligible(kv_cache, storage_backend: Optional[str]) -> bool:
-    """Rank-independent gate. CUDA only; FP4 excluded (its per-rank scale
-    buffer is not covered by the broadcast)."""
+    """Rank-independent gate. CUDA/ROCm only; FP4 excluded (its per-rank
+    scale buffer is not covered by the broadcast)."""
     return (
         isinstance(kv_cache, MLATokenToKVPool)
         and not isinstance(kv_cache, MLATokenToKVPoolFP4)
-        and is_cuda()
+        and (is_cuda() or is_hip())
         and storage_supports_host_dedup(storage_backend)
     )
 
@@ -82,8 +82,10 @@ class MLAHostDedupBroadcaster:
         if isinstance(device_pool, DSATokenToKVPool):
             self.idx_bufs = device_pool.index_k_with_scale_buffer
             self.idx_elem = math.prod(self.idx_bufs[0].shape[1:]) or 1
+            # Indexer rows are pages: cover the same token budget as KV.
+            idx_rows = -(-self.chunk_tokens // device_pool.page_size)
             self.idx_staging = torch.empty(
-                self.layer_num * self.chunk_tokens * self.idx_elem,
+                self.layer_num * idx_rows * self.idx_elem,
                 dtype=self.idx_bufs[0].dtype,
                 device=self.device,
             )

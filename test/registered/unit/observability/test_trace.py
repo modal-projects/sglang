@@ -8,11 +8,14 @@ register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 import threading
 import unittest
+from http import HTTPStatus
 from unittest.mock import patch
 
 import sglang.srt.observability.trace as mod
+from sglang.srt.environ import envs
 from sglang.srt.observability.trace import (
     SpanAttributes,
+    TraceCustomIdGenerator,
     TraceEvent,
     TraceNullContext,
     TraceReqContext,
@@ -22,6 +25,7 @@ from sglang.srt.observability.trace import (
     get_global_trace_level,
     process_tracing_init,
     set_global_trace_level,
+    should_trace_rank,
     trace_set_thread_info,
 )
 
@@ -47,6 +51,16 @@ class TestTraceFunctions(unittest.TestCase):
 
     def test_extract_trace_headers_missing(self):
         self.assertEqual(extract_trace_headers({}), {})
+
+    def test_extract_trace_headers_adds_configured_headers(self):
+        headers = {
+            "traceparent": "abc",
+            "x-request-id": "6f97ea7f",
+            "x-other": "skip",
+        }
+        with envs.SGLANG_TRACE_REQUEST_HEADERS.override("X-Request-Id"):
+            result = extract_trace_headers(headers)
+        self.assertEqual(result, {"traceparent": "abc", "x-request-id": "6f97ea7f"})
 
     def test_set_global_trace_level(self):
         from sglang.srt.runtime_context import get_resources
@@ -74,6 +88,26 @@ class TestTraceFunctions(unittest.TestCase):
             get_resources().trace_level = orig
 
 
+class TestShouldTraceRank(unittest.TestCase):
+    def test_only_the_first_rank_of_each_attention_group_traces(self):
+        from sglang.srt.runtime_context import get_parallel
+
+        for attn_tp_rank, attn_cp_rank, all_ranks, traces in [
+            (0, 0, False, True),
+            (1, 0, False, False),
+            (0, 1, False, False),
+            (1, 1, True, True),
+        ]:
+            with (
+                self.subTest(tp=attn_tp_rank, cp=attn_cp_rank, all_ranks=all_ranks),
+                get_parallel().override(
+                    attn_tp_rank=attn_tp_rank, attn_cp_rank=attn_cp_rank
+                ),
+                envs.SGLANG_TRACE_ALL_RANKS.override(all_ranks),
+            ):
+                self.assertEqual(should_trace_rank(), traces)
+
+
 class TestTraceNullContext(unittest.TestCase):
     def test_null_object_pattern(self):
         ctx = TraceNullContext()
@@ -90,6 +124,24 @@ class TestSpanAttributes(unittest.TestCase):
     def test_constants_exist(self):
         self.assertEqual(SpanAttributes.GEN_AI_LATENCY_E2E, "gen_ai.latency.e2e")
         self.assertIsInstance(SpanAttributes.GEN_AI_USAGE_COMPLETION_TOKENS, str)
+
+
+class TestTraceCustomIdGenerator(unittest.TestCase):
+    def test_trace_ids_use_all_128_bits(self):
+        """W3C trace IDs are 128-bit; the upper half must not be left zero."""
+        generator = TraceCustomIdGenerator()
+        ids = [generator.generate_trace_id() for _ in range(64)]
+        self.assertTrue(all(0 < i < 2**128 for i in ids))
+        self.assertTrue(any(i >= 2**64 for i in ids))
+
+    def test_generators_created_at_the_same_instant_draw_different_ids(self):
+        """Processes that start together must not share an ID sequence."""
+        with patch("time.time", return_value=1792000000.123456):
+            first, second = TraceCustomIdGenerator(), TraceCustomIdGenerator()
+        self.assertNotEqual(
+            [first.generate_trace_id() for _ in range(4)],
+            [second.generate_trace_id() for _ in range(4)],
+        )
 
 
 # __get_host_id
@@ -321,11 +373,41 @@ class TestTraceReqContextEnabled(unittest.TestCase):
         ctx.trace_req_finish(ts=4000, attrs={"tokens": 42})
         self.assertIsNone(ctx.root_span)
 
+    def test_root_span_records_configured_headers_up_to_1024_chars(self):
+        with envs.SGLANG_TRACE_REQUEST_HEADERS.override("x-request-id,x-session-id"):
+            ctx = TraceReqContext(
+                rid="req-1",
+                external_trace_header={"X-Request-Id": "a" * 5000, "x-session-id": ""},
+            )
+            ctx.trace_req_start(ts=1000)
+        attrs = ctx.root_span.attributes
+        ctx.trace_req_finish(ts=2000)
+
+        self.assertEqual(attrs["http.request.header.x-request-id"], "a" * 1024)
+        self.assertNotIn("http.request.header.x-session-id", attrs)
+
     def test_trace_req_start_with_bootstrap_room(self):
         ctx = TraceReqContext(rid="req-1", bootstrap_room=0xFF, role="prefill")
         ctx.trace_req_start(ts=1000)
         self.assertIsNotNone(ctx.root_span)
         ctx.trace_req_finish(ts=2000)
+
+    def test_span_names_leave_out_request_and_process_ids(self):
+        """Span names stay low-cardinality; the rid is recorded unchanged."""
+        pid = threading.get_native_id()
+        mod.threads_info[pid] = TraceThreadInfo(
+            "host", pid, "Scheduler", tp_rank=0, dp_rank=1, pp_rank=None
+        )
+        for role, root_name in [("unified", "Req"), ("decode", "decode Req")]:
+            ctx = TraceReqContext(rid="req_abc_123", role=role)
+            ctx.trace_req_start(ts=1000)
+
+            self.assertEqual(ctx.root_span.name, root_name)
+            self.assertEqual(ctx.root_span.attributes["rid"], "req_abc_123")
+            self.assertEqual(
+                ctx.thread_context.thread_span.name, "Scheduler [TP 0] [DP 1]"
+            )
+            ctx.trace_req_finish(ts=2000)
 
     def test_trace_slice_combined(self):
         """trace_slice() creates and ends a span in one call."""
@@ -473,6 +555,63 @@ class TestTraceReqContextEnabled(unittest.TestCase):
         abort_obj = FINISH_LENGTH(length=10)
         ctx.abort(ts=2000, abort_info=abort_obj)
         self.assertIsNone(ctx.thread_context)
+
+    def test_aborted_thread_span_is_an_error_only_for_server_faults(self):
+        """A rejected request (4xx) or a caller's abort (no status) is not a
+        failed span; a span is marked as an error only for a 5xx."""
+        for abort_info, status in [
+            (
+                {"reason": "too long", "status_code": HTTPStatus.BAD_REQUEST},
+                otel_trace.StatusCode.UNSET,
+            ),
+            (
+                {"reason": "Aborted", "status_code": None},
+                otel_trace.StatusCode.UNSET,
+            ),
+            (
+                {
+                    "reason": "KV transfer failed",
+                    "status_code": HTTPStatus.INTERNAL_SERVER_ERROR,
+                },
+                otel_trace.StatusCode.ERROR,
+            ),
+        ]:
+            with self.subTest(status_code=abort_info["status_code"]):
+                ctx = TraceReqContext(rid="req-1")
+                ctx.trace_req_start(ts=1000)
+                thread_span = ctx.thread_context.thread_span
+                ctx.abort(ts=2000, abort_info=abort_info)
+                ctx.trace_req_finish(ts=3000)
+
+                self.assertEqual(thread_span.status.status_code, status)
+                self.assertEqual(thread_span.attributes["reason"], abort_info["reason"])
+
+    def test_aborted_request_records_its_status_on_the_root_span(self):
+        """error.type carries the status; as on thread spans, only a 5xx is an error."""
+        ERROR, UNSET = otel_trace.StatusCode.ERROR, otel_trace.StatusCode.UNSET
+        for finish_reason, error_type, status in [
+            ({"type": "abort", "message": "busy", "status_code": 503}, "503", ERROR),
+            (
+                {"type": "abort", "message": "too long", "status_code": 400},
+                "400",
+                UNSET,
+            ),
+            (
+                {"type": "abort", "message": "Aborted", "status_code": None},
+                "abort",
+                UNSET,
+            ),
+            ({"type": "stop", "matched": 2}, None, UNSET),
+        ]:
+            with self.subTest(finish_reason=finish_reason):
+                ctx = TraceReqContext(rid="req-1")
+                ctx.trace_req_start(ts=1000)
+                root_span = ctx.root_span
+                ctx.trace_set_root_error(finish_reason)
+                ctx.trace_req_finish(ts=2000)
+
+                self.assertEqual(root_span.attributes.get("error.type"), error_type)
+                self.assertEqual(root_span.status.status_code, status)
 
     def test_check_fast_return_by_level(self):
         ctx = TraceReqContext(rid="req-1")

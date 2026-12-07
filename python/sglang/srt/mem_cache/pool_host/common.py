@@ -177,9 +177,13 @@ def _cuda_host_register(
             ptr = base + offset
             rc = int(cudart.cudaHostRegister(ptr, size, 0))
             if rc != 0:
+                try:
+                    err = cudart.cudaGetErrorString(cudart.cudaError(rc))
+                except Exception:
+                    err = "unknown error"
                 raise RuntimeError(
                     f"cudaHostRegister failed (rc={rc}, "
-                    f"{cudart.cudaGetErrorString(rc)}) at offset={offset} size={size} "
+                    f"{err}) at offset={offset} size={size} "
                     f"(total={total}, chunk_limit={chunk_bytes}); host buffer is not "
                     f"pinned and device transfers may silently return stale data."
                 )

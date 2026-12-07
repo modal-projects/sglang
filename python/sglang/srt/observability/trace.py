@@ -22,10 +22,11 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
+from sglang.srt.observability.log_redaction import redact_text
 from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_resources
+from sglang.srt.runtime_context import get_parallel, get_resources
 from sglang.srt.utils import get_int_env_var
 
 logger = logging.getLogger(__name__)
@@ -39,6 +40,8 @@ tracer: Optional[trace.Tracer] = None
 global_trace_modules: Optional[List[str]] = None
 
 TRACE_HEADERS = ["traceparent", "tracestate"]
+# Bounds what a caller can attach to every root span.
+_TRACED_HEADER_MAX_LEN = 1024
 
 try:
     from opentelemetry import context, propagate, trace
@@ -71,8 +74,26 @@ except ImportError:
     logger.debug("opentelemetry package is not installed, tracing disabled")
 
 
-def extract_trace_headers(headers: Mapping[str, str]) -> Optional[Dict]:
-    return {h: headers[h] for h in TRACE_HEADERS if h in headers}
+def _traced_request_headers() -> Tuple[str, ...]:
+    return tuple(name.lower() for name in envs.SGLANG_TRACE_REQUEST_HEADERS.get())
+
+
+def extract_trace_headers(headers: Mapping[str, str]) -> Dict[str, str]:
+    names = (*TRACE_HEADERS, *_traced_request_headers())
+    return {h: headers[h] for h in names if h in headers}
+
+
+def _request_header_attributes(
+    headers: Optional[Mapping[str, str]],
+) -> Dict[str, str]:
+    if not headers:
+        return {}
+    by_name = {name.lower(): value for name, value in headers.items()}
+    return {
+        f"http.request.header.{name}": by_name[name][:_TRACED_HEADER_MAX_LEN]
+        for name in _traced_request_headers()
+        if by_name.get(name)
+    }
 
 
 def get_global_trace_level() -> int:
@@ -127,8 +148,8 @@ class TraceCustomIdGenerator(id_generator.IdGenerator):
     """Custom ID generator with support for pre-setting the next span ID.
 
     Why custom IDs are needed:
-      The default IdGenerator may produce duplicate trace IDs across
-      multiple TP scheduler processes.
+      IDs are drawn from the OS entropy pool. A PRNG may produce duplicate
+      IDs across scheduler processes forked or seeded at the same moment.
 
     Preset mechanism (used by async tracing):
       When SGLANG_TRACE_ASYNC=1, span creation is deferred to an exporter
@@ -147,14 +168,10 @@ class TraceCustomIdGenerator(id_generator.IdGenerator):
 
     # Thread-local storage for the next span ID to use preset.
     _preset_local = threading.local()
-
-    def __init__(self):
-        super().__init__()
-        self.local_random = random.Random()
-        self.local_random.seed(time.time())
+    _random = random.SystemRandom()
 
     def generate_trace_id(self) -> int:
-        return self.local_random.getrandbits(64)
+        return self._nonzero_bits(128)
 
     def generate_span_id(self) -> int:
         # If a preset span ID was injected, consume it (one-shot).
@@ -162,7 +179,13 @@ class TraceCustomIdGenerator(id_generator.IdGenerator):
         if preset is not None:
             self._preset_local.span_id = None
             return preset
-        return self.local_random.getrandbits(64)
+        return self._nonzero_bits(64)
+
+    def _nonzero_bits(self, bits: int) -> int:
+        # An all-zero ID is invalid in W3C trace context.
+        while True:
+            if value := self._random.getrandbits(bits):
+                return value
 
     @classmethod
     def preset_next_span_id(cls, span_id: int):
@@ -273,6 +296,13 @@ def get_global_tracing_enabled():
     return opentelemetry_initialized
 
 
+def should_trace_rank() -> bool:
+    if envs.SGLANG_TRACE_ALL_RANKS.get():
+        return True
+    parallel = get_parallel()
+    return parallel.attn_tp_rank == 0 and parallel.attn_cp_rank == 0
+
+
 def fastapi_telemetry_disabled_kwargs() -> Dict[str, Any]:
     # FastAPI traces every request under process_tracing_init's provider by default.
     return {"telemetry": {"tracing": False, "metrics": False, "logs": False}}
@@ -319,6 +349,32 @@ def trace_set_thread_info(
 
     if _on_thread_info_set is not None:
         _on_thread_info_set(threads_info[pid])
+
+
+def start_root_span(
+    *,
+    rid: str,
+    role: str,
+    module_name: str,
+    bootstrap_room: Optional[int],
+    external_trace_header: Optional[Dict[str, str]],
+    ts: int,
+) -> trace.span.Span:
+    external_trace_context = _trace_context_propagator.extract(
+        external_trace_header or {}
+    )
+
+    role = "" if role == "unified" else role
+    attrs = {"rid": rid, "module": f"sglang::{module_name}"}
+    if bootstrap_room:
+        attrs["bootstrap_room"] = str(hex(bootstrap_room))
+    attrs.update(_request_header_attributes(external_trace_header))
+    return tracer.start_span(
+        name=f"{role} Req" if role else "Req",
+        start_time=ts,
+        context=external_trace_context,
+        attributes=attrs,
+    )
 
 
 class TraceReqContext:
@@ -381,29 +437,30 @@ class TraceReqContext:
             cur_slice_stack=[],
         )
 
-        thread_name = f"{thread_info.thread_label}"
-        if thread_info.tp_rank is not None:
-            thread_name += f" [TP {thread_info.tp_rank}] "
-        if thread_info.pp_rank is not None:
-            thread_name += f" [PP {thread_info.pp_rank}] "
-        if thread_info.dp_rank is not None:
-            thread_name += f" [DP {thread_info.dp_rank}] "
-        thread_name += f"(host:{thread_info.host_id[:8]} | pid:{self.pid})"
+        ranks = {
+            label: rank
+            for label, rank in (
+                ("TP", thread_info.tp_rank),
+                ("PP", thread_info.pp_rank),
+                ("DP", thread_info.dp_rank),
+            )
+            if rank is not None
+        }
+        thread_name = " ".join(
+            [
+                thread_info.thread_label,
+                *(f"[{label} {rank}]" for label, rank in ranks.items()),
+            ]
+        )
         thread_context.thread_span = tracer.start_span(
             name=thread_name,
             start_time=ts,
             context=self.root_span_context,
         )
-
-        rank_attrs = {}
-        if thread_info.tp_rank is not None:
-            rank_attrs["tp_rank"] = thread_info.tp_rank
-        if thread_info.pp_rank is not None:
-            rank_attrs["pp_rank"] = thread_info.pp_rank
-        if thread_info.dp_rank is not None:
-            rank_attrs["dp_rank"] = thread_info.dp_rank
-        if rank_attrs:
-            thread_context.thread_span.set_attributes(rank_attrs)
+        if ranks:
+            thread_context.thread_span.set_attributes(
+                {f"{label.lower()}_rank": rank for label, rank in ranks.items()}
+            )
 
         thread_context.thread_span.set_attributes(
             {
@@ -554,26 +611,15 @@ class TraceReqContext:
 
         # create req context and root span
         self.start_time_ns = ts
-
-        external_trace_context = _trace_context_propagator.extract(
-            self.external_trace_header or {}
+        self.root_span = start_root_span(
+            rid=self.rid,
+            role=self.role,
+            module_name=self.module_name,
+            bootstrap_room=self.bootstrap_room,
+            external_trace_header=self.external_trace_header,
+            ts=ts,
         )
-
-        # Drop the worker_id added by MultiTokenizer
-        orig_rid = self.rid.split("_")[-1]
-        role = "" if self.role == "unified" else self.role
-        attrs = {"rid": orig_rid, "module": f"sglang::{self.module_name}"}
-        if self.bootstrap_room:
-            attrs["bootstrap_room"] = str(hex(self.bootstrap_room))
-        root_span = tracer.start_span(
-            name=f"{role} Req {orig_rid[:8]}",
-            start_time=ts,
-            context=external_trace_context,
-            attributes=attrs,
-        )
-
-        self.root_span = root_span
-        self.root_span_context = trace.set_span_in_context(root_span)
+        self.root_span_context = trace.set_span_in_context(self.root_span)
 
         # create thread context and thread span
         self.thread_context = self.__create_thread_context(ts)
@@ -790,6 +836,11 @@ class TraceReqContext:
         if self.root_span:
             self.root_span.set_attributes(attrs)
 
+    def trace_set_root_error(self, finish_reason: Optional[Dict[str, Any]]):
+        if not self.tracing_enable or not self.root_span:
+            return
+        set_root_span_error(self.root_span, finish_reason)
+
     def trace_set_thread_attrs(self, attrs: Dict[str, Any]):
         if self.__check_fast_return():
             return
@@ -815,8 +866,11 @@ class TraceReqContext:
 
                 if isinstance(abort_info, BaseFinishReason):
                     abort_info = abort_info.to_json()
-                self.thread_context.thread_span.set_status(Status(StatusCode.ERROR))
-                self.thread_context.thread_span.set_attributes(abort_info)
+                if _is_server_fault(abort_info):
+                    self.thread_context.thread_span.set_status(Status(StatusCode.ERROR))
+                self.thread_context.thread_span.set_attributes(
+                    {k: v for k, v in abort_info.items() if v is not None}
+                )
 
             if self.events_cache:
                 for event in self.events_cache:
@@ -835,6 +889,31 @@ class TraceReqContext:
 
     def __del__(self):
         self.abort(abort_info={"reason": "have unclosed span, auto closed"})
+
+
+def _abort_status_code(abort_info: Mapping[str, Any]) -> int:
+    try:
+        return int(abort_info.get("status_code") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _is_server_fault(abort_info: Mapping[str, Any]) -> bool:
+    return _abort_status_code(abort_info) >= 500
+
+
+def set_root_span_error(span, finish_reason: Optional[Dict[str, Any]]):
+    # As for HTTP server spans in the OpenTelemetry semantic conventions,
+    # only a 5xx marks the span as an error.
+    if not finish_reason or finish_reason.get("type") != "abort":
+        return
+    status_code = _abort_status_code(finish_reason)
+    span.set_attribute("error.type", str(status_code) if status_code else "abort")
+    if _is_server_fault(finish_reason):
+        # The message is the exception text, which can quote the request.
+        message = finish_reason.get("message")
+        description = None if message is None else redact_text(message)
+        span.set_status(Status(StatusCode.ERROR, description))
 
 
 @dataclass

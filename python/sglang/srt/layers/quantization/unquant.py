@@ -75,6 +75,100 @@ if _use_aiter:
     from aiter.ops.triton.gemm_a16w16 import gemm_a16w16 as _aiter_triton_a16w16
     from aiter.tuned_gemm import tgemm
 
+# Bit-identical skinny/ordered-split-K Triton replacement for decode-sized bf16 linears on gfx950
+# (GLM-5.3 qkv_a / q_b / o_proj per TP4 rank). 0 = off. Module: copy runs/gemm/skinny_bf16_gemm.py to
+# python/sglang/srt/layers/skinny_bf16_gemm.py. Recommended value: 224 (7 x 32 running requests).
+_SKINNY_BF16_GEMM_MAX_M = envs.SGLANG_SKINNY_BF16_GEMM_MAX_M.get()
+if _use_aiter and _is_gfx95 and _SKINNY_BF16_GEMM_MAX_M > 0:
+    from sglang.srt.layers.skinny_bf16_gemm import maybe_skinny as _maybe_skinny_bf16
+
+# SGLANG_SKINNY_BF16_GEMM_CHECK=1: on eager calls, run the current path twice and count output elements where the
+# skinny result differs although the current path agrees with itself (FlyDSL ks>=3 is run-to-run nondeterministic).
+_SKINNY_BF16_GEMM_CHECK = envs.SGLANG_SKINNY_BF16_GEMM_CHECK.get()
+_skinny_check_stats = {}
+
+
+def _current_bf16_linear(x, weight):
+    if _is_gfx95 and _prefer_triton_a16w16(x, weight):
+        return _aiter_triton_a16w16(x, weight, None, dtype=x.dtype)
+    return tgemm.mm(x, weight, None, otype=x.dtype)
+
+
+def _check_skinny_bf16(x, weight, y):
+    y1 = _current_bf16_linear(x, weight)
+    y2 = _current_bf16_linear(x, weight)
+    stable = y1.view(torch.int16) == y2.view(torch.int16)
+    bad = int(((y.view(torch.int16) != y1.view(torch.int16)) & stable).sum())
+    unstable = int((~stable).sum())
+    key = (weight.shape[0], weight.shape[1])
+    st = _skinny_check_stats.setdefault(key, {"calls": 0, "elems": 0, "bad": 0, "unstable": 0})
+    st["calls"] += 1; st["elems"] += y.numel(); st["bad"] += bad; st["unstable"] += unstable
+    if bad or st["calls"] % 500 == 0:
+        logger.info(
+            f"skinny bf16 GEMM check N={key[0]} K={key[1]} M={x.shape[0]}: differing where current is stable {bad}, "
+            f"current unstable {unstable}; totals calls {st['calls']} elems {st['elems']} bad {st['bad']} "
+            f"unstable {st['unstable']}"
+        )
+
+
+# SGLANG_SKINNY_BF16_GEMM_REORDERED=1 (needs SGLANG_SKINNY_BF16_GEMM_MAX_M > 0; default off): qkv_a (2624 x 6144) at
+# M = 56-224 and the dense-layer gate_up (6144 x 6144) at M = 127-224 run an ordered fp32 split-K (fp32 partials summed
+# in fixed part order, one bf16 round; deterministic). Reordered, not bit-identical: the current kernels round split
+# partials to bf16 (qkv_a: with nondeterministic bf16 atomics); this path is closer to an fp64 reference.
+_SKINNY_BF16_GEMM_REORDERED = envs.SGLANG_SKINNY_BF16_GEMM_REORDERED.get()
+if _use_aiter and _is_gfx95 and _SKINNY_BF16_GEMM_MAX_M > 0 and _SKINNY_BF16_GEMM_REORDERED:
+    from sglang.srt.layers.skinny_bf16_gemm import maybe_reordered as _maybe_reordered_bf16
+
+# SGLANG_SKINNY_BF16_GEMM_REORDERED_CHECK=N: the first N eager calls per reordered shape also run the current kernel
+# (the path R009 takes) and an fp64 matmul of the same bf16 inputs, rerun the reordered kernel, and log cumulative
+# error statistics of both against fp64 ("totals").
+_SKINNY_BF16_GEMM_REORDERED_CHECK = envs.SGLANG_SKINNY_BF16_GEMM_REORDERED_CHECK.get()
+_reordered_check_stats = {}
+
+
+def _check_reordered_bf16(x, weight, y):
+    key = (weight.shape[0], weight.shape[1])
+    st = _reordered_check_stats.setdefault(
+        key,
+        {"calls": 0, "rows": 0, "elems": 0, "new_abs": 0.0, "new_sq": 0.0, "new_max": 0.0, "cur_abs": 0.0,
+         "cur_sq": 0.0, "cur_max": 0.0, "differ": 0, "new_rerun_differ": 0, "cur_rerun_differ": 0},
+    )
+    if st["calls"] >= _SKINNY_BF16_GEMM_REORDERED_CHECK:
+        return
+
+    def current(xx, ww):
+        yc = _maybe_skinny_bf16(xx, ww)
+        return yc if yc is not None else _current_bf16_linear(xx, ww)
+
+    y_cur = current(x, weight)
+    y_cur2 = current(x, weight)
+    y_new2 = _maybe_reordered_bf16(x, weight)
+    ref = x.double() @ weight.double().t()
+    e_new = (y.double() - ref).abs()
+    e_cur = (y_cur.double() - ref).abs()
+    st["calls"] += 1
+    st["rows"] += x.shape[0]
+    st["elems"] += y.numel()
+    st["new_abs"] += float(e_new.sum())
+    st["new_sq"] += float((e_new * e_new).sum())
+    st["new_max"] = max(st["new_max"], float(e_new.max()))
+    st["cur_abs"] += float(e_cur.sum())
+    st["cur_sq"] += float((e_cur * e_cur).sum())
+    st["cur_max"] = max(st["cur_max"], float(e_cur.max()))
+    st["differ"] += int((y.view(torch.int16) != y_cur.view(torch.int16)).sum())
+    st["new_rerun_differ"] += int((y.view(torch.int16) != y_new2.view(torch.int16)).sum())
+    st["cur_rerun_differ"] += int((y_cur.view(torch.int16) != y_cur2.view(torch.int16)).sum())
+    if st["calls"] % 200 == 0 or st["calls"] == _SKINNY_BF16_GEMM_REORDERED_CHECK:
+        n = st["elems"]
+        logger.info(
+            f"reordered bf16 GEMM check N={key[0]} K={key[1]} M={x.shape[0]}: totals calls {st['calls']} rows "
+            f"{st['rows']} elems {n} | reordered vs fp64 mean_abs {st['new_abs'] / n:.4e} max_abs {st['new_max']:.4e} "
+            f"rms {(st['new_sq'] / n) ** 0.5:.4e} | current vs fp64 mean_abs {st['cur_abs'] / n:.4e} max_abs "
+            f"{st['cur_max']:.4e} rms {(st['cur_sq'] / n) ** 0.5:.4e} | elems differing from current {st['differ']} "
+            f"| reordered rerun differing {st['new_rerun_differ']} | current rerun differing {st['cur_rerun_differ']}"
+        )
+
+
 # Route supported decode shapes that are absent from the tuned table.
 _A16W16_TRITON_MAX_K = 2048
 _A16W16_TRITON_MAX_M = 64
@@ -584,6 +678,24 @@ class UnquantizedLinearMethod(LinearMethodBase):
             return output
 
         elif _use_aiter and type(layer.weight.data) is torch.Tensor:
+            if (
+                _SKINNY_BF16_GEMM_MAX_M > 0
+                and _is_gfx95
+                and bias is None
+                and x.dim() == 2
+                and x.shape[0] <= _SKINNY_BF16_GEMM_MAX_M
+            ):
+                if _SKINNY_BF16_GEMM_REORDERED:
+                    y = _maybe_reordered_bf16(x, layer.weight)
+                    if y is not None:
+                        if _SKINNY_BF16_GEMM_REORDERED_CHECK and not torch.cuda.is_current_stream_capturing():
+                            _check_reordered_bf16(x, layer.weight, y)
+                        return y
+                y = _maybe_skinny_bf16(x, layer.weight)
+                if y is not None:
+                    if _SKINNY_BF16_GEMM_CHECK and not torch.cuda.is_current_stream_capturing():
+                        _check_skinny_bf16(x, layer.weight, y)
+                    return y
             if _is_gfx95 and _prefer_triton_a16w16(x, layer.weight):
                 return _aiter_triton_a16w16(x, layer.weight, bias, dtype=x.dtype)
             return tgemm.mm(x, layer.weight, bias, otype=x.dtype)
@@ -827,6 +939,10 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             set_weight_attrs(w2_weight_bias, extra_weight_attrs)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        side = getattr(layer, "_nextn_gluon_side", None)
+        if side is not None:
+            # Quantize the Gluon NextN decode copy from the unshuffled BF16 experts, before the AITER shuffle below.
+            side.prepare_weights()
         _should_use_aiter_moe = (
             _use_aiter
             and (
@@ -962,6 +1078,9 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             layer.w2_kernel.process_weights_after_loading(layer, "w2")
 
         self._maybe_interleave_w13_for_fused_swiglu(layer)
+        from sglang.srt.layers.moe.gluon_backend import prepare_gluon_moe_weights
+
+        prepare_gluon_moe_weights(layer)
         return
 
     def _maybe_interleave_w13_for_fused_swiglu(self, layer: torch.nn.Module) -> None:

@@ -83,6 +83,31 @@ def modules() -> Tuple[Module, Module, Module, Module]:
 
 
 @cache_once
+def prepare_exact_module() -> Module:
+    """Bit-exact replacement for the standard indexer prepare chain after the GEMMs and k_norm (rope, Hadamard,
+    act_quant, index-K quant + store, head gate) for verify rows above the fused indexer's cap."""
+    return load_jit(
+        "dsa_gfx950_prepare_exact",
+        cuda_files=["dsa_gfx950/prepare_exact.cuh"],
+        cuda_wrappers=[("indexer_prepare_exact", "PrepareExactKernel::run")],
+        extra_cuda_cflags=["-O3", "-Wno-unused-result"],
+        extra_dependencies=["aiter"],
+    )
+
+
+@cache_once
+def prepare_exact_fused_module() -> Module:
+    """prepare_exact with k_norm (aiter LayerNorm) and the compiled head gate folded in, bit for bit."""
+    return load_jit(
+        "dsa_gfx950_prepare_exact_fused",
+        cuda_files=["dsa_gfx950/prepare_exact_fused.cuh"],
+        cuda_wrappers=[("indexer_prepare_exact_fused", "PrepareExactFusedKernel::run")],
+        extra_cuda_cflags=["-O3", "-Wno-unused-result"],
+        extra_dependencies=["aiter"],
+    )
+
+
+@cache_once
 def modules_or_none() -> Optional[Tuple[Module, ...]]:
     """Build once; on failure log and return None. Whether the caller falls back
     or refuses is the gate's decision, so this does not claim either."""

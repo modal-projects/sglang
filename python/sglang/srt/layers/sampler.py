@@ -483,6 +483,7 @@ class Sampler(nn.Module):
                     positions,
                     return_filtered_probs=return_sampling_mask,
                     max_top_k=sampling_info.max_top_k,
+                    top_k_active=sampling_info.need_top_k_sampling,
                 )
                 if return_sampling_mask:
                     (
@@ -782,6 +783,66 @@ def create_sampler(backend: Optional[str] = None) -> "Sampler":
     )
 
 
+def top_k_top_p_filter_probs_torch(
+    probs: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+    max_top_k: Optional[int] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """The pytorch backend's top-k/top-p filter, in descending-sorted order.
+
+    Returns unnormalized ``(probs_sort, probs_idx)``. Speculative verify reuses
+    this so its target distribution has exactly the sampler's support,
+    including how ties at the top-p cutoff are broken (backport of
+    modal-projects/sglang#82).
+
+    max_top_k, when given, must be >= every value in top_ks.
+    """
+    # The top-k mask below zeroes every column at rank >= top_k, so the max_top_k
+    # leading columns carry all the mass that survives and sorting only those is
+    # exact. Callers that need a batch-independent tie order pass None.
+    if max_top_k is not None and max_top_k < probs.shape[-1]:
+        probs_sort, probs_idx = torch.topk(probs, k=max_top_k, dim=-1, sorted=True)
+    else:
+        probs_sort, probs_idx = probs.sort(dim=-1, descending=True)
+    probs_sum = torch.cumsum(probs_sort, dim=-1)
+    probs_sort[
+        torch.arange(0, probs_sort.shape[-1], device=probs.device).view(1, -1)
+        >= top_ks.view(-1, 1)
+    ] = 0.0
+    probs_sort[(probs_sum - probs_sort) > top_ps.view(-1, 1)] = 0.0
+    return probs_sort, probs_idx
+
+
+# Opt-in (SGLANG_ROCM_EXACT_TOP_P=1): when top-k is off, the sampler and speculative verify both filter with
+# top_p_normalize_probs_exact, which keeps the same support as the sort below (descending prefix while the mass before
+# a token is <= top_p, ties in index order) using exact fp64 sums and no vocabulary sort.
+_EXACT_TOP_P = envs.SGLANG_ROCM_EXACT_TOP_P.get()
+
+
+def use_exact_top_p(top_k_active: bool, sampling_seed, need_min_p: bool) -> bool:
+    return _EXACT_TOP_P and not top_k_active and sampling_seed is None and not need_min_p
+
+
+def top_k_top_p_normalize_probs_torch(
+    probs: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+    max_top_k: Optional[int] = None,
+    *,
+    exact_top_p: bool = False,
+) -> torch.Tensor:
+    if exact_top_p:
+        from sglang.kernels.ops.sampling.top_p_exact import top_p_normalize_probs_exact
+
+        return top_p_normalize_probs_exact(probs, top_ps)
+    probs_sort, probs_idx = top_k_top_p_filter_probs_torch(
+        probs, top_ks, top_ps, max_top_k
+    )
+    probs_sort.div_(probs_sort.sum(dim=-1, keepdim=True))
+    return torch.zeros_like(probs).scatter_(-1, probs_idx, probs_sort)
+
+
 def top_k_top_p_min_p_sampling_from_probs_torch(
     probs: torch.Tensor,
     top_ks: torch.Tensor,
@@ -793,6 +854,7 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
     *,
     return_filtered_probs: bool = False,
     max_top_k: Optional[int] = None,
+    top_k_active: bool = True,
 ):
     """
     A top-k, top-p and min-p sampling implementation with native pytorch operations.
@@ -810,21 +872,23 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
     # exact. The seeded path keeps the full sort because the order of tied
     # probabilities may depend on k, which is a batch-wide value, and
     # deterministic inference must not depend on the batch composition.
-    if (
-        max_top_k is not None
-        and max_top_k < probs.shape[-1]
-        and sampling_seed is None
-        and not return_filtered_probs
+    if not return_filtered_probs and use_exact_top_p(
+        top_k_active, sampling_seed, need_min_p_sampling
     ):
-        probs_sort, probs_idx = torch.topk(probs, k=max_top_k, dim=-1, sorted=True)
-    else:
-        probs_sort, probs_idx = probs.sort(dim=-1, descending=True)
-    probs_sum = torch.cumsum(probs_sort, dim=-1)
-    probs_sort[
-        torch.arange(0, probs_sort.shape[-1], device=probs.device).view(1, -1)
-        >= top_ks.view(-1, 1)
-    ] = 0.0
-    probs_sort[(probs_sum - probs_sort) > top_ps.view(-1, 1)] = 0.0
+        filtered = top_k_top_p_normalize_probs_torch(
+            probs, top_ks, top_ps, exact_top_p=True
+        )
+        return torch.multinomial(filtered, num_samples=1).view(-1).to(torch.int32)
+    probs_sort, probs_idx = top_k_top_p_filter_probs_torch(
+        probs,
+        top_ks,
+        top_ps,
+        max_top_k=(
+            max_top_k
+            if sampling_seed is None and not return_filtered_probs
+            else None
+        ),
+    )
 
     if need_min_p_sampling:
         # TODO: probs_sort should be re-normalized for the use of multinomial_with_seed

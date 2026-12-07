@@ -101,12 +101,14 @@ class DSAIndexerHostPoolBuilder:
         anchor_host: MLATokenToKVPoolHost,
         allocator_type: str,
         packed_draft_device_pools: tuple[DSATokenToKVPool, ...],
+        is_dummy: bool = False,
     ) -> DSAIndexerPoolHost:
         return DSAIndexerPoolHost(
             decl=decl,
             anchor_host=anchor_host,
             packed_draft_device_pools=packed_draft_device_pools,
             allocator_type=allocator_type,
+            is_dummy=is_dummy,
         )
 
 

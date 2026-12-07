@@ -2,6 +2,7 @@ import inspect
 import logging
 from typing import Dict, List, Literal, Optional, Set, Tuple, Type, Union
 
+from sglang.srt.observability.log_redaction import redact_exception
 from sglang.srt.entrypoints.openai.protocol import (
     LegacyStructuralTagResponseFormat,
     StructuralTagResponseFormat,
@@ -132,8 +133,9 @@ class FunctionCallParser:
             raise ValueError(f"Unsupported tool_call_parser: {tool_call_parser}")
 
         if isinstance(detector, Glm47MoeDetector):
-            detector.use_full_assistant_constraint = not any(
-                tool.function.strict for tool in tools
+            detector.use_full_assistant_constraint = (
+                envs.SGLANG_ENABLE_GLM47_FULL_ASSISTANT_CONSTRAINT.get()
+                and not any(tool.function.strict for tool in tools)
             )
         if isinstance(tool_choice, dict):
             tool_choice = ToolChoice(function={"name": tool_choice["name"]})
@@ -383,5 +385,5 @@ class FunctionCallParser:
                 )
                 return ("json_schema", json_schema)
         except Exception as e:
-            logger.error(f"Error getting structure constraint: {e}")
+            logger.error(f"Error getting structure constraint: {redact_exception(e)}")
             return None

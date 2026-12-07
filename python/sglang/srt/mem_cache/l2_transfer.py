@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from contextlib import contextmanager
 from functools import cache
 from typing import Any, Callable, NamedTuple, Optional
@@ -13,6 +14,11 @@ from sglang.srt.utils import get_device_module
 
 logger = logging.getLogger(__name__)
 device_module = get_device_module()
+
+
+def _is_dummy_host_pool(host_pool) -> bool:
+    """Allocator-only pool on a non-source MLA host-dedup rank."""
+    return getattr(host_pool, "_is_dummy", False)
 
 
 @cache
@@ -52,10 +58,13 @@ class TransferCompletion(NamedTuple):
 class L2TransferEngine:
     """Runs resolved device↔host transfers without owning cache state."""
 
-    def __init__(self, io_backend: str):
+    def __init__(self, io_backend: str, mla_host_dedup=None):
         self.io_backend = io_backend
         self.device_to_host_stream = device_module.Stream()
         self.host_to_device_stream = device_module.Stream()
+        # MLA host dedup: only the source rank's host pools hold KV. It loads
+        # each layer and broadcasts the rows to ranks with allocator-only pools.
+        self.mla_host_dedup = mla_host_dedup
 
     @staticmethod
     def _resolve_device_indices(transfer: L2Transfer) -> torch.Tensor:
@@ -130,6 +139,7 @@ class L2TransferEngine:
                 )
 
     def submit_device_to_host(self, transfers: list[L2Transfer]) -> TransferCompletion:
+        transfers = [t for t in transfers if not _is_dummy_host_pool(t.host_pool)]
         with self._submission(
             transfers, self.device_to_host_stream, "device_to_host"
         ) as (transfers, completion):
@@ -154,11 +164,18 @@ class L2TransferEngine:
             transfers, self.host_to_device_stream, "host_to_device", start_event
         ) as (transfers, completion):
             primary = transfers[0] if transfers else None
+            dedup = self.mla_host_dedup
+            prepared = [
+                dedup.broadcaster.prepare_broadcast(
+                    t.device_indices, self.host_to_device_stream
+                )
+                for t in (transfers if dedup is not None else ())
+            ]
             delay_cycles = envs.SGLANG_TEST_HICACHE_H2D_DELAY_CYCLES.get()
             for layer_id in range(transfer_layer_id_max):
                 if delay_cycles:
                     torch.cuda._sleep(delay_cycles)
-                for transfer in transfers:
+                for k, transfer in enumerate(transfers):
                     local_layer_id = (
                         transfer.layer_mapper(layer_id)
                         if transfer.layer_mapper is not None
@@ -170,17 +187,62 @@ class L2TransferEngine:
                         and layer_id >= transfer.host_pool.layer_num
                     ):
                         continue
-                    transfer.host_pool.load_to_device_per_layer_physical(
-                        transfer.device_pool,
-                        transfer.host_indices,
-                        transfer.device_indices,
-                        local_layer_id,
-                        self.io_backend,
-                        is_draft=transfer.is_draft,
-                    )
+                    if not _is_dummy_host_pool(transfer.host_pool):
+                        transfer.host_pool.load_to_device_per_layer_physical(
+                            transfer.device_pool,
+                            transfer.host_indices,
+                            transfer.device_indices,
+                            local_layer_id,
+                            self.io_backend,
+                            is_draft=transfer.is_draft,
+                        )
+                    if dedup is not None:
+                        self._broadcast_loaded_layer(
+                            transfer, local_layer_id, prepared[k]
+                        )
                 if on_layer_done is not None:
                     on_layer_done(layer_id)
+        if self.mla_host_dedup is not None:
+            # Drain before returning so the broadcast group never interleaves
+            # with the model's TP communicators across ranks.
+            self.host_to_device_stream.synchronize()
         return completion
+
+    def _broadcast_loaded_layer(self, transfer: L2Transfer, layer_id: int, prepared):
+        """Broadcast the device rows one transfer's layer load wrote on the source.
+
+        Mirrors the device buffers load_to_device_per_layer writes: target KV or
+        DSA indexer layer layer_id, or layer 0 of a packed draft pool.
+        """
+        from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
+
+        broadcaster = self.mla_host_dedup.broadcaster
+        indices, page_idx = prepared
+        device_pool = transfer.device_pool
+        if isinstance(transfer.host_pool, DSAIndexerPoolHost):
+            if not transfer.is_draft and not transfer.host_pool._is_device_layer_owned(
+                device_pool, layer_id
+            ):
+                return  # shared-topk layers own a 0-row placeholder
+            buffers, rows, staging = (
+                device_pool.index_k_with_scale_buffer,
+                page_idx,
+                broadcaster.idx_staging,
+            )
+        else:
+            buffers, rows, staging = (
+                device_pool.kv_buffer,
+                indices,
+                broadcaster.kv_staging,
+            )
+        device_layer = 0 if transfer.is_draft else layer_id
+        broadcaster._bcast_layer(
+            buffers,
+            staging,
+            rows,
+            math.prod(buffers[device_layer].shape[1:]),
+            device_layer,
+        )
 
     @staticmethod
     def _start_event(start_event):

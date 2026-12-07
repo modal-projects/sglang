@@ -46,6 +46,13 @@ from sglang.srt.runtime_context import (
 from sglang.srt.speculative.draft_checkpoint import refresh_track_indices, track_indices
 from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
 from sglang.srt.speculative.eagle_utils import get_draft_input_from_target_hidden_dim
+from sglang.srt.speculative.narrow_draft_extend import (
+    NARROW_DRAFT_EXTEND_CHECK,
+    NARROW_DRAFT_EXTEND_PROBE,
+    NarrowDraftExtendCheck,
+    narrow_draft_extend_supported,
+    run_narrow_probe,
+)
 from sglang.srt.speculative.spec_utils import resolve_num_tokens_per_req
 from sglang.srt.utils import (
     require_attn_tp_gather,
@@ -54,6 +61,7 @@ from sglang.srt.utils import (
     require_mlp_tp_gather,
 )
 from sglang.srt.utils.device_timer import device_timer_ctx
+from sglang.srt.speculative import vocab_shard_spec
 
 if TYPE_CHECKING:
     from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
@@ -161,6 +169,14 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             self.draft_extend_attn_backend, self.captured_req_width
         )
         self.extend_seq_lens_cpu = [self.captured_req_width] * self.max_bs
+        # Narrow draft-extend: the graph narrows to one row per request after the cache writes.
+        self.narrow = narrow_draft_extend_supported(self)
+        # Check mode also captures the wide graphs and compares wide and narrow replays.
+        self.narrow_check = (
+            NarrowDraftExtendCheck(self, NARROW_DRAFT_EXTEND_CHECK)
+            if self.narrow and NARROW_DRAFT_EXTEND_CHECK > 0
+            else None
+        )
 
         if self.enable_torch_compile:
             set_torch_compile_config()
@@ -295,6 +311,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         # shape [max_bs]. Sharing by field name and shape would alias those
         # width-specific indices and can make a narrower graph gather OOB.
         self.buffers.share_buffers(exclude={"select_index"})
+        self.narrow_pad_select_index = select_index.clone()
 
         self.backend = resolve_decode_backend(self)
 
@@ -305,6 +322,8 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             raise Exception(
                 f"Capture cuda graph failed: {e}\n{CUDA_GRAPH_CAPTURE_FAILED_MSG}"
             )
+        if self.narrow and NARROW_DRAFT_EXTEND_PROBE:
+            run_narrow_probe(self)
 
     def _replay_graph(self, shape_key, forward_batch):
         with self.model_context():
@@ -420,7 +439,8 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             # Padded tree width per req; drives the constant qo layout.
             num_tokens_per_req=self.captured_req_width,
             num_tokens_for_logprob_per_req=1,
-            select_index=select_index,
+            select_index=None if self.narrow else select_index,
+            narrow_select_index=select_index if self.narrow else None,
         )
 
         forward_batch = ForwardBatch(
@@ -471,11 +491,15 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             output_cache_loc_backup = forward_batch.out_cache_loc
             hidden_states_backup = forward_batch.spec_info.hidden_states
 
-            ret = self.model_runner.model.forward(
-                forward_batch.input_ids,
-                forward_batch.positions,
-                forward_batch,
-            )
+            # The decode draft extend's proposal reads the vocab shard (SGLANG_VOCAB_SHARD_SPEC_SAMPLING).
+            with vocab_shard_spec.draft_logits_sharded(
+                get_spec().speculative_use_rejection_sampling
+            ):
+                ret = self.model_runner.model.forward(
+                    forward_batch.input_ids,
+                    forward_batch.positions,
+                    forward_batch,
+                )
 
             forward_batch.out_cache_loc = output_cache_loc_backup
             forward_batch.spec_info.hidden_states = hidden_states_backup
@@ -512,6 +536,15 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                     capture_inputs=None,
                     post_warmup_hook=post_warmup_hook,
                 )
+                if self.narrow_check is not None:
+                    spec_info.select_index, spec_info.narrow_select_index = select_index, None
+                    self.backend.capture_one(
+                        self.narrow_check.wide_key(bs),
+                        run_once,
+                        capture_inputs=None,
+                        post_warmup_hook=post_warmup_hook,
+                    )
+                    spec_info.select_index, spec_info.narrow_select_index = None, select_index
 
     def execute(self, forward_batch: ForwardBatch, select_index: torch.Tensor):
         assert forward_batch.out_cache_loc is not None
@@ -590,6 +623,9 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             copy_srcs=copy_srcs,
         )
         _grouped_foreach_copy_(copy_dsts, copy_srcs)
+        if self.narrow and bs != raw_bs:
+            # Padded requests select their own last row: stale indices would run the narrow rows on real requests.
+            buffers.select_index[raw_bs:bs].copy_(self.narrow_pad_select_index[raw_bs:bs])
 
         # hidden_states is large + contiguous: copy_() uses the cudaMemcpyAsync
         # DMA engine; foreach would force the ~3x slower compute-kernel copy.
@@ -672,7 +708,16 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         self.bs = bs
         shape_key = self._make_graph_key(bs)
         with device_timer_ctx(self.model_runner.device_timer, "eagle_draft_extend"):
-            out = self._replay_graph(shape_key, forward_batch)
+            if self.narrow_check is not None and self.narrow_check.active:
+                out = self.narrow_check.replay(
+                    shape_key=shape_key,
+                    forward_batch=forward_batch,
+                    bs=bs,
+                    raw_bs=raw_bs,
+                    num_tokens=num_tokens,
+                )
+            else:
+                out = self._replay_graph(shape_key, forward_batch)
 
         # This runner has no in-graph read-done marker. A later event is safe;
         # an event before replay cannot cover metadata reads inside the graph.

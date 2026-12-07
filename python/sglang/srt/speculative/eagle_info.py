@@ -359,6 +359,9 @@ class EagleDraftExtendInput(SpecInput):
     # processor runs lm_head and LAST hidden capture only on these rows; FULL
     # hidden capture remains unpruned.
     select_index: Optional[torch.Tensor] = None
+    # Narrow draft-extend (SGLANG_NARROW_DRAFT_EXTEND): the same rows, but the model itself narrows to them after the
+    # cache writes and returns one row per request (select_index then stays None).
+    narrow_select_index: Optional[torch.Tensor] = None
 
     # None for draft-extend's idle batch; attention backends fall back to
     # rebuilding plain metadata from seq_lens when this is None.

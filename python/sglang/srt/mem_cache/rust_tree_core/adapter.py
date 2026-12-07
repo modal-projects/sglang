@@ -27,7 +27,11 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
     MatchResult,
 )
-from sglang.srt.mem_cache.events import KvEventLoraNames
+from sglang.srt.mem_cache.events import (
+    KvEventLoraNames,
+    request_cached_event,
+    request_finished_event,
+)
 from sglang.srt.mem_cache.hicache_storage import PoolHitPolicy, PoolName, PoolTransfer
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.rust_tree_core.extension import bindings
@@ -344,11 +348,43 @@ class _RustKVCacheEventRecorder:
         enabled: bool,
         lora_names: KvEventLoraNames,
         dynamo_format: bool = False,
+        page_size: int = 1,
     ):
         self._binding = binding
         self.enabled = enabled
         self._lora_names = lora_names
         self._dynamo_format = dynamo_format
+        self._page_size = page_size
+        # Request events, built in Python from the request's key: the binding
+        # queues only block events. Published after the block events of the
+        # same step, which they follow.
+        self._request_events: list = []
+
+    def record_request_cached(self, tag: str, prompt_key, **fields) -> None:
+        if self.enabled:
+            self._request_events.append(
+                request_cached_event(
+                    tag,
+                    prompt_key,
+                    self._page_size,
+                    self._lora_names,
+                    self._dynamo_format,
+                    **fields,
+                )
+            )
+
+    def record_request_finished(self, tag: str, sequence_key, **fields) -> None:
+        if self.enabled:
+            self._request_events.append(
+                request_finished_event(
+                    tag,
+                    sequence_key,
+                    self._page_size,
+                    self._lora_names,
+                    self._dynamo_format,
+                    **fields,
+                )
+            )
 
     def record_all_cleared(self) -> None:
         self._binding.record_all_cleared_event()
@@ -358,6 +394,9 @@ class _RustKVCacheEventRecorder:
             _kv_event_from_tagged(event, self._lora_names, self._dynamo_format)
             for event in self._binding.take_events()
         ]
+        if self._request_events:
+            events += self._request_events
+            self._request_events = []
         return events
 
 
@@ -490,6 +529,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             enabled=params.enable_kv_cache_events,
             lora_names=params.kv_event_lora_names,
             dynamo_format=params.dynamo_kv_event_format,
+            page_size=params.page_size,
         )
         # The default-root empty result, prebuilt once from the binding.
         self._empty_match_result = _match_result_from_binding(

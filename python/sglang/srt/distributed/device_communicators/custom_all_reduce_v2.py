@@ -47,6 +47,7 @@ from sglang.srt.environ import envs
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     is_in_tc_piecewise_cuda_graph,
 )
+from sglang.srt.utils import is_hip
 from sglang.srt.utils.cuda_vmm_utils import (
     VmmGraphInputManager,
     compute_graph_capture_bases,
@@ -65,6 +66,8 @@ from .custom_all_reduce_utils import (
 
 logger = logging.getLogger(__name__)
 
+_is_hip = is_hip()
+
 MB = 1024 * 1024
 
 _ALIGN_BYTES = 1024
@@ -82,7 +85,16 @@ def _ceil_align(nbytes: int, align: int) -> int:
     return (nbytes + align - 1) // align * align
 
 
-def _allocate_symmetric_memory(nbytes: int, device: torch.device, group: ProcessGroup):
+def _allocate_symmetric_memory(
+    nbytes: int, device: torch.device, group: ProcessGroup
+) -> Tuple[object, List[torch.Tensor], int]:
+    """``(owner, per-rank uint8 views, multicast VA or 0)``; keep ``owner`` alive."""
+    if _is_hip:
+        from sglang.srt.utils.hip_vmm_utils import HipSymmetricBuffer
+
+        buffer = HipSymmetricBuffer(nbytes, device, group)
+        return buffer, buffer.buffers, 0
+
     from torch._C._distributed_c10d import _SymmetricMemory
 
     if torch.__version__ < "2.11.0":
@@ -97,7 +109,11 @@ def _allocate_symmetric_memory(nbytes: int, device: torch.device, group: Process
         group.group_name,
     )
     symm_mem = _SymmetricMemory.rendezvous(tensor)
-    return tensor, symm_mem
+    slabs = [
+        symm_mem.get_buffer(i, [nbytes], torch.uint8)
+        for i in range(dist.get_world_size(group=group))
+    ]
+    return (tensor, symm_mem), slabs, int(symm_mem.multicast_ptr)
 
 
 class AllReduceConfig(NamedTuple):
@@ -199,9 +215,17 @@ class CustomAllReduceV2:
         # On a multi-node (MNNVL) group the symm-mem workspace plane works
         # across nodes, but graph zero-copy input registration (cudaIpc /
         # node-local VMM remap) does not — force eager pull inside graphs.
+        # On ROCm the 2-shot graph path would store into peers' cached input
+        # buffers, which XGMI does not keep coherent; stage through the
+        # uncached workspace inside graphs instead.
         is_multinode = not all(in_the_same_node_as(group, source_rank=0))
         tms_cudagraph = envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
-        self._is_graph_mode_supported = not tms_cudagraph and not is_multinode
+        self._is_graph_mode_supported = (
+            not tms_cudagraph and not is_multinode and not _is_hip
+        )
+        # Kernels that only read their peers' graph inputs (graph_input_peers)
+        # need no coherent peer stores, so ROCm can register them too.
+        self._peer_read_graph_inputs = not tms_cudagraph and not is_multinode
         # device-side pointer table: one row of world_size pointers per
         # graph-captured all-reduce input
         self.graph_params = torch.zeros(
@@ -210,7 +234,14 @@ class CustomAllReduceV2:
             device=self.device,
         )
         self._init_workspace()
-        self._ipc_manager = IPCManager()
+        # only graph-input registration opens IPC handles
+        self._ipc_manager = None
+        if self._is_graph_mode_supported:
+            self._ipc_manager = IPCManager()
+        elif _is_hip and self._peer_read_graph_inputs:
+            from sglang.srt.utils.hip_vmm_utils import HipIpcManager
+
+            self._ipc_manager = HipIpcManager()
         self._vmm_graph_input_manager = VmmGraphInputManager(
             obj=self,
             group=self.group,
@@ -220,6 +251,7 @@ class CustomAllReduceV2:
         self._graph_inputs: List[Tuple[int, int]] = []  # (data_ptr, nbytes)
         self._graph_counter = 0
         self._graph_mode_allowed = False
+        self._in_capture = False
         self._capture_started = False
         self.disabled = False
 
@@ -267,13 +299,9 @@ class CustomAllReduceV2:
         pull_offset = push_bytes
         sem_offset = push_bytes + pull_bytes
 
-        self._symm_tensor, symm_mem = _allocate_symmetric_memory(
+        self._symm_owner, slabs, multicast_ptr = _allocate_symmetric_memory(
             total_bytes, device=self.device, group=self.group
         )
-        slabs = [
-            symm_mem.get_buffer(i, [total_bytes], torch.uint8)
-            for i in range(self.world_size)
-        ]
         # The push slots (lamport pos-zero markers) and the semaphores must
         # start zeroed; the pull buffer need not, but it rides along in the
         # one-shot memset.
@@ -289,7 +317,6 @@ class CustomAllReduceV2:
             assert offset + nbytes <= total_bytes
             return [slab[offset : offset + nbytes].view(shape) for slab in slabs]
 
-        multicast_ptr = int(symm_mem.multicast_ptr)
         self.has_multicast = multicast_ptr != 0
 
         def mc_at(offset: int) -> Optional[int]:
@@ -489,19 +516,39 @@ class CustomAllReduceV2:
         self._capture_started = True
         try:
             self._graph_mode_allowed = self._is_graph_mode_supported
+            self._in_capture = True
             yield
         finally:
             self._graph_mode_allowed = False
+            self._in_capture = False
         assert not torch.cuda.is_current_stream_capturing(), (
             "Cannot register graph inputs while capturing CUDA graph"
         )
         self._register_graph_inputs()
 
+    def graph_input_peers(self, inp: torch.Tensor) -> Optional[torch.Tensor]:
+        """Under ``capture()``, the ``[world_size]`` uint64 row of every rank's pointer to its own ``inp``.
+
+        The row is filled in when ``capture()`` exits, before any replay. It is for a captured kernel that only
+        reads its peers' inputs (never stores into them), which is also valid on ROCm. ``None`` outside a graph
+        capture: the caller then stages ``inp`` through its workspace instead.
+        """
+        if (
+            self.disabled
+            or not self._in_capture
+            or not self._peer_read_graph_inputs
+            or is_in_tc_piecewise_cuda_graph()
+            or not torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        return self._allocate_graph_row(inp, inp.numel() * inp.element_size())
+
     def _register_graph_inputs(self) -> None:
         if not self._graph_inputs:
             return
         first_ptr = self._graph_inputs[0][0]
-        if is_vmm_pointer(first_ptr):
+        # ROCm takes the hipIpc path (HipIpcManager); is_vmm_pointer queries the CUDA driver
+        if not _is_hip and is_vmm_pointer(first_ptr):
             # calls back into get_graph_capture_bases / register_peer_mapped_inputs
             self._vmm_graph_input_manager.register_graph_inputs()
         else:
@@ -551,7 +598,8 @@ class CustomAllReduceV2:
 
     def close(self):
         if not self.disabled and hasattr(self, "obj"):
-            self._ipc_manager.destroy()
+            if self._ipc_manager is not None:
+                self._ipc_manager.destroy()
             dist.barrier(group=self.group)
             del self.obj  # drop the pointer holder before the workspace tensors
         if hasattr(self, "_vmm_graph_input_manager"):
@@ -571,6 +619,21 @@ def can_use_custom_all_reduce_v2(
     group: ProcessGroup,
     device: torch.device,
 ) -> bool:
+    if _is_hip:
+        from sglang.srt.utils.hip_vmm_utils import (
+            MIN_HIP_VERSION,
+            hip_runtime_version,
+        )
+
+        version = hip_runtime_version()
+        if version[:2] < MIN_HIP_VERSION:
+            logger.warning(
+                "CustomAllReduceV2 is disabled: HIP runtime %s is older than %s, "
+                "the oldest it is validated on.",
+                ".".join(map(str, version)),
+                ".".join(map(str, MIN_HIP_VERSION)),
+            )
+            return False
     supported = get_supported_world_sizes()
     if dist.get_world_size(group=group) not in supported:
         return False

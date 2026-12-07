@@ -471,8 +471,11 @@ class Envs:
     SGLANG_OTLP_EXPORTER_MAX_EXPORT_BATCH_SIZE = EnvInt(64)
     SGLANG_TRACE_ASYNC = EnvBool(False)
     SGLANG_TRACE_ASYNC_FLUSH_THRESHOLD = EnvInt(100)
+    SGLANG_TRACE_REQUEST_HEADERS = EnvTuple(tuple())
     SGLANG_ENABLE_METRICS_DEVICE_TIMER = EnvBool(False)
     SGLANG_ENABLE_METRICS_DP_ATTENTION = EnvBool(False)
+    # By default only the first rank of each attention TP/CP group traces.
+    SGLANG_TRACE_ALL_RANKS = EnvBool(False)
     SGLANG_TRACE_LOGITS_E2E = EnvBool(False)
     SGLANG_TRACE_LOGITS_E2E_SYNC = EnvBool(False)
     SGLANG_TRACE_SAMPLER_E2E = EnvBool(False)
@@ -774,6 +777,7 @@ class Envs:
     SGLANG_EXA_SEARCH_TYPE = EnvStr("auto")
     SGLANG_EXA_INCLUDE_HIGHLIGHTS = EnvBool(True)
     SGLANG_TOOL_STRICT_LEVEL = EnvInt(ToolStrictLevel.OFF)
+    SGLANG_ENABLE_GLM47_FULL_ASSISTANT_CONSTRAINT = EnvBool(True)
 
     # ===================================================================
     # HiCache storage backends and mmap allocation
@@ -2031,6 +2035,98 @@ class Envs:
     SGLANG_WEIGHT_CACHE_READY_TEMPLATE = EnvStr(
         "/tmp/sglang_weight_cache_{device_uuid}.ready"
     )
+
+    # ===================================================================
+    # ROCm gfx950: DSA indexer and MLA decode
+    # ===================================================================
+    # _CHECK=N fields compare the new path with the old one on the first N eager calls and log the
+    # differing totals; _MIN_* fields are the smallest batch a split path engages at.
+    # Draft paged indexer: split rows across attention-TP ranks (exact).
+    SGLANG_DSA_DRAFT_INDEXER_SPLIT = EnvBool(False)
+    SGLANG_DSA_DRAFT_INDEXER_SPLIT_CHECK = EnvInt(0)
+    SGLANG_DSA_DRAFT_INDEXER_SPLIT_MIN_ROWS = EnvInt(8)
+    # Gather the draft split's top-k on AITER's custom all-gather instead of RCCL.
+    SGLANG_DSA_DRAFT_SPLIT_AITER_GATHER = EnvBool(False)
+    # Verify rows > 48: one fused gfx950 indexer prepare kernel, bit-identical to the launch chain.
+    SGLANG_DSA_GFX950_EXACT_PREPARE = EnvBool(False)
+    # Also fold k_norm and the head gate into that kernel (bit-identical).
+    SGLANG_DSA_GFX950_EXACT_PREPARE_FUSED = EnvBool(False)
+    SGLANG_DSA_GFX950_EXACT_PREPARE_FUSED_CHECK = EnvInt(0)
+    # Prefill indexer: split query rows across attention-TP ranks, then all-gather the top-k (exact).
+    SGLANG_DSA_INDEXER_ROW_SPLIT = EnvBool(False)
+    SGLANG_DSA_INDEXER_ROW_SPLIT_CHECK = EnvInt(0)
+    SGLANG_DSA_INDEXER_ROW_SPLIT_MIN_ROWS = EnvInt(128)
+    # Verify indexer logits: K-reuse Gluon kernel with a context-balanced schedule (exact).
+    SGLANG_DSA_REUSE_LOGITS = EnvBool(False)
+    SGLANG_DSA_REUSE_LOGITS_CHECK = EnvBool(False)
+    SGLANG_DSA_TOPK_GATHER_CHECK = EnvInt(0)
+    # Top-k v2 split path tuned for target-verify batches (same selected values).
+    SGLANG_DSA_TOPK_V2_TUNED = EnvBool(False)
+    # Target-verify indexer: each attention-TP rank scores ceil(bs / tp) requests (exact).
+    SGLANG_DSA_VERIFY_INDEXER_SPLIT = EnvBool(False)
+    SGLANG_DSA_VERIFY_INDEXER_SPLIT_CHECK = EnvInt(0)
+    SGLANG_DSA_VERIFY_INDEXER_SPLIT_MIN_BS = EnvInt(8)
+    # Deal verify requests to ranks by context length (LPT) with a row-mapped all-gather (TP4).
+    SGLANG_DSA_VERIFY_SPLIT_BALANCED = EnvBool(False)
+    SGLANG_DSA_VERIFY_SPLIT_BALANCED_CHECK = EnvInt(0)
+    # Build the verify split's per-request inputs once per forward instead of per indexer layer.
+    SGLANG_DSA_VERIFY_SPLIT_HOIST = EnvBool(False)
+    SGLANG_ROCM_BMM_ROPE_DECODE_CHECK = EnvBool(False)
+    # Retile AITER's fused fp8 q-absorb BMM + RoPE + KV write at M <= this (0 = off; bit-identical).
+    SGLANG_ROCM_BMM_ROPE_DECODE_MAX_M = EnvInt(0)
+    SGLANG_SPARSE_MLA_REDUCE_ABSORB_CHECK = EnvBool(False)
+
+    # ===================================================================
+    # ROCm gfx950: decode GEMMs and collectives
+    # ===================================================================
+    # _CHECK=N fields compare the new path with the old one on the first N eager calls and log the
+    # differing totals; _MIN_* fields are the smallest batch a split path engages at.
+    # Skip the per-forward zero fill of the unused BumpAllocator.
+    SGLANG_LAZY_BUMP_ALLOCATOR = EnvBool(False)
+    # Route all-reduces that quick-reduce supports through it before custom all-reduce.
+    SGLANG_PREFER_QUICK_REDUCE = EnvBool(False)
+    # Run the Gluon MoE routed combine inside the next fused all-reduce + RMSNorm (bit-identical).
+    SGLANG_ROCM_MOE_AR_COMBINE = EnvBool(False)
+    SGLANG_ROCM_MOE_AR_COMBINE_CHECK = EnvInt(0)
+    # TP4 fused all-reduce + residual + RMSNorm (<= 256 rows) as one kernel on a JIT custom all-reduce v2 instance.
+    SGLANG_ROCM_ONE_KERNEL_AR_RMS = EnvBool(False)
+    SGLANG_ROCM_ONE_KERNEL_AR_RMS_CHECK = EnvInt(0)
+    # Same kernel with relaxed slice synchronization (bit-identical); takes precedence when both are set.
+    # _CHECK compares either sync mode with AITER's two-kernel fused path.
+    SGLANG_ROCM_ONE_KERNEL_AR_RMS_V2 = EnvBool(False)
+    SGLANG_ROCM_ONE_KERNEL_AR_RMS_V2_CHECK = EnvInt(0)
+    SGLANG_SKINNY_BF16_GEMM_CHECK = EnvBool(False)
+    # Bit-identical retiled bf16 q_b / o_proj GEMMs at M <= this (0 = off).
+    SGLANG_SKINNY_BF16_GEMM_MAX_M = EnvInt(0)
+    # Ordered fp32 split-K for qkv_a and the dense gate_up (reordered; closer to fp64).
+    SGLANG_SKINNY_BF16_GEMM_REORDERED = EnvBool(False)
+    SGLANG_SKINNY_BF16_GEMM_REORDERED_CHECK = EnvInt(0)
+    # Run q_b and the DSA indexer's wq_b as one skinny launch (bit-identical).
+    SGLANG_SKINNY_QB_WQB_PAIR = EnvBool(False)
+    SGLANG_SKINNY_QB_WQB_PAIR_CHECK = EnvInt(0)
+
+    # ===================================================================
+    # ROCm gfx950: EAGLE draft, sampling and streaming
+    # ===================================================================
+    # _CHECK=N fields compare the new path with the old one on the first N eager calls and log the
+    # differing totals; _MIN_* fields are the smallest batch a split path engages at.
+    # All-gather TP logits rank-major and cast to vocab-major fp32 in one kernel.
+    SGLANG_GATHER_CAST_LOGITS = EnvBool(False)
+    # NextN draft MoE: Gluon MXFP4 copy inside captured decode graphs.
+    SGLANG_GLUON_NEXTN_DECODE = EnvBool(False)
+    # Draft-extend graphs: every row writes KV / index-K, the rest runs on the selected row (draft-only).
+    SGLANG_NARROW_DRAFT_EXTEND = EnvBool(False)
+    SGLANG_NARROW_DRAFT_EXTEND_CHECK = EnvInt(0)
+    SGLANG_NARROW_DRAFT_EXTEND_PROBE = EnvBool(False)
+    # Draft-only FP8 copy of lm_head (target head stays bf16).
+    SGLANG_ROCM_DRAFT_LM_HEAD_FP8 = EnvBool(False)
+    # EAGLE topk=1: identity draft select (one multiply instead of four kernels).
+    SGLANG_ROCM_DRAFT_TOPK1_SELECT = EnvBool(False)
+    # Exact sort-free top-p shared by the sampler and EAGLE verify.
+    SGLANG_ROCM_EXACT_TOP_P = EnvBool(False)
+    # Keep the EAGLE draft distribution vocab-sharded; gather split stats only (bit-identical).
+    SGLANG_VOCAB_SHARD_SPEC_SAMPLING = EnvBool(False)
+    SGLANG_VOCAB_SHARD_SPEC_SAMPLING_CHECK = EnvInt(0)
 
 
 envs = Envs()

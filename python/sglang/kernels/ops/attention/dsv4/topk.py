@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+import os
 from typing import Optional
 
 import torch
@@ -11,6 +13,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_xpu
 
 from .candidate_table import CANDIDATE_BLOCK_SIZE
@@ -28,8 +31,15 @@ def _jit_topk_v1_module():
     )
 
 
+logger = logging.getLogger(__name__)
+
+
+def _topk_v2_tuned() -> bool:
+    return is_hip_runtime() and envs.SGLANG_DSA_TOPK_V2_TUNED.get()
+
+
 @cache_once
-def _jit_topk_v2_module():
+def _jit_topk_v2_module(tuned: Optional[bool] = None):
     from sglang.kernels.jit.utils.occupancy import (
         NoSchedulableClustersError,
         get_max_active_clusters,
@@ -38,6 +48,12 @@ def _jit_topk_v2_module():
     args = make_cpp_args(is_arch_support_pdl())
     # Enable each cluster path only when its occupancy probe reports capacity.
     extra_cuda_cflags = []
+    name = "topk_v2"
+    if _topk_v2_tuned() if tuned is None else tuned:
+        # ROCm split path tuned for target-verify batches; selects the same top-k
+        # values per row (see SGL_TOPK_V2_TUNED in topk_v2.cuh).
+        extra_cuda_cflags.append("-DSGL_TOPK_V2_TUNED=1")
+        name = "topk_v2_tuned"
     if is_arch_support_pdl():  # set the persistent cluster size after hopper
         for cluster_size, occupancy in ((8, 2), (16, 1)):
             try:
@@ -61,7 +77,7 @@ def _jit_topk_v2_module():
         # transform_packed only exists under USE_ROCM, see topk_v2.cuh
         wrappers.append(("topk_transform_packed", f"{kernel}::transform_packed"))
     return load_jit(
-        make_name("topk_v2"),
+        make_name(name),
         *args,
         extra_cuda_cflags=extra_cuda_cflags,
         cuda_files=["deepseek_v4/topk_v2.cuh"],
@@ -193,6 +209,92 @@ def topk_v2_plan_is_written(seq_lens: torch.Tensor) -> bool:
     return probe[0, 1].item() != -1
 
 
+# SGLANG_DSA_TOPK_V2_TUNED_CHECK=N (with SGLANG_DSA_TOPK_V2_TUNED=1): the first N eager paged / ragged / packed calls
+# that the split path can take (2..128 rows) also run the untuned kernel twice on the same inputs. Rows whose selected
+# sets differ are resolved to their selected-value multisets through the page table, which must match exactly.
+_TUNED_CHECK = [int(os.environ.get("SGLANG_DSA_TOPK_V2_TUNED_CHECK", "0"))]
+_tuned_check_stats = {
+    "calls": 0, "rows": 0, "tuned_calls": 0, "tuned_rows": 0, "set_diff_rows": 0, "val_diff_rows": 0,
+    "old_self_diff_rows": 0,
+}
+
+
+def _tuned_check_wanted(scores: torch.Tensor) -> bool:
+    return (
+        _TUNED_CHECK[0] > 0
+        and _topk_v2_tuned()
+        and 2 <= scores.shape[0] <= 128
+        and not torch.cuda.is_current_stream_capturing()
+    )
+
+
+def _selected_values(scores, sel, lens, starts, page_tables, page_size):
+    """Per row, the scores at the selected entries (slots through page_tables, else positions), sorted descending,
+    -inf where an entry is -1 or maps to no valid column."""
+    neg = torch.tensor(float("-inf"), device=scores.device)
+    rows = []
+    for a in range(0, sel.shape[0], 16):
+        b = min(a + 16, sel.shape[0])
+        s_l, l_l = sel[a:b].long(), lens[a:b].long()
+        ks = starts[a:b].long() if starts is not None else torch.zeros_like(l_l)
+        if page_tables is None:
+            col = torch.where((s_l >= 0) & (s_l < l_l[:, None]), s_l, -1)
+        else:
+            width = max(int(l_l.max().item()), 1)
+            cols = torch.arange(width, device=sel.device)
+            valid = cols[None, :] < l_l[:, None]
+            pages = page_tables[a:b, : (width + page_size - 1) // page_size].long()
+            col_slot = (pages[:, cols // page_size] * page_size + cols % page_size).masked_fill(~valid, -1)
+            sorted_slot, order = col_slot.sort(dim=1)
+            pos = torch.searchsorted(sorted_slot, s_l.clamp(min=0).contiguous()).clamp(max=width - 1)
+            found = (sorted_slot.gather(1, pos) == s_l) & (s_l >= 0)
+            col = torch.where(found, order.gather(1, pos), -1)
+        v = scores[a:b].gather(1, (col + ks[:, None]).clamp(min=0))
+        rows.append(torch.where(col >= 0, v.float(), neg).sort(dim=1, descending=True).values)
+    return torch.cat(rows)
+
+
+def _check_tuned(kind, scores, lens, out, run_old, *, starts=None, page_tables=None, page_size=1, offsets=None):
+    """``run_old(buf)`` runs the untuned kernel into ``buf``; ``out`` holds the tuned kernel's output."""
+    _TUNED_CHECK[0] -= 1
+    torch.cuda.synchronize()
+    ref, ref2 = torch.empty_like(out), torch.empty_like(out)
+    run_old(ref)
+    run_old(ref2)
+    a_s, r_s, r2_s = out.sort(dim=1).values, ref.sort(dim=1).values, ref2.sort(dim=1).values
+    set_diff = (a_s != r_s).any(dim=1)
+    st = _tuned_check_stats
+    n_rows = out.shape[0]
+    tuned = n_rows >= 33 and int(lens.max().item()) > 32768
+    st["calls"] += 1
+    st["rows"] += n_rows
+    st["tuned_calls"] += int(tuned)
+    st["tuned_rows"] += n_rows if tuned else 0
+    st["old_self_diff_rows"] += int((r_s != r2_s).any(dim=1).sum())
+    n_set = int(set_diff.sum())
+    st["set_diff_rows"] += n_set
+    n_val = 0
+    if n_set:
+        idx = set_diff.nonzero().flatten()
+        pt = page_tables[idx] if page_tables is not None else None
+        st_ = starts[idx] if starts is not None else None
+        a_sel, r_sel = out[idx], ref[idx]
+        if offsets is not None:
+            a_sel = torch.where(a_sel >= 0, a_sel - offsets[idx, None], -1)
+            r_sel = torch.where(r_sel >= 0, r_sel - offsets[idx, None], -1)
+        av = _selected_values(scores[idx], a_sel, lens[idx], st_, pt, page_size)
+        rv = _selected_values(scores[idx], r_sel, lens[idx], st_, pt, page_size)
+        n_val = int((av.view(torch.int32) != rv.view(torch.int32)).any(dim=1).sum())
+        st["val_diff_rows"] += n_val
+    if n_val or n_set or st["calls"] % 2000 == 0 or _TUNED_CHECK[0] == 0:
+        logger.info(
+            f"TOPK_TUNED_CHECK {kind} rows {n_rows} set_diff {n_set} val_diff {n_val} | totals calls {st['calls']} "
+            f"rows {st['rows']} tuned_calls {st['tuned_calls']} tuned_rows {st['tuned_rows']} "
+            f"set_diff_rows {st['set_diff_rows']} val_diff_rows {st['val_diff_rows']} "
+            f"old_self_diff_rows {st['old_self_diff_rows']}"
+        )
+
+
 def topk_transform_ragged_v2(
     scores: torch.Tensor,
     seq_lens: torch.Tensor,
@@ -228,6 +330,14 @@ def topk_transform_ragged_v2(
         return
     module = _jit_topk_v2_module()
     module.topk_transform_ragged(scores, seq_lens, row_starts, out_offsets, out_indices)
+    if _tuned_check_wanted(scores):
+        _check_tuned(
+            "ragged", scores, seq_lens, out_indices,
+            lambda buf: _jit_topk_v2_module(False).topk_transform_ragged(
+                scores, seq_lens, row_starts, out_offsets, buf
+            ),
+            starts=row_starts, offsets=out_offsets,
+        )
 
 
 def topk_transform_paged_v2(
@@ -290,6 +400,14 @@ def topk_transform_paged_v2(
         metadata,
         out_raw_indices,
     )
+    if _tuned_check_wanted(scores):
+        _check_tuned(
+            "paged", scores, seq_lens, out_page_indices,
+            lambda buf: _jit_topk_v2_module(False).topk_transform_paged(
+                scores, seq_lens, page_tables, buf, page_size, metadata, None
+            ),
+            page_tables=page_tables, page_size=page_size,
+        )
 
 
 def topk_transform_kpool_v2(
@@ -401,6 +519,16 @@ def topk_transform_packed_v2(
         page_size,
         row_to_batch,
     )
+    if _tuned_check_wanted(scores):
+        _check_tuned(
+            "packed", scores, seq_lens, out_page_indices,
+            lambda buf: _jit_topk_v2_module(False).topk_transform_packed(
+                scores, seq_lens, row_starts, page_tables, buf, page_size, row_to_batch
+            ),
+            starts=row_starts,
+            page_tables=page_tables if row_to_batch is None else page_tables[row_to_batch.long()],
+            page_size=page_size,
+        )
 
 
 def topk_transform_sparse(

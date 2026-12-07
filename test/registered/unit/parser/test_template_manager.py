@@ -1337,7 +1337,7 @@ class TestResolveAutoParsers(CustomTestCase):
                 args = self._make_server_args(
                     reasoning_parser="auto", tool_call_parser="auto"
                 )
-                with _patch_hf_transformers(
+                with _patch_hf_transformers_utils(
                     Mock(return_value=_DummyTokenizer([])), Mock(return_value=config)
                 ):
                     resolve_auto_parsers(args)
@@ -1351,7 +1351,7 @@ class TestResolveAutoParsers(CustomTestCase):
             model_type="qwen4_exp",
             text_config=SimpleNamespace(source_model_type=None),
         )
-        with _patch_hf_transformers(
+        with _patch_hf_transformers_utils(
             Mock(return_value=_DummyTokenizer([])), Mock(return_value=config)
         ):
             resolve_auto_parsers(args)

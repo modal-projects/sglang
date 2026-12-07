@@ -7,6 +7,9 @@ from sglang.srt.models.qwen4_exp import (
     Qwen4ExpForConditionalGeneration,
     Qwen4ExpVLModel,
 )
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 class TestQwen4LoRADimensions(unittest.TestCase):
@@ -46,3 +49,7 @@ class TestQwen4LoRADimensions(unittest.TestCase):
         self.assertTrue(model.should_apply_lora("lm_head"))
         self.assertTrue(model.should_apply_lora("model.layers.3.self_attn.qkv_proj"))
         self.assertFalse(model.should_apply_lora("visual.blocks.0.attn.qkv"))
+
+
+if __name__ == "__main__":
+    unittest.main()

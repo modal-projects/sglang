@@ -29,7 +29,11 @@ from sglang.srt.configs.model_config_parser_registry import (
     get_model_config_parser,
     register_model_config_parser,
 )
-from sglang.srt.configs.qwen4_exp import QWEN4_MODEL_TYPES, Qwen4ExpConfig, normalize_qwen4_config_dict
+from sglang.srt.configs.qwen4_exp import (
+    QWEN4_MODEL_TYPES,
+    Qwen4ExpConfig,
+    normalize_qwen4_config_dict,
+)
 from sglang.srt.connector import create_remote_connector
 from sglang.srt.utils import is_remote_url, lru_cache_frozenset
 

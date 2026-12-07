@@ -6,7 +6,6 @@ from pathlib import Path
 
 from sglang.srt.utils.hf_transformers import AutoConfig, get_config
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -74,7 +73,7 @@ _QWEN4_MOE_CONFIG = {
 }
 
 
-class TestQwen4Config(CustomTestCase):
+class TestQwen4Config(unittest.TestCase):
     def _write(self, config: dict) -> str:
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

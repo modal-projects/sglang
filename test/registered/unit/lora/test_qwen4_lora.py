@@ -14,6 +14,7 @@ class TestQwen4LoRADimensions(unittest.TestCase):
         text = Qwen4ExpVLModel.__new__(Qwen4ExpVLModel)
         torch.nn.Module.__init__(text)
         text.config = SimpleNamespace(
+            model_type="qwen4_exp_text",
             hidden_size=2048,
             head_dim=256,
             num_attention_heads=16,

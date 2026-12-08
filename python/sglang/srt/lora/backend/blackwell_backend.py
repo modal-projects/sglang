@@ -471,14 +471,13 @@ class BlackwellLoRABackend(TritonV2LoRABackend):
         for pairing in pairings:
             try:
                 ks, a_splits, cluster, tile_t = tlinear.plan_bf16_v1(
-                    N, K, rows, n_slots, sms, T_run, pairing, epi, False, qkv=qkv
+                    N, K, rows, n_slots, sms, T_run, pairing, epi, qkv=qkv
                 )
                 cand = tlinear.TLinear(
                     N,
                     K,
                     T_run,
                     rows,
-                    "bf16",
                     ks,
                     a_splits,
                     None,

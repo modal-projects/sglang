@@ -23,10 +23,7 @@ class FusedProjection:
         )
         self.ready = torch.zeros(1, device=device, dtype=torch.int32)
         self.epoch = torch.zeros(op.grid, device=device, dtype=torch.int32)
-        self.trace = torch.zeros(op.grid * 16, device=device, dtype=torch.int64)
-        self._u8 = torch.zeros(16, device=device, dtype=torch.uint8)
         self._f32 = torch.zeros(16, device=device, dtype=torch.float32)
-        self._ss = torch.zeros(op.n_mma, 4, device=device, dtype=torch.float32)
         self._i64 = torch.zeros(16, device=device, dtype=torch.int64)
         self._bf3 = torch.zeros(1, 1, 16, device=device, dtype=torch.bfloat16)
         self._bf2 = torch.zeros(1, 16, device=device, dtype=torch.bfloat16)
@@ -45,9 +42,6 @@ class FusedProjection:
         K = w.shape[1]
         refs = [
             w.unsqueeze(-1),
-            self._u8,
-            self._u8,
-            self._u8,
             x.unsqueeze(-1),
             a_buf.reshape(-1, K).unsqueeze(-1),
             b_mirror.unsqueeze(-1),
@@ -58,11 +52,6 @@ class FusedProjection:
             scales,
             self.ready,
             self.epoch,
-            self.trace,
-            y,
-            self._f32,
-            self._ss,
-            self._ss,
         ]
         if io is not None:
             refs += [

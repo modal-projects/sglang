@@ -74,20 +74,6 @@ def wait_count(ptr, wanted, equal=False):
     )
 
 
-def global_ns():
-    return cutlass.Int64(
-        llvm.inline_asm(
-            ir.IntegerType.get_signless(64),
-            [],
-            "mov.u64 $0,%globaltimer;",
-            "=l",
-            has_side_effects=True,
-            is_align_stack=False,
-            asm_dialect=0,
-        )
-    )
-
-
 def warp_sum(x):
     """Butterfly sum over the 32 lanes (warp-uniform call sites only)."""
     body = "{.reg .f32 v,t; mov.f32 v,$1; "

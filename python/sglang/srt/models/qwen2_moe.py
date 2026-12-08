@@ -275,6 +275,11 @@ class Qwen2MoeMLP(nn.Module):
         self,
         x,
     ):
+        fused_swiglu = getattr(self.gate_up_proj, "forward_swiglu", None)
+        act = fused_swiglu(x) if fused_swiglu is not None else None
+        if act is not None:
+            x, _ = self.down_proj(act)
+            return x
         gate_up, _ = self.gate_up_proj(x)
         if can_run_silu_fp4_quant_fusion(self, gate_up):
             x, _ = self.down_proj(silu_and_mul_fp4_quant(self, gate_up))
@@ -820,13 +825,22 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             return router_output, shared_output
 
         self.alt_stream.wait_stream(current_stream)
-        shared_output = (
-            self._forward_shared_experts(
-                hidden_states.clone(), apply_gate=not use_fused_gate
-            )
-            if self.shared_expert is not None
-            else None
-        )
+        _bw_backend = getattr(self.experts, "lora_backend", None)
+        _skip_clone = getattr(_bw_backend, "name", None) == "blackwell"
+        if self.shared_expert is not None:
+            # Keep spin-wait TLinear off current_stream while MegaTExperts runs on alt_stream.
+            if _skip_clone:
+                _bw_backend._allow_tlinear = False
+            try:
+                shared_output = self._forward_shared_experts(
+                    hidden_states if _skip_clone else hidden_states.clone(),
+                    apply_gate=not use_fused_gate,
+                )
+            finally:
+                if _skip_clone:
+                    _bw_backend._allow_tlinear = True
+        else:
+            shared_output = None
 
         # ===== TO BE REFACTORED ====
         # Shared-add overlap (SGLANG_OPT_LORA_SHARED_ADD_OVERLAP): hand the add to the LoRA
@@ -844,10 +858,40 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 staged = True
         # ===== END TO BE REFACTORED ====
 
-        with torch.cuda.stream(self.alt_stream):
-            router_output = self._forward_router_experts(hidden_states)
+        # On decode, gate shared_output overlapped with MegaTExperts on alt_stream
+        # and fuse the add into _finalize_kernel.
+        bw_fuse_shared = (
+            _skip_clone
+            and shared_output is not None
+            and use_fused_gate
+            and not staged
+            and getattr(_bw_backend, "is_decode_active", False)
+        )
+        mega_bf16 = None
+        if bw_fuse_shared:
+            from sglang.srt.lora.backend.blackwell import mega_bf16
+
+            shared_output = self._gate_shared_output_out_of_place(
+                hidden_states, shared_output
+            )
+            shared_output.record_stream(self.alt_stream)
+            shared_done_ev = current_stream.record_event()
+            mega_bf16.PENDING_SHARED_ADD[0] = (shared_output, shared_done_ev)
+
+        try:
+            with torch.cuda.stream(self.alt_stream):
+                router_output = self._forward_router_experts(hidden_states)
+        finally:
+            if bw_fuse_shared:
+                consumed = mega_bf16.PENDING_SHARED_ADD[0] is None
+                mega_bf16.PENDING_SHARED_ADD[0] = None
 
         current_stream.wait_stream(self.alt_stream)
+
+        if bw_fuse_shared:
+            if not consumed:
+                router_output.add_(shared_output)
+            shared_output = None
 
         if staged and unstage_shared_expert_add() is None:
             # The dispatch consumed the staging (add already enqueued); skip the caller's add.

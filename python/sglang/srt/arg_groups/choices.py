@@ -274,6 +274,7 @@ LORA_BACKEND_CHOICES = [
     "ascend",
     "torch_native",
     "triton_v2",
+    "blackwell",
     "intel_xpu",
 ]
 

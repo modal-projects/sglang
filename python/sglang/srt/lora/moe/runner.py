@@ -181,6 +181,7 @@ class MoeLoraRunner:
         workspace: LoraWorkspace | None = None,
         is_shared_outer: bool,
         physical_rank: int | None,
+        enable_blackwell_mega: bool = False,
     ) -> MoeLoraRunner:
         family = cls._admit(base_layer)
         weight_device = base_layer.w2_weight.device
@@ -264,6 +265,23 @@ class MoeLoraRunner:
                     physical_rank
                 )
         runner.plans = dict(plans)
+        runner._mega_bf16 = None
+        if enable_blackwell_mega and major == 10 and family == "bf16":
+            from sglang.srt.lora.backend.blackwell.mega_bf16 import MegaBf16DecodeRunner
+
+            runner._mega_bf16 = MegaBf16DecodeRunner.maybe_build(
+                base_layer,
+                family=family,
+                physical_rank=physical_rank,
+                top_k=int(config.top_k),
+                routed_scaling_factor=(
+                    1.0
+                    if config.routed_scaling_factor is None
+                    else float(config.routed_scaling_factor)
+                ),
+                is_gated=bool(config.is_gated),
+                activation_name=activation.value,
+            )
         if plans:
             _log_selection(plan_key, plans, runner.providers)
         return runner
@@ -334,13 +352,6 @@ class MoeLoraRunner:
         from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
         from sglang.srt.layers.moe.topk import TopKOutputChecker
 
-        phase = Phase.PREFILL if batch.is_prefill else Phase.DECODE
-        selected = self.plans[phase]
-        launch_config = selected.tiles.config_for(
-            dispatch_output.hidden_states.shape[0]
-        )
-
-        provider = self.providers[selected.base_gemm_rows]
         hidden_states = dispatch_output.hidden_states
         topk_output = dispatch_output.topk_output
         assert TopKOutputChecker.format_is_standard(topk_output)
@@ -357,6 +368,26 @@ class MoeLoraRunner:
                 f"but the runner received {num_tokens}. Gather/remap "
                 "assignments before MoE-DP execution."
             )
+
+        mega = getattr(self, "_mega_bf16", None)
+        if mega is not None and not batch.is_prefill:
+            mega_out = mega.run(
+                dispatch_output,
+                batch,
+                alloc_out=lambda: self._allocate_output(
+                    num_tokens=num_tokens,
+                    dtype=hidden_states.dtype,
+                    device=hidden_states.device,
+                ),
+            )
+            if mega_out is not None:
+                return StandardCombineInput(hidden_states=mega_out)
+
+        phase = Phase.PREFILL if batch.is_prefill else Phase.DECODE
+        selected = self.plans[phase]
+        launch_config = selected.tiles.config_for(num_tokens)
+
+        provider = self.providers[selected.base_gemm_rows]
 
         self.workspace.begin_forward(
             graph_mode=batch.use_cuda_graph, is_prefill_graph=batch.is_prefill

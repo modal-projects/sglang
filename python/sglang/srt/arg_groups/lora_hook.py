@@ -54,10 +54,11 @@ def check_lora_server_args(server_args: Any):
             )
 
     if cfg.enable_lora:
-        if cfg.lora_backend == "triton_v2" and not cfg.moe_runner_backend.startswith(
-            "lora"
-        ):
-            _check_v2_lora_modes(cfg, "--lora-backend triton_v2")
+        if cfg.lora_backend in (
+            "triton_v2",
+            "blackwell",
+        ) and not cfg.moe_runner_backend.startswith("lora"):
+            _check_v2_lora_modes(cfg, f"--lora-backend {cfg.lora_backend}")
 
         if cfg.enable_lora_overlap_loading is None:
             declare_resolution(
@@ -65,6 +66,10 @@ def check_lora_server_args(server_args: Any):
             )
 
         if cfg.enable_lora_overlap_loading:
+            if cfg.lora_backend == "blackwell":
+                raise ValueError(
+                    "--enable-lora-overlap-loading is not supported with --lora-backend blackwell"
+                )
             # TODO (glenliu21): use some sort of buffer with eviction instead of enforcing a limit
             max_loaded_loras_limit = cfg.max_loras_per_batch * 2
             assert (
@@ -246,7 +251,7 @@ def resolve_lora_moe_runner_backend(view: Any) -> dict:
     """Pick the family's default lora_* runner for expert-targeted v2 LoRA."""
     if (
         view.moe_runner_backend != "auto"
-        or view.lora_backend != "triton_v2"
+        or view.lora_backend not in ("triton_v2", "blackwell")
         or not (view.enable_lora or (view.enable_lora is None and view.lora_paths))
     ):
         return {}
@@ -263,9 +268,10 @@ def resolve_lora_moe_runner_backend(view: Any) -> dict:
         return {}
     backend = f"lora_{default_vendor(family)}"
     logger.info(
-        "--moe-runner-backend auto -> %s: --lora-backend triton_v2 serves the %s "
+        "--moe-runner-backend auto -> %s: --lora-backend %s serves the %s "
         "MoE experts through the LoRA runner",
         backend,
+        view.lora_backend,
         family,
     )
     return {"moe_runner_backend": backend}
@@ -292,9 +298,9 @@ def check_lora_moe_runner_args(server_args: Any):
         raise ValueError(
             f"--moe-runner-backend {backend} requires --enable-lora (or --lora-paths)"
         )
-    if cfg.lora_backend != "triton_v2":
+    if cfg.lora_backend not in ("triton_v2", "blackwell"):
         raise ValueError(
-            f"--moe-runner-backend {backend} requires --lora-backend triton_v2"
+            f"--moe-runner-backend {backend} requires --lora-backend triton_v2 or blackwell"
         )
     _check_v2_lora_modes(cfg, f"--moe-runner-backend {backend}")
     # The checkpoint's resolved method, not the flag (often unset or an alias).

@@ -545,6 +545,9 @@ class LoRAManager:
             lora = self.loras[uid]
             lora_ranks[weight_index] = lora.config.r
             scalings[weight_index] = lora.scaling
+        self.lora_backend.sync_lora_weights(
+            (id(self.memory_pool), self.memory_pool.weights_version)
+        )
         # Do in-place updates when CUDA graph is enabled and the batch forward mode
         # could use CUDA graph.
         self.lora_backend.prepare_lora_batch(
@@ -1224,7 +1227,7 @@ def init_lora_cuda_graph_moe_buffers(
     Sequential MoE layers reuse these buffers. Dense batch metadata is allocated
     later by DecodeCudaGraphRunner, which owns the capture-time batch sizes.
     """
-    if lora_manager.lora_backend.name == "triton_v2":
+    if lora_manager.lora_backend.name in ("triton_v2", "blackwell"):
         logger.debug("V2 MoE scratch is allocated during warmup, not reserved here")
         return
     from sglang.srt.lora.layers import FusedMoEWithLoRA

@@ -54,6 +54,22 @@ class MoELoRABatchInfo:
 
 
 @dataclass
+class AttentionInputSpec:
+    """Parameters for fused QKV + q/k RMSNorm + RoPE + KV-cache write."""
+
+    positions: torch.Tensor
+    forward_batch: object
+    layer_id: int
+    num_heads: int
+    num_kv_heads: int
+    head_dim: int
+    q_norm: torch.nn.Module
+    k_norm: torch.nn.Module
+    rotary_emb: torch.nn.Module
+    gated: bool = False
+
+
+@dataclass
 class LoRABatchInfo:
     # The forward mode is using CUDA Graph.
     use_cuda_graph: bool
@@ -669,7 +685,7 @@ def kv_b_lora_correction(attn_module) -> str | None:
     layer = getattr(attn_module, "kv_b_proj", None)
     if not getattr(layer, "set_lora", False):
         return None
-    if layer.lora_backend.name != "triton_v2":
+    if layer.lora_backend.name not in ("triton_v2", "blackwell"):
         return "legacy"
     return "v2" if layer.lora_active else None
 

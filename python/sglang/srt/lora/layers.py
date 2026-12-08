@@ -550,6 +550,11 @@ class ColumnParallelLinearWithLoRA(BaseLayerWithLoRA):
 
 
 class MergedColumnParallelLinearWithLoRA(ColumnParallelLinearWithLoRA):
+    def forward_swiglu(self, x: torch.Tensor) -> Optional[torch.Tensor]:
+        if not self.lora_active:
+            return None
+        return self.lora_backend.forward_gate_up_swiglu(self, x)
+
     def __init__(
         self,
         base_layer: MergedColumnParallelLinear,
@@ -698,6 +703,11 @@ class InklingQKVRLinearWithLoRA(MergedColumnParallelLinearWithLoRA):
 
 
 class QKVParallelLinearWithLoRA(ColumnParallelLinearWithLoRA):
+    def forward_attention_inputs(self, x: torch.Tensor, spec):
+        if not self.lora_active:
+            return None
+        return self.lora_backend.forward_attention_inputs(self, x, spec)
+
     def __init__(
         self,
         base_layer: QKVParallelLinear,
@@ -1091,9 +1101,11 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
                 runner_backend = MoeRunnerBackend.TRITON
 
         self._lora_runner_backend = runner_backend
-        if (lora_backend.name == "triton_v2") != runner_backend.is_lora():
+        if (
+            lora_backend.name in ("triton_v2", "blackwell")
+        ) != runner_backend.is_lora():
             raise ValueError(
-                "Routed MoE LoRA must pair --lora-backend triton_v2 with "
+                "Routed MoE LoRA must pair --lora-backend triton_v2 or blackwell with "
                 "--moe-runner-backend lora_cutedsl, lora_triton, or lora_marlin; "
                 "mixing new and legacy LoRA backends is unsupported"
             )
@@ -1105,6 +1117,7 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
                 workspace=lora_backend.lora_workspace,
                 is_shared_outer=experts_shared_outer_loras,
                 physical_rank=max_lora_rank,
+                enable_blackwell_mega=lora_backend.name == "blackwell",
             )
             derived = self._moe_lora_runner.derived_base_weights
             if derived is not None:

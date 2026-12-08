@@ -37,6 +37,13 @@ def create_triton_v2_backend():
     return TritonV2LoRABackend
 
 
+@register_lora_backend("blackwell")
+def create_blackwell_backend():
+    from sglang.srt.lora.backend.blackwell_backend import BlackwellLoRABackend
+
+    return BlackwellLoRABackend
+
+
 @register_lora_backend("ascend")
 def create_ascend_backend():
     from sglang.srt.lora.backend.ascend_backend import AscendLoRABackend

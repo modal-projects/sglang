@@ -1295,6 +1295,9 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
                 token_lora_mapping=batch_info.token_slots[: batch_info.num_tokens],
                 use_cuda_graph=batch_info.use_cuda_graph,
                 is_prefill=batch_info.is_prefill,
+                is_decode_phase=getattr(
+                    self.lora_backend, "is_decode_active", not batch_info.is_prefill
+                ),
             ),
         )
 

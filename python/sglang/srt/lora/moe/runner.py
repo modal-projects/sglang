@@ -75,6 +75,7 @@ class MoeLoraBatch(msgspec.Struct, kw_only=True):
     token_lora_mapping: torch.Tensor  # [T] int, adapter slot per token (-1 = base)
     use_cuda_graph: bool = False  # Graph-stable storage for either graph family.
     is_prefill: bool = False  # MoE plan phase; target verification uses decode.
+    is_decode_phase: bool = True  # False on prefill CUDA graphs (EXTEND_CUDA_GRAPH).
 
     @property
     def max_loras(self) -> int:
@@ -370,7 +371,7 @@ class MoeLoraRunner:
             )
 
         mega = getattr(self, "_mega_bf16", None)
-        if mega is not None and not batch.is_prefill:
+        if mega is not None and not batch.is_prefill and batch.is_decode_phase:
             mega_out = mega.run(
                 dispatch_output,
                 batch,

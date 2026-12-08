@@ -62,7 +62,7 @@ class BlackwellLoRABackend(TritonV2LoRABackend):
         self._mirrored = []
         self._weights_version = None
         self._all_dense_ranks_32 = True
-        self._allow_tlinear = True
+        self._tlinear_max_grid: int | None = None
 
         self._pin_ring = None
         self._pin_cap = 0
@@ -285,7 +285,7 @@ class BlackwellLoRABackend(TritonV2LoRABackend):
             if rows[0] % bn != 0:
                 return False
         return K >= 2 * N and (
-            (N <= 512 and T >= 32)
+            (N <= 512 and T >= 16)
             or (N <= 2048 and T >= 64)
             or (N <= 4096 and T >= 128)
         )
@@ -383,13 +383,17 @@ class BlackwellLoRABackend(TritonV2LoRABackend):
             return self._run_midhigh_tc(
                 x, base_fn, lora_a, lora_b, rows, silu_mul=False
             )
-        if not self._allow_tlinear or (slices > 1 and not self._all_dense_ranks_32):
+        if slices > 1 and not self._all_dense_ranks_32:
             return None
         if any(r % 128 for r in rows[:-1]) or N % 128 or K % 128:
             return None
         kern = self._kernel(N, K, T, rows, lora_a.shape[0])
         if kern is None or (
             not kern.compiled and torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        if self._tlinear_max_grid is not None and (
+            kern.op.C != 1 or kern.op.grid > self._tlinear_max_grid
         ):
             return None
         mirror = self._b_mirror(layer, lora_b)
@@ -568,13 +572,17 @@ class BlackwellLoRABackend(TritonV2LoRABackend):
                 rows,
                 silu_mul=True,
             )
-        if not self._allow_tlinear or not self._all_dense_ranks_32:
+        if not self._all_dense_ranks_32:
             return None
         kern = self._kernel(
             N, K, T, rows, layer.lora_a.shape[0], epi="silu_mul", pairings=["halves"]
         )
         if kern is None or (
             not kern.compiled and torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        if self._tlinear_max_grid is not None and (
+            kern.op.C != 1 or kern.op.grid > self._tlinear_max_grid
         ):
             return None
         mirror = self._b_mirror(layer, layer.lora_b)
@@ -599,7 +607,7 @@ class BlackwellLoRABackend(TritonV2LoRABackend):
         T = self._decode_tokens(x)
         if (
             T is None
-            or not self._allow_tlinear
+            or self._tlinear_max_grid is not None
             or not self._all_dense_ranks_32
             or _rl_on_policy_active()
         ):
@@ -761,7 +769,10 @@ class BlackwellLoRABackend(TritonV2LoRABackend):
     def _axis_map(rope, device):
         am = getattr(rope, "_blackwell_axis", None)
         if am is None or am.device != device:
-            rope._blackwell_axis = am = torch.tensor(
-                list(rope.axis_map), dtype=torch.int32, device=device
-            )
+            src = rope.axis_map
+            if isinstance(src, torch.Tensor):
+                am = src.to(device=device, dtype=torch.int32).contiguous()
+            else:
+                am = torch.tensor(list(src), dtype=torch.int32, device=device)
+            rope._blackwell_axis = am
         return am

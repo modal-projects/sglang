@@ -828,9 +828,9 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         _bw_backend = getattr(self.experts, "lora_backend", None)
         _skip_clone = getattr(_bw_backend, "name", None) == "blackwell"
         if self.shared_expert is not None:
-            # Keep spin-wait TLinear off current_stream while MegaTExperts runs on alt_stream.
+            # Cap dual-stream shared_expert TLinear to the 20 SMs reserved by MegaTExperts.
             if _skip_clone:
-                _bw_backend._allow_tlinear = False
+                _bw_backend._tlinear_max_grid = 20
             try:
                 shared_output = self._forward_shared_experts(
                     hidden_states if _skip_clone else hidden_states.clone(),
@@ -838,7 +838,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 )
             finally:
                 if _skip_clone:
-                    _bw_backend._allow_tlinear = True
+                    _bw_backend._tlinear_max_grid = None
         else:
             shared_output = None
 

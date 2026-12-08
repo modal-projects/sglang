@@ -452,7 +452,9 @@ class MegaTExperts:
         self.tmem_cols = 128 if (2 * self.NA * self.NT > 64) else 64
         self.tiler16 = (128, self.NT, self.kb)
         self.tilerL = (128, self.NT, self.kl)
-        cap = min(grid_cap, sms) if grid_cap else sms
+        # Leave 20 SMs unallocated so C=1 dual-stream shared_expert TLinear fits in one wave.
+        max_sm = max(1, sms - 20)
+        cap = min(grid_cap, max_sm) if grid_cap else max_sm
         self.grid = min(cap, max_blocks * (self.m_gu + self.m_dn))
         from . import plans
 

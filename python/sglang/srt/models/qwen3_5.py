@@ -744,9 +744,22 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         ):
             return
         if get_lora().enable_lora or get_lora().lora_paths:
-            # LoRA wraps the individual Linear modules; the fused GEMM would
-            # bypass their adapters.
-            return
+            targets = get_lora().lora_target_modules or ()
+            if (
+                not targets
+                or "all" in targets
+                or "in_proj_qkvz" in targets
+                or "in_proj_ba" in targets
+                or "in_proj_qkv" in targets
+                or "in_proj_z" in targets
+                or "in_proj_b" in targets
+                or "in_proj_a" in targets
+                or hasattr(self.in_proj_qkvz, "base_layer")
+                or hasattr(self.in_proj_ba, "base_layer")
+            ):
+                # LoRA wraps the individual Linear modules; the fused GEMM would
+                # bypass their adapters.
+                return
         if _use_aiter and not get_bool_env_var("SGLANG_QWEN35_PACKED_IN_PROJ", "True"):
             return
         qkvz, ba = self.in_proj_qkvz, self.in_proj_ba
@@ -905,6 +918,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         if (
             not _use_aiter
             and self._fused_in_proj_weight is not None
+            and not hasattr(self.in_proj_qkvz, "base_layer")
+            and not hasattr(self.in_proj_ba, "base_layer")
             and hidden_states.dtype == torch.bfloat16
             # Measured on cuBLAS above ~1k rows:
             # the merged (m, 4120) GEMM is ~10% slower than the two separate GEMMs.

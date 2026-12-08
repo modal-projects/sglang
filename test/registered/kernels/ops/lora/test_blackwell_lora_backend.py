@@ -8,6 +8,7 @@ memory pool leaves them) and one slot is rank 0 (base only).
 
 from __future__ import annotations
 
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -15,7 +16,7 @@ import torch
 
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=600, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=600, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
@@ -481,3 +482,136 @@ def test_attention_inputs_ignore_padded_rows():
     assert torch.isfinite(q.float()).all()
     written = (kc.float().abs().sum((1, 2)) > 0).nonzero().flatten().tolist()
     assert written == [3]
+
+
+@pytest.fixture
+def ieee_matmul_precision():
+    previous = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    try:
+        yield
+    finally:
+        torch.set_float32_matmul_precision(previous)
+
+
+@pytest.mark.parametrize("E,H,K", [(16, 256, 2), (256, 2048, 8)])
+def test_bf16_expert_refresh_preserves_other_adapters(
+    monkeypatch, ieee_matmul_precision, E, H, K
+):
+    """Refreshing one adapter must update graph replay without changing its peers."""
+    import json
+
+    from sglang.srt.lora.backend.blackwell import experts
+
+    monkeypatch.setattr(experts, "_MIRRORED", [])
+    monkeypatch.setattr(experts, "_VERSION", [None])
+    generator = torch.Generator(device=DEVICE).manual_seed(1947)
+    T, I, R, S = 32, 256, 32, 8
+
+    def rand(*shape, scale=0.04):
+        return (
+            torch.randn(shape, device="cuda", dtype=torch.float32, generator=generator)
+            * scale
+        ).bfloat16()
+
+    x = rand(T, H, scale=0.5)
+    base = SimpleNamespace(
+        w13_weight=rand(E, 2 * I, H),
+        w2_weight=rand(E, H, I),
+        num_local_experts=E,
+        moe_runner_config=SimpleNamespace(
+            activation="silu",
+            is_gated=True,
+            gemm1_alpha=None,
+            routed_scaling_factor=1.0,
+            swiglu_limit=None,
+            gemm1_clamp_limit=None,
+        ),
+    )
+    layer = SimpleNamespace(
+        base_layer=base,
+        gate_up_lora_a_weights=rand(S, E, 2 * R, H),
+        gate_up_lora_b_weights=rand(S, E, 2 * I, R),
+        down_lora_a_weights=rand(S, E, R, I),
+        down_lora_b_weights=rand(S, E, H, R),
+    )
+    ids = (
+        torch.rand(T, E, device="cuda", generator=generator)
+        .argsort(-1)[:, :K]
+        .contiguous()
+        .int()
+    )
+    weights = torch.softmax(torch.randn(T, K, device="cuda", generator=generator), -1)
+    slots = (torch.arange(T, device="cuda") % S).int()
+    dispatch = SimpleNamespace(
+        hidden_states=x, topk_output=SimpleNamespace(topk_ids=ids, topk_weights=weights)
+    )
+
+    def reference():
+        out = torch.zeros(T, H, device="cuda")
+        for t in range(T):
+            s = int(slots[t])
+            xx = x[t].float()
+            for j in range(K):
+                e = int(ids[t, j])
+                gu = base.w13_weight[e].float() @ xx
+                gu[:I] += layer.gate_up_lora_b_weights[s, e, :I].float() @ (
+                    layer.gate_up_lora_a_weights[s, e, :R].float() @ xx
+                )
+                gu[I:] += layer.gate_up_lora_b_weights[s, e, I:].float() @ (
+                    layer.gate_up_lora_a_weights[s, e, R:].float() @ xx
+                )
+                act = (torch.nn.functional.silu(gu[:I]) * gu[I:]).bfloat16().float()
+                y = base.w2_weight[e].float() @ act + layer.down_lora_b_weights[
+                    s, e
+                ].float() @ (layer.down_lora_a_weights[s, e].float() @ act)
+                out[t] += weights[t, j] * y
+        return out
+
+    def check(tag, y):
+        assert y is not None
+        ref = reference()
+        delta = (y.float() - ref).abs()
+        print(
+            json.dumps(
+                {
+                    "case": tag,
+                    "mean_abs": float(delta.mean()),
+                    "max_abs": float(delta.max()),
+                    "ref_rms": float(ref.square().mean().sqrt()),
+                }
+            ),
+            flush=True,
+        )
+        torch.testing.assert_close(y.float(), ref, atol=0.005, rtol=0.03)
+
+    y = experts.forward_bf16(dispatch, layer, slots)
+    torch.cuda.synchronize()
+    check("eager", y)
+    # Warm and capture the exact pointers used when adapters are refreshed.
+    for _ in range(2):
+        experts.forward_bf16(dispatch, layer, slots)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        graph_out = experts.forward_bf16(dispatch, layer, slots)
+    graph.replay()
+    torch.cuda.synchronize()
+    check("graph", graph_out)
+    before = graph_out.clone()
+    layer.gate_up_lora_b_weights[2].mul_(2)
+    layer.down_lora_b_weights[2].mul_(2)
+    experts.refresh_mirrors("updated-adapter-2")
+    graph.replay()
+    torch.cuda.synchronize()
+    check("graph-after-refresh", graph_out)
+    assert torch.equal(before[slots != 2], graph_out[slots != 2]), (
+        "Updating adapter 2 changed another adapter"
+    )
+    assert not torch.equal(before[slots == 2], graph_out[slots == 2]), (
+        "Adapter refresh did not affect its requests"
+    )
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__]))

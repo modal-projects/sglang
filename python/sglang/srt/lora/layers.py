@@ -2,8 +2,6 @@ from typing import Dict, Optional, Union
 
 import torch
 import torch.nn.functional as F
-from torch import nn
-
 from sglang.srt.distributed import (
     split_tensor_along_last_dim,
     tensor_model_parallel_all_gather,
@@ -33,6 +31,7 @@ from sglang.srt.lora.utils import (
     get_lm_head_lora_b_shard_size,
 )
 from sglang.srt.runtime_context import LoRABatchLayout, get_forward, get_parallel
+from torch import nn
 
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 
@@ -1288,8 +1287,14 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         from sglang.srt.lora.backend.blackwell import experts as bw_experts
         from sglang.srt.lora.moe.runner import MoeLoraBatch
 
-        if bw_experts.enabled():
-            out = bw_experts.forward_bf16(dispatch_output, self, batch_info.token_slots)
+        token_slots = getattr(batch_info, "token_slots", None)
+        if (
+            token_slots is None
+            and getattr(batch_info, "moe_lora_info", None) is not None
+        ):
+            token_slots = batch_info.moe_lora_info.token_lora_mapping
+        if bw_experts.enabled() and token_slots is not None:
+            out = bw_experts.forward_bf16(dispatch_output, self, token_slots)
             if out is not None:
                 from sglang.srt.layers.moe.token_dispatcher.standard import (
                     StandardCombineInput,
@@ -1297,6 +1302,9 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
 
                 return StandardCombineInput(hidden_states=out)
 
+        num_tokens = getattr(
+            batch_info, "num_tokens", dispatch_output.hidden_states.shape[0]
+        )
         return self._moe_lora_runner.run(
             dispatch_output,
             MoeLoraBatch(
@@ -1304,7 +1312,7 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
                 gate_up_lora_b=self.gate_up_lora_b_weights,
                 down_lora_a=self.down_lora_a_weights,
                 down_lora_b=self.down_lora_b_weights,
-                token_lora_mapping=batch_info.token_slots[: batch_info.num_tokens],
+                token_lora_mapping=token_slots[:num_tokens],
                 use_cuda_graph=batch_info.use_cuda_graph,
                 is_prefill=batch_info.is_prefill,
             ),
@@ -1384,9 +1392,14 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
 
                 combine_input = StandardCombineInput(hidden_states=fused)
             else:
-                combine_input = self._lora_runner.run(
-                    dispatch_output, quant_info, lora_info=lora_info
-                )
+                combine_input = None
+                if bw_experts.enabled():
+                    # extend / prefill: lora_cutedsl's runner where the layer admits it
+                    combine_input = bw_experts.forward_prefill(dispatch_output, self)
+                if combine_input is None:
+                    combine_input = self._lora_runner.run(
+                        dispatch_output, quant_info, lora_info=lora_info
+                    )
 
         final_hidden_states = base_layer.dispatcher.combine(combine_input=combine_input)
 

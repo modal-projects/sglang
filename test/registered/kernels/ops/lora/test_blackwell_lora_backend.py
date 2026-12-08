@@ -13,7 +13,6 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=600, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
@@ -64,6 +63,8 @@ def _reference(x, w_f32, a, b, slots, offsets):
     starts, ends = offsets[:-1], offsets[1:]
     for t in range(x.shape[0]):
         s = int(slots[t])
+        if s < 0:
+            continue
         rk = RANKS[s]
         if rk == 0:
             continue
@@ -200,7 +201,6 @@ def _run_block_fp8(N, K, offsets, T, packed, seed=0):
     """128x128 block-FP8 base with UE8M0 scales (GLM-5.3 Flash after SGLang's DeepGEMM requant
     on Blackwell): FP32 power-of-two scales or DeepGEMM's packed int32 layout."""
     import flashinfer
-
     from sglang.srt.layers.quantization.fp8_utils import (
         _get_mn_major_tma_aligned_packed_ue8m0_tensor_torch_impl as pack,
     )
@@ -611,6 +611,181 @@ def test_bf16_expert_refresh_preserves_other_adapters(
     assert not torch.equal(before[slots == 2], graph_out[slots == 2]), (
         "Adapter refresh did not affect its requests"
     )
+
+
+def _backend_with_bf16_runners(T, slots):
+    from sglang.srt.lora.backend.blackwell.small_m_bf16 import (
+        MidHighTCLoRARunner,
+        SmallMLoRARunner,
+    )
+
+    be = _backend(T, slots)
+    be._small_m = SmallMLoRARunner(DEVICE, max_t=8)
+    be._midhigh_tc = MidHighTCLoRARunner(DEVICE, max_t=256)
+    be._tc_n_segs = SLOTS + 1
+    be._tc_seg_indptr = torch.zeros(SLOTS + 2, dtype=torch.int32, device=DEVICE)
+    be._tc_seg_wi = torch.tensor(
+        list(range(SLOTS)) + [-1], dtype=torch.int32, device=DEVICE
+    )
+    be._tc_perm = torch.arange(256, dtype=torch.int32, device=DEVICE)
+    be._tc_pin_ring = [
+        (
+            torch.zeros(SLOTS + 2, dtype=torch.int32, pin_memory=True),
+            torch.zeros(256, dtype=torch.int32, pin_memory=True),
+        )
+        for _ in range(4)
+    ]
+    be._tc_pin_idx = 0
+    be.max_loras_per_batch = SLOTS
+    be._prepare_tc_segments(slots.tolist(), T)
+    return be
+
+
+@pytest.mark.parametrize("T", [1, 8, 32, 64])
+def test_lm_head_bf16(T):
+    from sglang.srt.lora.dense.plan import DenseLoraKind
+
+    N, K = 4096, 2048
+    g = torch.Generator(device=DEVICE).manual_seed(300 + T)
+    x = torch.randn(T, K, generator=g, device=DEVICE, dtype=torch.bfloat16)
+    w = (
+        (torch.randn(N, K, generator=g, device=DEVICE) * K**-0.5)
+        .bfloat16()
+        .contiguous()
+    )
+    a, b = _pool(1, K, N, 350 + T)
+    slots = torch.tensor(
+        [(-1 if i % 5 == 0 else i % SLOTS) for i in range(T)],
+        device=DEVICE,
+        dtype=torch.int32,
+    )
+    be = _backend_with_bf16_runners(T, slots)
+    layer = SimpleNamespace(base_layer=SimpleNamespace(weight=w, bias=None))
+    offsets = (0, N)
+    base_fn = lambda: torch.nn.functional.linear(x, w)
+    y = be.forward_with_base(
+        layer, x, base_fn, a, b, None, offsets, kind=DenseLoraKind.LM_HEAD
+    )
+    ref = _reference(x, w.float(), a, b, slots, offsets)
+    assert ((y.float() - ref).norm() / ref.norm()).item() < 5e-3
+    # Pool weights are read in place without mirroring: mutating slot 0 updates output.
+    b[0].mul_(2)
+    y2 = be.forward_with_base(
+        layer, x, base_fn, a, b, None, offsets, kind=DenseLoraKind.LM_HEAD
+    )
+    ref2 = _reference(x, w.float(), a, b, slots, offsets)
+    assert ((y2.float() - ref2).norm() / ref2.norm()).item() < 5e-3
+
+
+@pytest.mark.parametrize("T", [1, 8, 32, 64])
+def test_midhigh_tc_shared_gu_swiglu(T):
+    N, K = 512, 2048
+    g = torch.Generator(device=DEVICE).manual_seed(400 + T)
+    x = torch.randn(T, K, generator=g, device=DEVICE, dtype=torch.bfloat16)
+    w = (
+        (torch.randn(N, K, generator=g, device=DEVICE) * K**-0.5)
+        .bfloat16()
+        .contiguous()
+    )
+    a, b = _pool(2, K, N, 450 + T)
+    slots = torch.tensor(
+        [(-1 if i % 7 == 0 else i % SLOTS) for i in range(T)],
+        device=DEVICE,
+        dtype=torch.int32,
+    )
+    be = _backend_with_bf16_runners(T, slots)
+    base = SimpleNamespace(
+        weight=w,
+        bias=None,
+        quant_method=SimpleNamespace(
+            apply=lambda bl, inp, bias=None: torch.nn.functional.linear(
+                inp, bl.weight, bias
+            )
+        ),
+    )
+    layer = SimpleNamespace(
+        base_layer=base, lora_a=a, lora_b=b, lora_offsets=(0, N // 2, N)
+    )
+    y = be.forward_gate_up_swiglu(layer, x)
+    assert y is not None
+    gu = _reference(x, w.float(), a, b, slots, (0, N // 2, N))
+    ref = torch.nn.functional.silu(gu[:, : N // 2]) * gu[:, N // 2 :]
+    assert ((y.float() - ref).norm() / ref.norm()).item() < 5e-3
+
+
+@pytest.mark.parametrize("T", [1, 64, 96])
+@pytest.mark.parametrize("all_base", [True, False])
+def test_bf16_mega_experts_base_only_and_mixed(T, all_base):
+    from sglang.srt.lora.backend.blackwell import experts
+
+    E, H, I, K, S, R = 16, 2048, 256, 2, 8, 32
+    g = torch.Generator(device="cuda").manual_seed(500 + T + int(all_base))
+    rand = lambda *shape: (
+        torch.randn(*shape, device="cuda", generator=g) * 0.05
+    ).bfloat16()
+    x = rand(T, H)
+    base = SimpleNamespace(
+        w13_weight=rand(E, 2 * I, H),
+        w2_weight=rand(E, H, I),
+        num_local_experts=E,
+        moe_runner_config=SimpleNamespace(
+            activation="silu",
+            is_gated=True,
+            gemm1_alpha=None,
+            swiglu_limit=None,
+            routed_scaling_factor=1.0,
+        ),
+    )
+    layer = SimpleNamespace(
+        base_layer=base,
+        gate_up_lora_a_weights=rand(S, E, 2 * R, H),
+        gate_up_lora_b_weights=rand(S, E, 2 * I, R),
+        down_lora_a_weights=rand(S, E, R, I),
+        down_lora_b_weights=rand(S, E, H, R),
+    )
+    ids = (
+        torch.rand(T, E, device="cuda", generator=g)
+        .argsort(-1)[:, :K]
+        .contiguous()
+        .int()
+    )
+    weights = torch.softmax(torch.randn(T, K, device="cuda", generator=g), -1)
+    slots = (
+        torch.full((T,), -1, device="cuda", dtype=torch.int32)
+        if all_base
+        else torch.tensor(
+            [(-1 if i % 3 == 0 else i % S) for i in range(T)],
+            device="cuda",
+            dtype=torch.int32,
+        )
+    )
+    dispatch = SimpleNamespace(
+        hidden_states=x, topk_output=SimpleNamespace(topk_ids=ids, topk_weights=weights)
+    )
+    y = experts.forward_bf16(dispatch, layer, slots)
+    assert y is not None
+    ref = torch.zeros(T, H, device="cuda")
+    for t in range(T):
+        s = int(slots[t])
+        xx = x[t].float()
+        for j in range(K):
+            e = int(ids[t, j])
+            gu = base.w13_weight[e].float() @ xx
+            if s >= 0:
+                gu[:I] += layer.gate_up_lora_b_weights[s, e, :I].float() @ (
+                    layer.gate_up_lora_a_weights[s, e, :R].float() @ xx
+                )
+                gu[I:] += layer.gate_up_lora_b_weights[s, e, I:].float() @ (
+                    layer.gate_up_lora_a_weights[s, e, R:].float() @ xx
+                )
+            act = (torch.nn.functional.silu(gu[:I]) * gu[I:]).bfloat16().float()
+            out_e = base.w2_weight[e].float() @ act
+            if s >= 0:
+                out_e = out_e + layer.down_lora_b_weights[s, e].float() @ (
+                    layer.down_lora_a_weights[s, e].float() @ act
+                )
+            ref[t] += weights[t, j] * out_e
+    torch.testing.assert_close(y.float(), ref, atol=0.005, rtol=0.03)
 
 
 if __name__ == "__main__":

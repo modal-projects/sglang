@@ -17,7 +17,11 @@ class FusedProjection:
         self.op = op
         self.fn = None
         self.z = torch.zeros(
-            op.q, op.n_mma, op.slices * 32, device=device, dtype=torch.float32
+            op.q,
+            max(op.T, op.n_mma),
+            op.slices * 32,
+            device=device,
+            dtype=torch.float32,
         )
         self.ready = torch.zeros(1, device=device, dtype=torch.int32)
         self.epoch = torch.zeros(op.grid, device=device, dtype=torch.int32)

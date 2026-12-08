@@ -550,6 +550,13 @@ class ColumnParallelLinearWithLoRA(BaseLayerWithLoRA):
 
 
 class MergedColumnParallelLinearWithLoRA(ColumnParallelLinearWithLoRA):
+    def forward_swiglu(self, x: torch.Tensor) -> Optional[torch.Tensor]:
+        """silu(gate) * up computed with the gate/up projection and its LoRA in one pass,
+        when the LoRA backend fuses it for this batch; None otherwise."""
+        if not self.lora_active:
+            return None
+        return self.lora_backend.forward_gate_up_swiglu(self, x)
+
     def __init__(
         self,
         base_layer: MergedColumnParallelLinear,
@@ -698,6 +705,13 @@ class InklingQKVRLinearWithLoRA(MergedColumnParallelLinearWithLoRA):
 
 
 class QKVParallelLinearWithLoRA(ColumnParallelLinearWithLoRA):
+    def forward_attention_inputs(self, x: torch.Tensor, spec):
+        """(q, gate) with q/k normalized and rotated and K/V written to the cache, when the
+        LoRA backend fuses the attention inputs for this batch; None otherwise."""
+        if not self.lora_active:
+            return None
+        return self.lora_backend.forward_attention_inputs(self, x, spec)
+
     def __init__(
         self,
         base_layer: QKVParallelLinear,
@@ -1270,7 +1284,18 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
                     dispatch_output, is_prefill=False, use_cuda_graph=False
                 )
             return self._base_run_moe_core(dispatch_output=dispatch_output)
+        # --lora-backend blackwell: fused BF16 expert GEMMs with the LoRA in-kernel
+        from sglang.srt.lora.backend.blackwell import experts as bw_experts
         from sglang.srt.lora.moe.runner import MoeLoraBatch
+
+        if bw_experts.enabled():
+            out = bw_experts.forward_bf16(dispatch_output, self, batch_info.token_slots)
+            if out is not None:
+                from sglang.srt.layers.moe.token_dispatcher.standard import (
+                    StandardCombineInput,
+                )
+
+                return StandardCombineInput(hidden_states=out)
 
         return self._moe_lora_runner.run(
             dispatch_output,
@@ -1306,6 +1331,7 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         # Use pre-computed quant info (doesn't change so not sure why we need to pass it in every time)
         quant_info = self._quant_info
 
+        fused = None
         # ===== TO BE REFACTORED ====
         if self._lora_runner_backend.is_experimental_sgl_trtllm():
             from sglang.srt.lora.trtllm_lora_temp.lora_layer import (
@@ -1328,11 +1354,51 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
             )
         # ===== END TO BE REFACTORED ====
         else:
-            combine_input = self._lora_runner.run(
-                dispatch_output, quant_info, lora_info=lora_info
-            )
+            # --lora-backend blackwell: fused BF16 expert GEMMs with the LoRA in-kernel
+            from sglang.srt.lora.backend.blackwell import experts as bw_experts
+
+            if bw_experts.enabled():
+                slots = lora_info.token_lora_mapping
+                if slots is None:
+                    # decode: one token per request, the request's adapter slot
+                    bi = getattr(self.lora_backend, "batch_info", None)
+                    T = dispatch_output.hidden_states.shape[0]
+                    if (
+                        bi is not None
+                        and not getattr(bi, "is_prefill", False)
+                        and getattr(bi, "bs", -1) == T
+                        and getattr(bi, "req_weight_indices", None) is not None
+                    ):
+                        slots = bi.req_weight_indices
+                if slots is not None:
+                    if self.base_layer.w13_weight.dtype == torch.float8_e4m3fn:
+                        # FP8 experts with 128x128 block scales (GLM-5.3 Flash)
+                        fused = bw_experts.forward_fp8b(dispatch_output, self, slots)
+                    else:
+                        fused = bw_experts.forward_bf16(dispatch_output, self, slots)
+
+            if fused is not None:
+                from sglang.srt.layers.moe.token_dispatcher.standard import (
+                    StandardCombineInput,
+                )
+
+                combine_input = StandardCombineInput(hidden_states=fused)
+            else:
+                combine_input = self._lora_runner.run(
+                    dispatch_output, quant_info, lora_info=lora_info
+                )
 
         final_hidden_states = base_layer.dispatcher.combine(combine_input=combine_input)
+
+        from sglang.srt.lora.backend.blackwell import experts as bw_experts
+
+        shared_block = bw_experts.SHARED_BLOCK[0]
+        if shared_block is not None and fused is None:
+            # GLM's MoE block handed us its shared expert but the fused path declined this batch
+            final_hidden_states = (
+                final_hidden_states
+                + shared_block._forward_shared_experts(hidden_states)
+            )
 
         return final_hidden_states
 

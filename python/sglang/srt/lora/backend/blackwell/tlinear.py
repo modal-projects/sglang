@@ -1,7 +1,6 @@
-"""T-tiled fused projection with multi-LoRA for decode: y[T, N] = x W^T + sum scale * B (A x).
+"""T-tiled fused BF16 projection with multi-LoRA for decode: y[T, N] = x W^T + sum scale * B (A x).
 
-One skeleton for a BF16 base (Qwen) and an MXFP8 base (DeepSeek), with per-CTA resources
-bounded as T grows (T <= 256):
+Per-CTA resources stay bounded as T grows (T <= 256):
 
   * Weights stream once per CTA; the MMA N is the whole (padded) token count n_mma.
   * LoRA-B runs as BF16 K-tiles appended to each M-tile's K sequence. Its N-side operand
@@ -30,6 +29,7 @@ from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
+from .plans import check_one_wave
 from .ptx import _asm, atomic_add_acq_rel, dsmem_load1, wait_count, warp_sum
 
 SMEM_LIMIT = 232448
@@ -78,20 +78,6 @@ def ld_shared_v4(addr):
         [addr.ir_value()],
         "ld.shared.v4.b32 {$0,$1,$2,$3},[$4];",
         "=r,=r,=r,=r,r,~{memory}",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=0,
-    )
-    return [cutlass.Int32(llvm.extractvalue(i32, rr, [j])) for j in range(4)]
-
-
-def ld_global_cg_v4(ptr):
-    i32 = ir.IntegerType.get_signless(32)
-    rr = llvm.inline_asm(
-        llvm.StructType.get_literal([i32] * 4),
-        [ptr.toint().ir_value()],
-        "ld.global.cg.v4.b32 {$0,$1,$2,$3},[$4];",
-        "=r,=r,=r,=r,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=0,
@@ -293,10 +279,6 @@ def bulk_push(dst_local, src, nbytes, bar_local, rank):
     )
 
 
-def named_barrier_n(bar_id, threads):
-    _asm(None, [], f"bar.sync {bar_id},{threads};", "~{memory}")
-
-
 def named_barrier_arrive(bar_id, threads):
     _asm(None, [], f"bar.arrive {bar_id},{threads};", "~{memory}")
 
@@ -339,7 +321,6 @@ class TLinear:
         a_splits=4,
         stages=None,
         n_slots=8,
-        early_trigger=True,
         pairing="none",
         epi="linear",
         eps=1e-6,
@@ -425,12 +406,10 @@ class TLinear:
             1, 8 // self.q
         )  # Z-build tasks with loads in flight (64 regs)
         self.a_ctas = self.n_tiles * self.a_mtiles * a_splits
-        self.a_real = self.a_ctas
         self.b_ctas = (
             (self.n_tiles * self.m_tiles * ksplit + self.C - 1) // self.C * self.C
         )
         self.grid = self.a_ctas + self.b_ctas
-        self.early_trigger = early_trigger
         self.w_tile = 128 * self.kb * 2  # one 128-row BF16 weight K-tile
         self.stage_bytes = self.nacc * self.w_tile + self.n_mma * self.row_b
         # zrow: per-token Z rows for the slices this CTA's LoRA tiles use
@@ -838,12 +817,12 @@ class TLinear:
                 z,
                 ready,
                 slots,
+                ranks,
                 active_mask,
             )
         else:
             self.b_role(
                 bid,
-                tidx,
                 warp,
                 et,
                 mma16,
@@ -889,9 +868,6 @@ class TLinear:
         if warp == 1:
             cute.arch.relinquish_tmem_alloc_permit()
             cute.arch.dealloc_tmem(acc_ptr, self.tmem_cols)
-        if cutlass.const_expr(not self.early_trigger):
-            if tidx == 0:
-                cute.arch.griddepcontrol_launch_dependents()
 
     @cute.jit
     def lora_tile_active(self, amask, u):
@@ -904,7 +880,6 @@ class TLinear:
     def b_role(
         self,
         bid,
-        tidx,
         warp,
         et,
         mma16,
@@ -1073,9 +1048,8 @@ class TLinear:
                             u, s, full, zfree, tma_bm, tAgBM0, tAgBM1, tAsBM
                         )
                         rc = rc + 1
-            if cutlass.const_expr(self.early_trigger):
-                with cute.arch.elect_one():
-                    cute.arch.griddepcontrol_launch_dependents()
+            with cute.arch.elect_one():
+                cute.arch.griddepcontrol_launch_dependents()
         elif valid & (warp == 1):
             self.mma_warp(
                 mma16,
@@ -1087,7 +1061,6 @@ class TLinear:
                 acc_full,
                 tAcc16,
                 tAcc16b,
-                j0,
                 nj_base,
                 first_lora,
                 end_lora,
@@ -1158,7 +1131,7 @@ class TLinear:
                         lrc = lrc + 1
         if cutlass.const_expr(self.epi == "qkv"):
             if valid & (warp < 4):
-                named_barrier_n(7, 256)  # qconst written by warpgroup 1
+                named_barrier(7, 256)  # qconst written by warpgroup 1
         if valid:
             wg = warp // 4
             cute.arch.mbarrier_wait(acc_full, 0)
@@ -1282,7 +1255,6 @@ class TLinear:
         acc_full,
         tAcc16,
         tAcc16b,
-        j0,
         nj_base,
         first_lora,
         end_lora,
@@ -1423,6 +1395,7 @@ class TLinear:
         z,
         ready,
         slots,
+        ranks,
         active_mask,
     ):
         S = self.stages
@@ -1440,11 +1413,12 @@ class TLinear:
         amask = active_mask[0]
         if (amask & a_smask) == 0:
             if warp == 0:
-                if cutlass.const_expr(self.early_trigger):
-                    cute.arch.griddepcontrol_wait()
-                    with cute.arch.elect_one():
-                        cute.arch.griddepcontrol_launch_dependents()
+                cute.arch.griddepcontrol_wait()
+                with cute.arch.elect_one():
+                    cute.arch.griddepcontrol_launch_dependents()
             elif warp >= 4:
+                # Wait for any prior PDL-overlapped launch sharing `ready` before posting.
+                cute.arch.griddepcontrol_wait()
                 if (amask != 0) & (et == 0):
                     atomic_add_acq_rel(ready.iterator, cutlass.Int32(1))
         else:
@@ -1517,9 +1491,8 @@ class TLinear:
                         tBsXB[(None, s)],
                         tma_bar_ptr=full + s,
                     )
-                if cutlass.const_expr(self.early_trigger):
-                    with cute.arch.elect_one():
-                        cute.arch.griddepcontrol_launch_dependents()
+                with cute.arch.elect_one():
+                    cute.arch.griddepcontrol_launch_dependents()
             elif warp == 1:
                 tCrA = mma16.make_fragment_A(sA16)
                 tCrB = mma16.make_fragment_B(sB16)
@@ -1541,9 +1514,10 @@ class TLinear:
                     tcgen05.commit(acc_full)
             groups, tasks, per_thread = self.a_tasks()
             sv = cute.make_rmem_tensor(cute.make_layout(per_thread), cutlass.Int32)
+            rk = cute.make_rmem_tensor(cute.make_layout(per_thread), cutlass.Int32)
             if warp >= 4:
                 cute.arch.griddepcontrol_wait()  # slots may come from the previous grid
-                self.a_slots(slots, rank, t_off, t_len, et, sv)
+                self.a_slots(slots, ranks, rank, t_off, t_len, et, sv, rk)
                 # all MMAs done => the ring is drained: park the FP32 partial there
                 cute.arch.mbarrier_wait(acc_full, 0)
                 for c in cutlass.range(self.n_chunks, unroll=1):
@@ -1559,7 +1533,7 @@ class TLinear:
             elif warp >= 4:
                 named_barrier(1, 128)
             if warp >= 4:
-                self.a_reduce(red, z, sv, a_m, qi, rank, t_off, et)
+                self.a_reduce(red, z, sv, rk, a_m, qi, rank, t_off, et)
                 named_barrier(
                     1, 128
                 )  # all compact-row stores of this CTA precede the release
@@ -1577,26 +1551,30 @@ class TLinear:
         return groups, per_rank * groups, (per_rank * groups + 127) // 128
 
     @cute.jit
-    def a_slots(self, slots, rank, t_off, t_len, et, sv):
-        """Slot of each of this thread's reduction tasks (-1: nothing to write), read before
-        the cluster barrier so the reduction does not wait on it."""
+    def a_slots(self, slots, ranks, rank, t_off, t_len, et, sv, rk):
+        """Slot and rank of each reduction task (-1: idle), loaded before the cluster barrier."""
         groups, tasks, per_thread = self.a_tasks()
         for i in cutlass.range_constexpr(per_thread):
             task = et + i * 128
             t = rank + self.C * (task // groups)
             v = cutlass.Int32(-1)
+            r_v = cutlass.Int32(0)
             if (task < tasks) & (t < t_len):
                 v = slots[t_off + t]
                 if (v < 0) | (v >= self.n_slots):
                     v = cutlass.Int32(-1)
+                else:
+                    r_v = ranks[v]
+                    if r_v <= 0:
+                        v = cutlass.Int32(-1)
             sv[i] = v
+            rk[i] = r_v
 
     @cute.jit
-    def a_reduce(self, red, z, sv, a_m, qi, rank, t_off, et):
-        """Rank `rank` handles tokens t = rank, rank + C, ...: for each 4-row group of the
-        token's own slot rows (slot*SW .. +SW, SW = slices*32) that lies in this 128-row block,
-        sum the C parked partials (ranks in order) and store them to z[qi, t_off + t, 4g : +4].
-        Every task's DSMEM loads are issued before any sum (clamped address when idle)."""
+    def a_reduce(self, red, z, sv, rk, a_m, qi, rank, t_off, et):
+        """Rank `rank` handles tokens t = rank, rank + C, ...: reduce C parked partials over
+        DSMEM and store each active token's compact z[qi, t_off + t, slice*32 + r]. Supports
+        packed multi-slice A_buffer layouts (slice s at s * rank) for any 0 < rank <= 32."""
         C = self.C
         SW = self.slices * 32
         groups, tasks, per_thread = self.a_tasks()
@@ -1608,8 +1586,22 @@ class TLinear:
         for i in cutlass.range_constexpr(per_thread):
             task = et + i * 128
             t = rank + C * (task // groups)
-            row = sv[i] * SW + task % groups * 4 - a_m * 128
-            ok = (sv[i] >= 0) & (row >= 0) & (row < 128)
+            g = task % groups
+            if cutlass.const_expr(self.slices == 1):
+                row = sv[i] * SW + g * 4 - a_m * 128
+                ok = (sv[i] >= 0) & (row >= 0) & (row < 128)
+            else:
+                sid = g // 8
+                r0 = (g % 8) * 4
+                r_i = rk[i]
+                row = sv[i] * SW + sid * r_i + r0 - a_m * 128
+                ok = (
+                    (sv[i] >= 0)
+                    & ((r_i & 3) == 0)
+                    & (r0 < r_i)
+                    & (row >= 0)
+                    & (row < 128)
+                )
             live[i] = cutlass.Int32(0)
             addr = red_base
             if ok:
@@ -1625,9 +1617,10 @@ class TLinear:
                     for e in cutlass.range_constexpr(4):
                         parts[i, p, e] = v4[e]
         for i in cutlass.range_constexpr(per_thread):
+            task = et + i * 128
+            t = rank + C * (task // groups)
+            g = task % groups
             if live[i] != 0:
-                task = et + i * 128
-                t = rank + C * (task // groups)
                 acc = cute.make_rmem_tensor(cute.make_layout(4), cutlass.Float32)
                 for e in cutlass.range_constexpr(4):
                     v = parts[i, 0, e]
@@ -1635,10 +1628,27 @@ class TLinear:
                         v = v + parts[i, p, e]
                     acc[e] = v
                 st_global_v4f(
-                    z.iterator
-                    + cute.crd2idx((qi, t_off + t, task % groups * 4), z.layout),
+                    z.iterator + cute.crd2idx((qi, t_off + t, g * 4), z.layout),
                     [acc[0], acc[1], acc[2], acc[3]],
                 )
+            elif cutlass.const_expr(self.slices > 1):
+                # Fallback for unaligned multi-slice ranks (rank % 4 != 0).
+                r_i = rk[i]
+                if (sv[i] >= 0) & ((r_i & 3) != 0):
+                    sid = g // 8
+                    r0 = (g % 8) * 4
+                    base_r = sv[i] * SW + sid * r_i + r0 - a_m * 128
+                    for e in cutlass.range_constexpr(4):
+                        re = base_r + e
+                        if (r0 + e < r_i) & (re >= 0) & (re < 128):
+                            if cutlass.const_expr(C == 1):
+                                val = red[re, t, 0]
+                            else:
+                                val = cutlass.Float32(0.0)
+                                ptr_e = red.iterator + (t * 128 + re)
+                                for p in cutlass.range_constexpr(C):
+                                    val = val + dsmem_load1(ptr_e, cutlass.Int32(p))
+                            z[qi, t_off + t, g * 4 + e] = val
 
     # ---------------------------------------------------------------- LoRA-B input
     @cute.jit
@@ -1665,7 +1675,7 @@ class TLinear:
     def wait_ready(self, ready, epoch, bid, et):
         if et == 0:
             want = epoch[bid] + 1
-            wait_count(ready.iterator, want * self.a_real)
+            wait_count(ready.iterator, want * self.a_ctas)
             epoch[bid] = want
 
     @cute.jit
@@ -1683,16 +1693,7 @@ class TLinear:
                 if rq + 2 * j + h < rk:
                     pv = v * sc
                 pair.append(pv)
-            words.append(
-                cutlass.Int32(
-                    _asm(
-                        ir.IntegerType.get_signless(32),
-                        [pair[1].ir_value(), pair[0].ir_value()],
-                        "cvt.rn.bf16x2.f32 $0,$1,$2;",
-                        "=r,f,f",
-                    )
-                )
-            )
+            words.append(pack_bf16x2(pair[0], pair[1]))
         return words
 
     @cute.jit
@@ -2375,14 +2376,10 @@ def plan_bf16_v1(
     qkv=None,
     max_cluster=None,
 ):
-    """Gen 1 BF16 TLinear planner:
-    1. Small-K (K <= 512, e.g. shared_expert down): S1_C1_A2 avoids cluster barrier overhead.
-    2. Large-T (T > 128) with weights <= 100 MB (fits B300 192 MB L2): tile_t=128 (n_tiles=2)
-       keeps kb=64, doubles base CTAs, and unlocks S2..S4 split-K with in-kernel a_ctas.
-    3. Match cluster size C == ksplit (no idle padding CTAs) and prefer A >= 4 when it fits.
+    """BF16 TLinear one-wave launch planner.
+
     Returns (ksplit, a_splits, cluster, tile_t).
     """
-    from .plans import check_one_wave
 
     def _try(ks, a_sp, C, tt):
         if max_cluster is not None and C > max_cluster:

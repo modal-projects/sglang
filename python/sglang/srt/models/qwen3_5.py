@@ -1667,17 +1667,20 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
                 attn_output = self.attn(
                     q, None, None, forward_batch, save_kv_cache=False
                 )
-                if gate is not None:
-                    attn_output = fused_sigmoid_mul(attn_output, gate, inplace=True)
-                output, _ = self.o_proj(attn_output)
-                return output
-        q, k, v, gate = self._prepare_qkv_gate(
-            positions=positions,
-            hidden_states=hidden_states,
-            forward_batch=forward_batch,
-        )
-
-        attn_output = self.attn(q, k, v, forward_batch)
+            else:
+                q, k, v, gate = self._prepare_qkv_gate(
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    forward_batch=forward_batch,
+                )
+                attn_output = self.attn(q, k, v, forward_batch)
+        else:
+            q, k, v, gate = self._prepare_qkv_gate(
+                positions=positions,
+                hidden_states=hidden_states,
+                forward_batch=forward_batch,
+            )
+            attn_output = self.attn(q, k, v, forward_batch)
 
         if self.attn_output_gate:
             if _fp8_tuple_input(self.o_proj, attn_output.shape[0]):

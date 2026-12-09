@@ -1,5 +1,7 @@
 """Launch planning for Blackwell BF16 fused multi-LoRA kernels."""
 
+import torch
+
 SM_SMEM = 233472  # 228 KB per SM, of which each resident CTA also reserves 1 KB
 
 _CLUSTER_CAP = {}
@@ -16,7 +18,7 @@ def max_active_clusters(cluster, smem, threads=256):
     cu = None
     nvrtc = None
     try:
-        import torch
+        # Optional CUDA driver/NVRTC bindings may be absent on CPU-only test hosts.
         from cuda.bindings import driver as cu
         from cuda.bindings import nvrtc
 

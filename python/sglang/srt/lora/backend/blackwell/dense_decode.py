@@ -14,36 +14,45 @@ Decode dispatch (1 <= T <= 256, max rank 32, <= 8 adapter slots):
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 import os
+import weakref
 
 import torch
+from sglang.srt.lora.backend.blackwell.small_m_bf16 import (
+    MidHighTCLoRARunner,
+    SmallMLoRARunner,
+)
 from sglang.srt.lora.dense.plan import DenseLoraKind
 from sglang.srt.lora.utils import Phase
-from sglang.srt.runtime_context import get_exec
+from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+from sglang.srt.runtime_context import get_exec, get_lora
 
 logger = logging.getLogger(__name__)
 
-MAX_TOKENS = int(os.environ.get("SGLANG_BLACKWELL_LORA_MAX_TOKENS", "256"))
+MAX_TOKENS = min(256, int(os.environ.get("SGLANG_BLACKWELL_LORA_MAX_TOKENS", "256")))
 RANK = 32
-SMALL_M_MAX = int(os.environ.get("SGLANG_BLACKWELL_SMALL_M_MAX", "8"))
-SMALL_M_B_BYTES_MAX = int(
-    os.environ.get("SGLANG_BLACKWELL_SMALL_M_B_BYTES", str(6 * 1024 * 1024))
-)
+SMALL_M_MAX = 8
+SMALL_M_B_BYTES_MAX = 6 * 1024 * 1024
+SHARED_EXPERT_RESERVED_SMS = 20
 
 
 def enabled(device: torch.device | None = None) -> bool:
     if os.environ.get("SGLANG_BLACKWELL_BF16_LORA", "1") == "0":
         return False
-    if not torch.cuda.is_available():
+    if not torch.cuda.is_available() or importlib.util.find_spec("cutlass") is None:
         return False
     dev = device if device is not None and device.type == "cuda" else None
     if torch.cuda.get_device_capability(dev)[0] != 10:
         return False
     try:
-        from sglang.srt.runtime_context import get_lora
-
         if get_lora().enable_lora_overlap_loading:
+            return False
+    except Exception:
+        pass
+    try:
+        if getattr(get_exec(), "enable_two_batch_overlap", False):
             return False
     except Exception:
         pass
@@ -57,15 +66,18 @@ def _rl_on_policy_active() -> bool:
         return False
 
 
+class _MirrorEntry:
+    def __init__(self, src: torch.Tensor, mirror: torch.Tensor):
+        self.src = src
+        self.mirror = mirror
+
+
 class BlackwellBf16DenseDecode:
     """SM100/SM103 BF16 dense decode plan helper owned by TritonV2LoRABackend."""
 
-    def __init__(self, backend):
-        from sglang.srt.lora.backend.blackwell.small_m_bf16 import (
-            MidHighTCLoRARunner,
-            SmallMLoRARunner,
-        )
+    SHARED_EXPERT_RESERVED_SMS = SHARED_EXPERT_RESERVED_SMS
 
+    def __init__(self, backend):
         self._backend = backend
         device = backend.device
         n_slots = backend.max_loras_per_batch
@@ -73,9 +85,8 @@ class BlackwellBf16DenseDecode:
         self.max_loras_per_batch = n_slots
 
         self._kernels = {}
-        self._mirrored = []
+        self._mirrored: weakref.WeakSet = weakref.WeakSet()
         self._weights_version = None
-        self._all_dense_ranks_32 = True
         self._tlinear_max_grid: int | None = None
 
         self._pin_ring = None
@@ -119,7 +130,6 @@ class BlackwellBf16DenseDecode:
 
     def reset_batch_state(self) -> None:
         self._tc_valid = False
-        self._all_dense_ranks_32 = True
 
     def fill_decode_batch(self, batch, weight_indices, lora_ranks, scalings) -> None:
         """Zero-alloc 4-slot pinned H2D ring for decode CUDA graphs (avoids cudaHostAlloc)."""
@@ -205,7 +215,6 @@ class BlackwellBf16DenseDecode:
         self, weight_indices, lora_ranks, *, use_prefill_cuda_graph: bool
     ) -> None:
         self._tc_valid = False
-        self._all_dense_ranks_32 = all(int(r) in (0, RANK) for r in lora_ranks)
         batch = self._backend.batch_info
         if (
             batch is not None
@@ -220,24 +229,28 @@ class BlackwellBf16DenseDecode:
         if version == self._weights_version:
             return
         self._weights_version = version
+        # Lazy import: mega_bf16 pulls in cutlass which may be absent in CPU tests.
         from sglang.srt.lora.backend.blackwell import mega_bf16
 
         mega_bf16.refresh_mirrors(version)
-        for layer in self._mirrored:
-            b = layer.lora_b
-            layer._blackwell_b_mirror.copy_(b.permute(1, 0, 2).reshape(b.shape[1], -1))
+        for entry in list(self._mirrored):
+            b, m = entry.src, entry.mirror
+            if b.shape[1] != m.shape[0]:
+                continue
+            src = b.permute(1, 0, 2).reshape(b.shape[1], -1)
+            if src.shape == m.shape:
+                m.copy_(src)
 
     def _b_mirror(self, layer, lora_b):
-        m = getattr(layer, "_blackwell_b_mirror", None)
-        if m is None or getattr(layer, "_blackwell_b_src", None) is not lora_b:
+        entry = getattr(layer, "_blackwell_b_entry", None)
+        if entry is None or entry.src is not lora_b:
             if torch.cuda.is_current_stream_capturing():
                 return None
             m = lora_b.permute(1, 0, 2).reshape(lora_b.shape[1], -1).contiguous()
-            layer._blackwell_b_mirror = m
-            layer._blackwell_b_src = lora_b
-            if layer not in self._mirrored:
-                self._mirrored.append(layer)
-        return m
+            entry = _MirrorEntry(lora_b, m)
+            layer._blackwell_b_entry = entry
+            self._mirrored.add(entry)
+        return entry.mirror
 
     def _decode_tokens(self, x) -> int | None:
         batch = self._backend.batch_info
@@ -333,12 +346,39 @@ class BlackwellBf16DenseDecode:
             silu_mul=silu_mul,
         )
 
+    def _maybe_midhigh_tc(
+        self,
+        x,
+        base_fn,
+        lora_a,
+        lora_b,
+        T: int,
+        N: int,
+        K: int,
+        rows: tuple[int, ...],
+        *,
+        silu_mul: bool,
+        force: bool,
+    ):
+        if base_fn is None or not lora_a.is_contiguous() or not lora_b.is_contiguous():
+            return None
+        ok = (
+            self._can_midhigh_tc(T, N, rows, silu_mul=silu_mul)
+            if force
+            else self._use_midhigh_tc(T, N, K, rows, silu_mul=silu_mul)
+        )
+        if not ok:
+            return None
+        return self._run_midhigh_tc(x, base_fn, lora_a, lora_b, rows, silu_mul=silu_mul)
+
     def _fused_lm_head(self, x, base_fn, lora_a, lora_b, offsets):
         T = self._decode_tokens(x)
         if T is None or base_fn is None:
             return None
         if (
-            lora_b.shape[-1] != RANK
+            lora_a.dtype != torch.bfloat16
+            or lora_b.dtype != torch.bfloat16
+            or lora_b.shape[-1] != RANK
             or lora_a.shape[0] > 8
             or lora_a.shape[1] != RANK
             or not lora_a.is_contiguous()
@@ -363,10 +403,15 @@ class BlackwellBf16DenseDecode:
         if T is None:
             return None
         base = layer.base_layer
-        w = base.weight
-        if getattr(base, "bias", None) is not None or w.dtype != torch.bfloat16:
-            return None
-        if not w.is_contiguous():
+        w = getattr(base, "weight", None)
+        if (
+            w is None
+            or getattr(base, "bias", None) is not None
+            or w.dtype != torch.bfloat16
+            or not w.is_contiguous()
+            or lora_a.dtype != torch.bfloat16
+            or lora_b.dtype != torch.bfloat16
+        ):
             return None
         N, K = w.shape
         if lora_b.shape[-1] != RANK or lora_a.shape[0] > 8 or lora_a.shape[1] % RANK:
@@ -386,23 +431,14 @@ class BlackwellBf16DenseDecode:
             return self._run_small_m(
                 x, base_fn, lora_a, lora_b, rows, T, silu_mul=False
             )
-        if (
-            self._tlinear_max_grid is None
-            and base_fn is not None
-            and self._use_midhigh_tc(T, N, K, rows)
-            and lora_a.is_contiguous()
-            and lora_b.is_contiguous()
-        ):
-            return self._run_midhigh_tc(
-                x, base_fn, lora_a, lora_b, rows, silu_mul=False
+        if self._tlinear_max_grid is None:
+            out = self._maybe_midhigh_tc(
+                x, base_fn, lora_a, lora_b, T, N, K, rows, silu_mul=False, force=False
             )
+            if out is not None:
+                return out
         kern = None
-        if (
-            (slices == 1 or self._all_dense_ranks_32)
-            and not any(r % 128 for r in rows[:-1])
-            and N % 128 == 0
-            and K % 128 == 0
-        ):
+        if not any(r % 128 for r in rows[:-1]) and N % 128 == 0 and K % 128 == 0:
             kern = self._kernel(
                 N,
                 K,
@@ -412,26 +448,19 @@ class BlackwellBf16DenseDecode:
                 max_sms=self._tlinear_max_grid,
                 max_cluster=1 if self._tlinear_max_grid is not None else None,
             )
-            if kern is not None and (
-                not kern.compiled and torch.cuda.is_current_stream_capturing()
-            ):
-                kern = None
-            if (
-                kern is not None
-                and self._tlinear_max_grid is not None
-                and (kern.op.C != 1 or kern.op.grid > self._tlinear_max_grid)
-            ):
-                kern = None
         if kern is None:
-            if (
-                self._tlinear_max_grid is not None
-                and base_fn is not None
-                and self._can_midhigh_tc(T, N, rows)
-                and lora_a.is_contiguous()
-                and lora_b.is_contiguous()
-            ):
-                return self._run_midhigh_tc(
-                    x, base_fn, lora_a, lora_b, rows, silu_mul=False
+            if self._tlinear_max_grid is not None:
+                return self._maybe_midhigh_tc(
+                    x,
+                    base_fn,
+                    lora_a,
+                    lora_b,
+                    T,
+                    N,
+                    K,
+                    rows,
+                    silu_mul=False,
+                    force=True,
                 )
             return None
         mirror = self._b_mirror(layer, lora_b)
@@ -476,6 +505,7 @@ class BlackwellBf16DenseDecode:
         max_sms=None,
         max_cluster=None,
     ):
+        # Lazy imports: cutlass/CuTe DSL is only required when compiling/running TLinear.
         from sglang.srt.lora.backend.blackwell import plans, tlinear
         from sglang.srt.lora.backend.blackwell.runner import FusedProjection
 
@@ -494,74 +524,90 @@ class BlackwellBf16DenseDecode:
             max_cluster,
         )
         if key in self._kernels:
-            return self._kernels[key]
-        dev_sms = torch.cuda.get_device_properties(self.device).multi_processor_count
-        sms = min(dev_sms, max_sms) if max_sms is not None else dev_sms
-        slices = len(rows)
-        if pairings is None:
-            pairings = ["none"]
-            if slices == 2 and rows[0] * 2 == N:
-                pairings = ["halves", "none"]
-            elif N % 256 == 0 and all(r % 256 == 0 for r in rows[:-1]):
-                pairings = ["none", "adjacent"]
-        op = None
-        for pairing in pairings:
-            try:
-                ks, a_splits, cluster, tile_t = tlinear.plan_bf16_v1(
-                    N,
-                    K,
-                    rows,
-                    n_slots,
-                    sms,
-                    T_run,
-                    pairing,
-                    epi,
-                    qkv=qkv,
-                    max_cluster=max_cluster,
+            kern = self._kernels[key]
+        else:
+            dev_sms = torch.cuda.get_device_properties(
+                self.device
+            ).multi_processor_count
+            sms = min(dev_sms, max_sms) if max_sms is not None else dev_sms
+            slices = len(rows)
+            if pairings is None:
+                pairings = ["none"]
+                if slices == 2 and rows[0] * 2 == N:
+                    pairings = ["halves", "none"]
+                elif N % 256 == 0 and all(r % 256 == 0 for r in rows[:-1]):
+                    pairings = ["none", "adjacent"]
+            op = None
+            for pairing in pairings:
+                try:
+                    ks, a_splits, cluster, tile_t = tlinear.plan_bf16_v1(
+                        N,
+                        K,
+                        rows,
+                        n_slots,
+                        sms,
+                        T_run,
+                        pairing,
+                        epi,
+                        qkv=qkv,
+                        max_cluster=max_cluster,
+                    )
+                    cand = tlinear.TLinear(
+                        N,
+                        K,
+                        T_run,
+                        rows,
+                        ks,
+                        a_splits,
+                        None,
+                        n_slots,
+                        pairing=pairing,
+                        cluster=cluster,
+                        epi=epi,
+                        qkv=qkv,
+                        eps=eps,
+                        tile_t=tile_t,
+                    )
+                    plans.check_one_wave(
+                        "blackwell LoRA",
+                        cand.grid,
+                        cand.storage_bytes(),
+                        sms,
+                        tmem_cols=cand.tmem_cols,
+                        cluster=cand.C,
+                    )
+                    op = cand
+                    break
+                except (ValueError, AssertionError):
+                    continue
+            kern = FusedProjection(op, self.device) if op is not None else None
+            self._kernels[key] = kern
+            if op is not None:
+                logger.info(
+                    "blackwell LoRA: %s N=%d K=%d T=%d -> %r", epi, N, K, T_run, op
                 )
-                cand = tlinear.TLinear(
-                    N,
-                    K,
-                    T_run,
-                    rows,
-                    ks,
-                    a_splits,
-                    None,
-                    n_slots,
-                    pairing=pairing,
-                    cluster=cluster,
-                    epi=epi,
-                    qkv=qkv,
-                    eps=eps,
-                    tile_t=tile_t,
-                )
-                plans.check_one_wave(
-                    "blackwell LoRA",
-                    cand.grid,
-                    cand.storage_bytes(),
-                    sms,
-                    tmem_cols=cand.tmem_cols,
-                    cluster=cand.C,
-                )
-                op = cand
-                break
-            except (ValueError, AssertionError):
-                continue
-        kern = FusedProjection(op, self.device) if op is not None else None
-        self._kernels[key] = kern
-        if op is not None:
-            logger.info("blackwell LoRA: %s N=%d K=%d T=%d -> %r", epi, N, K, T_run, op)
+        if kern is None or (
+            not kern.compiled and torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        if max_sms is not None and (kern.op.C != 1 or kern.op.grid > max_sms):
+            return None
         return kern
 
     def _bf16_lora(self, layer, slices: int):
         base = layer.base_layer
-        w = base.weight
+        w = getattr(base, "weight", None)
         a, b = layer.lora_a, layer.lora_b
-        if getattr(base, "bias", None) is not None or w.dtype != torch.bfloat16:
+        if (
+            w is None
+            or getattr(base, "bias", None) is not None
+            or w.dtype != torch.bfloat16
+            or not w.is_contiguous()
+            or a.dtype != torch.bfloat16
+            or b.dtype != torch.bfloat16
+        ):
             return None
-        if not w.is_contiguous() or b.shape[-1] != RANK or a.shape[0] > 8:
-            return None
-        if a.shape[1] != slices * RANK:
+        if b.shape[-1] != RANK or a.shape[0] > 8 or a.shape[1] != slices * RANK:
             return None
         N, K = w.shape
         rows = tuple(int(o) for o in layer.lora_offsets[1:])
@@ -585,85 +631,68 @@ class BlackwellBf16DenseDecode:
         if rows[0] * 2 != N:
             return None
         base_layer = layer.base_layer
+        x_c = x.contiguous()
+        base_fn = (
+            (lambda: base_layer.quant_method.apply(base_layer, x_c, None))
+            if hasattr(base_layer, "quant_method")
+            else None
+        )
         if (
-            1 <= T <= SMALL_M_MAX
+            base_fn is not None
+            and 1 <= T <= SMALL_M_MAX
             and T * N * 64 <= SMALL_M_B_BYTES_MAX
             and layer.lora_a.is_contiguous()
             and layer.lora_b.is_contiguous()
-            and hasattr(base_layer, "quant_method")
         ):
-            x_c = x.contiguous()
             return self._run_small_m(
+                x_c, base_fn, layer.lora_a, layer.lora_b, rows, T, silu_mul=True
+            )
+        if self._tlinear_max_grid is None:
+            out = self._maybe_midhigh_tc(
                 x_c,
-                lambda: base_layer.quant_method.apply(base_layer, x_c, None),
+                base_fn,
                 layer.lora_a,
                 layer.lora_b,
-                rows,
                 T,
-                silu_mul=True,
-            )
-        if (
-            self._tlinear_max_grid is None
-            and self._use_midhigh_tc(T, N, K, rows, silu_mul=True)
-            and layer.lora_a.is_contiguous()
-            and layer.lora_b.is_contiguous()
-            and hasattr(base_layer, "quant_method")
-        ):
-            x_c = x.contiguous()
-            return self._run_midhigh_tc(
-                x_c,
-                lambda: base_layer.quant_method.apply(base_layer, x_c, None),
-                layer.lora_a,
-                layer.lora_b,
-                rows,
-                silu_mul=True,
-            )
-        kern = None
-        if self._all_dense_ranks_32:
-            kern = self._kernel(
                 N,
                 K,
-                T,
                 rows,
-                layer.lora_a.shape[0],
-                epi="silu_mul",
-                pairings=["halves"],
-                max_sms=self._tlinear_max_grid,
-                max_cluster=1 if self._tlinear_max_grid is not None else None,
+                silu_mul=True,
+                force=False,
             )
-            if kern is not None and (
-                not kern.compiled and torch.cuda.is_current_stream_capturing()
-            ):
-                kern = None
-            if (
-                kern is not None
-                and self._tlinear_max_grid is not None
-                and (kern.op.C != 1 or kern.op.grid > self._tlinear_max_grid)
-            ):
-                kern = None
+            if out is not None:
+                return out
+        kern = self._kernel(
+            N,
+            K,
+            T,
+            rows,
+            layer.lora_a.shape[0],
+            epi="silu_mul",
+            pairings=["halves"],
+            max_sms=self._tlinear_max_grid,
+            max_cluster=1 if self._tlinear_max_grid is not None else None,
+        )
         if kern is None:
-            if (
-                self._tlinear_max_grid is not None
-                and self._can_midhigh_tc(T, N, rows, silu_mul=True)
-                and layer.lora_a.is_contiguous()
-                and layer.lora_b.is_contiguous()
-                and hasattr(base_layer, "quant_method")
-            ):
-                x_c = x.contiguous()
-                return self._run_midhigh_tc(
+            if self._tlinear_max_grid is not None:
+                return self._maybe_midhigh_tc(
                     x_c,
-                    lambda: base_layer.quant_method.apply(base_layer, x_c, None),
+                    base_fn,
                     layer.lora_a,
                     layer.lora_b,
+                    T,
+                    N,
+                    K,
                     rows,
                     silu_mul=True,
+                    force=True,
                 )
             return None
         mirror = self._b_mirror(layer, layer.lora_b)
         if mirror is None:
             return None
         batch = self._backend.batch_info
-        x_p = self._pad(x.contiguous(), T, layer)
+        x_p = self._pad(x_c, T, layer)
         y = torch.empty(x_p.shape[0], N // 2, device=x.device, dtype=torch.bfloat16)
         kern(
             w,
@@ -680,12 +709,7 @@ class BlackwellBf16DenseDecode:
 
     def forward_attention_inputs(self, layer, x: torch.Tensor, spec):
         T = self._decode_tokens(x)
-        if (
-            T is None
-            or self._tlinear_max_grid is not None
-            or not self._all_dense_ranks_32
-            or _rl_on_policy_active()
-        ):
+        if T is None or self._tlinear_max_grid is not None or _rl_on_policy_active():
             return None
         got = self._bf16_lora(layer, 3)
         if got is None:
@@ -717,8 +741,6 @@ class BlackwellBf16DenseDecode:
             return None
         pool = getattr(spec.forward_batch, "token_to_kv_pool", None)
         if pool is None:
-            from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
-
             pool = get_token_to_kv_pool()
         pool_cls = type(pool).__name__
         if pool_cls == "HybridLinearKVPool":
@@ -755,9 +777,7 @@ class BlackwellBf16DenseDecode:
             qkv=geo,
             eps=float(eps),
         )
-        if kern is None or (
-            not kern.compiled and torch.cuda.is_current_stream_capturing()
-        ):
+        if kern is None:
             return None
         mirror = self._b_mirror(layer, layer.lora_b)
         if mirror is None:
@@ -828,7 +848,11 @@ class BlackwellBf16DenseDecode:
             w = norm.weight.float()
             if type(norm).__name__ == "GemmaRMSNorm":
                 w = w + 1.0
-            norm._blackwell_gamma = w.contiguous()
+            buf = getattr(norm, "_blackwell_gamma", None)
+            if buf is not None and buf.shape == w.shape and buf.device == w.device:
+                buf.copy_(w)
+            else:
+                norm._blackwell_gamma = w.contiguous()
             norm._blackwell_gamma_key = key
         return norm._blackwell_gamma
 
@@ -837,7 +861,12 @@ class BlackwellBf16DenseDecode:
         cs_src = rope.cos_sin_cache
         key = (cs_src.data_ptr(), cs_src._version)
         if getattr(rope, "_blackwell_cs_key", None) != key:
-            rope._blackwell_cs = cs_src.float().contiguous()
+            cs = cs_src.float()
+            buf = getattr(rope, "_blackwell_cs", None)
+            if buf is not None and buf.shape == cs.shape and buf.device == cs.device:
+                buf.copy_(cs)
+            else:
+                rope._blackwell_cs = cs.contiguous()
             rope._blackwell_cs_key = key
         return rope._blackwell_cs
 

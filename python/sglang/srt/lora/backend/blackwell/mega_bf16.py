@@ -12,6 +12,7 @@ import os
 import time
 import weakref
 
+import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.utils as utils
@@ -20,12 +21,15 @@ import torch
 import triton
 import triton.language as tl
 from cutlass._mlir import ir
-from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
+from cutlass.cute.runtime import from_dlpack
 
+from . import plans
+from .dense_decode import SHARED_EXPERT_RESERVED_SMS
 from .ptx import _asm, atomic_add_acq_rel, atomic_add_relaxed, wait_count
 from .tlinear import (
     fence_proxy_async,
+    ld_shared_v4,
     load_cg4,
     named_barrier,
     pack_bf16x2,
@@ -37,9 +41,10 @@ logger = logging.getLogger(__name__)
 
 SMEM_LIMIT = 232448
 QD = 8
-MAX_TOKENS = int(os.environ.get("SGLANG_BLACKWELL_MOE_LORA_MAX_TOKENS", "256"))
+MAX_TOKENS = min(
+    256, int(os.environ.get("SGLANG_BLACKWELL_MOE_LORA_MAX_TOKENS", "256"))
+)
 BF16_GRID = int(os.environ.get("SGLANG_BLACKWELL_BF16_MOE_GRID", "128"))
-SHARED_EXPERT_RESERVED_SMS = 20
 _HAS_TRITON_PDL = hasattr(getattr(tl, "extra", None), "cuda") and hasattr(
     tl.extra.cuda, "gdc_wait"
 )
@@ -60,9 +65,11 @@ def enabled() -> bool:
     if os.environ.get("SGLANG_BLACKWELL_MOE_LORA", "1") == "0":
         return False
     try:
-        from sglang.srt.runtime_context import get_lora
+        from sglang.srt.runtime_context import get_exec, get_lora
 
         if get_lora().enable_lora_overlap_loading:
+            return False
+        if getattr(get_exec(), "enable_two_batch_overlap", False):
             return False
     except Exception:
         pass
@@ -96,21 +103,6 @@ def cp_async_arrive_noinc(mbar):
         "cp.async.mbarrier.arrive.noinc.shared::cta.b64 [$0];",
         "r,~{memory}",
     )
-
-
-def ld_shared_v4_i32(addr):
-    """128-bit shared load (4x Int32 / 8x BF16, 16-byte aligned)."""
-    i32 = ir.IntegerType.get_signless(32)
-    rr = llvm.inline_asm(
-        llvm.StructType.get_literal([i32] * 4),
-        [addr.ir_value()],
-        "ld.shared.v4.b32 {$0,$1,$2,$3},[$4];",
-        "=r,=r,=r,=r,r,~{memory}",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=0,
-    )
-    return [cutlass.Int32(llvm.extractvalue(i32, rr, [j])) for j in range(4)]
 
 
 @triton.jit(do_not_specialize=["n_routes"])
@@ -266,7 +258,7 @@ class PrepBF16:
 
     def __init__(self, tokens, top_k, n_local, H, I, n_slots, rank, device, nt=16):
         self.T, self.K, self.E = tokens, top_k, n_local
-        self.H, self.I, self.R, self.n_slots = H, I, rank, n_slots
+        self.H, self.n_slots = H, n_slots
         self.NT = int(nt)
         top = max(16, triton.next_power_of_2(tokens * top_k))
         self.route_blocks = tuple(sorted({min(256, top), min(1024, top), top}))
@@ -397,12 +389,10 @@ class MegaTExperts:
         max_blocks,
         *,
         n_slots=8,
-        clamp=0.0,
         sms=148,
         a_experts=0,
         grid_cap=116,
         nt=16,
-        stages=None,
     ):
         assert inter % 128 == 0 and hidden % 256 == 0
         assert nt in (8, 16, 32)
@@ -418,11 +408,8 @@ class MegaTExperts:
         self.max_blocks = max_blocks
         self.rows_max = max_blocks * self.NT
         self.n_slots = n_slots
-        self.W = 32
         self.kl = 32
-        self.clamp = float(clamp)
         self.a_experts = a_experts or n_experts
-        self.a2_experts = n_experts
         self.kb = 64
         self.AP = 2 if self.NT <= 16 else 1
         assert self.k_gu % self.AP == 0 and self.k_dn % self.AP == 0
@@ -440,7 +427,7 @@ class MegaTExperts:
         self.stage_bytes = self.w_tile + self.x_tile
         fixed = 2 * self.zbuf + self.epi_bytes + 2048
         fit = (SMEM_LIMIT - fixed) // self.stage_bytes
-        self.stages = min(12, fit) if stages is None else int(stages)
+        self.stages = min(12, fit)
         assert self.stages >= 2, (
             f"SMEM overflow: fixed={fixed} stage={self.stage_bytes}"
         )
@@ -452,15 +439,13 @@ class MegaTExperts:
         max_sm = max(1, sms - SHARED_EXPERT_RESERVED_SMS)
         cap = min(grid_cap, max_sm) if grid_cap else max_sm
         self.grid = min(cap, max_blocks * (self.m_gu + self.m_dn))
-        from . import plans
-
         plans.check_one_wave(
             "blackwell MoE LoRA",
             self.grid,
             self.stages * self.stage_bytes + fixed,
             sms,
             tmem_cols=self.tmem_cols,
-            threads=128,
+            threads=256,
             cluster=1,
         )
         self.ah_bytes = 64 * 64 * 2  # 8,192 B (A_gu half: 1 slot = 64 rows)
@@ -468,7 +453,7 @@ class MegaTExperts:
 
     def __repr__(self):
         return (
-            f"MegaTExperts_v2_E{self.E}_I{self.I}_H{self.H}_B{self.max_blocks}"
+            f"MegaTExperts_E{self.E}_I{self.I}_H{self.H}_B{self.max_blocks}"
             f"_NT{self.NT}_st{self.stages}_tm{self.tmem_cols}_g{self.grid}"
         )
 
@@ -1479,10 +1464,10 @@ class MegaTExperts:
         s1 = ad_s[4 * adid + 1]
         s2 = ad_s[4 * adid + 2]
         s3 = ad_s[4 * adid + 3]
-        r0 = s0 * self.a2_experts + ea
-        r1 = cutlass.max(s1, 0) * self.a2_experts + ea
-        r2 = cutlass.max(s2, 0) * self.a2_experts + ea
-        r3 = cutlass.max(s3, 0) * self.a2_experts + ea
+        r0 = s0 * self.E + ea
+        r1 = cutlass.max(s1, 0) * self.E + ea
+        r2 = cutlass.max(s2, 0) * self.E + ea
+        r3 = cutlass.max(s3, 0) * self.E + ea
         one = cute.make_layout(1)
         g0 = cute.local_tile(tad, (32, 64), (r0, None))
         g1 = cute.local_tile(tad, (32, 64), (r1, None))
@@ -2003,11 +1988,6 @@ class MegaTExperts:
             mm, t = cd[i]
             gv = r0[i]
             uv = r1[i]
-            if cutlass.const_expr(self.clamp > 0.0):
-                gv = cute.arch.fmin(gv, f32(self.clamp))
-                uv = cute.arch.fmax(
-                    cute.arch.fmin(uv, f32(self.clamp)), -f32(self.clamp)
-                )
             sout[t, mm] = (
                 gv
                 * cute.arch.rcp_approx(f32(1.0) + cute.math.exp(-gv, fastmath=True))
@@ -2023,7 +2003,7 @@ class MegaTExperts:
             row_s = sbase_u32 + t * (136 * 2)
             dst_base = aq.iterator + cute.crd2idx((row, m_tile * 128 + cg), aq.layout)
             for v in cutlass.range_constexpr(cols_per_thr // 8):
-                words = ld_shared_v4_i32(row_s + (cg + v * 8) * 2)
+                words = ld_shared_v4(row_s + (cg + v * 8) * 2)
                 st_global_v4(dst_base + v * 8, words)
         named_barrier(3, 128)
         if et == 0:
@@ -2085,7 +2065,7 @@ class MegaTExperts:
                     (row, (2 * m_tile + h) * 128 + cg), out.layout
                 )
                 for v in cutlass.range_constexpr(cols_per_thr // 8):
-                    words = ld_shared_v4_i32(row_s + (cg + v * 8) * 2)
+                    words = ld_shared_v4(row_s + (cg + v * 8) * 2)
                     st_global_v4(dst_base + v * 8, words)
             named_barrier(3, 128)
 
@@ -2114,7 +2094,6 @@ def _get_kernel(E, I, H, MB, SL, EA, device, nt):
             H,
             MB,
             n_slots=SL,
-            clamp=0.0,
             sms=sms,
             a_experts=EA,
             grid_cap=BF16_GRID,
@@ -2183,8 +2162,16 @@ class MegaBf16DecodeRunner:
             return None
         if not is_gated or activation_name != "silu":
             return None
-        w13 = base_layer.w13_weight
-        if w13.dtype != torch.bfloat16 or w13.dim() != 3:
+        w13 = getattr(base_layer, "w13_weight", None)
+        w2 = getattr(base_layer, "w2_weight", None)
+        if (
+            w13 is None
+            or w2 is None
+            or w13.dtype != torch.bfloat16
+            or w2.dtype != torch.bfloat16
+            or w13.dim() != 3
+            or w2.dim() != 3
+        ):
             return None
         major, _ = torch.cuda.get_device_capability(w13.device)
         if major != 10:
@@ -2211,23 +2198,34 @@ class MegaBf16DecodeRunner:
         T, H = x.shape
         if T == 0 or T > MAX_TOKENS or H != self.H or x.dtype != torch.bfloat16:
             return None
-        a_gu = batch.gate_up_lora_a
+        w13a, w2a = self.base_layer.w13_weight, self.base_layer.w2_weight
+        a_gu, b_gu = batch.gate_up_lora_a, batch.gate_up_lora_b
+        a_dn, b_dn = batch.down_lora_a, batch.down_lora_b
         SL = a_gu.shape[0]
-        if SL > 8 or a_gu.shape[2] != 64 or batch.down_lora_a.shape[1] != self.E:
+        if (
+            SL > 8
+            or a_gu.shape[2] != 64
+            or a_dn.shape[1] != self.E
+            or a_dn.shape[2] != 32
+            or a_gu.dtype != torch.bfloat16
+            or b_gu.dtype != torch.bfloat16
+            or a_dn.dtype != torch.bfloat16
+            or b_dn.dtype != torch.bfloat16
+            or not (
+                w13a.is_contiguous()
+                and w2a.is_contiguous()
+                and a_gu.is_contiguous()
+                and a_dn.is_contiguous()
+            )
+        ):
             return None
 
         dev = x.device
         st = self._state
-        if (
-            st is None
-            or st.b_gu is not batch.gate_up_lora_b
-            or st.b_d is not batch.down_lora_b
-        ):
+        if st is None or st.b_gu is not b_gu or st.b_d is not b_dn:
             if torch.cuda.is_current_stream_capturing():
                 return None
-            st = _MegaLayerState(
-                self.E, self.I, self.H, batch.gate_up_lora_b, batch.down_lora_b
-            )
+            st = _MegaLayerState(self.E, self.I, self.H, b_gu, b_dn)
             self._state = st
             _MIRRORED.add(st)
 
@@ -2247,8 +2245,7 @@ class MegaBf16DecodeRunner:
         topk = dispatch_output.topk_output
         prep.route(topk.topk_ids, slots)
 
-        w13a, w2a = self.base_layer.w13_weight, self.base_layer.w2_weight
-        a_d = batch.down_lora_a.reshape(SL * self.E * 32, self.I)
+        a_d = a_dn.reshape(SL * self.E * 32, self.I)
         refs = [
             w13a.reshape(-1, self.H).unsqueeze(-1),
             w2a.reshape(-1, self.I).unsqueeze(-1),
@@ -2278,9 +2275,6 @@ class MegaBf16DecodeRunner:
             prep.nquads,
             prep.zdcnt,
         ]
-        import cuda.bindings.driver as cuda
-        from cutlass.cute.runtime import from_dlpack
-
         args = [from_dlpack(t, assumed_align=16) for t in refs]
         stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
         if k["fn"] is None:

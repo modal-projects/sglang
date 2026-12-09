@@ -1,9 +1,8 @@
-"""High-bandwidth Small-M (T <= 16) BF16 multi-LoRA kernels for Blackwell.
+"""Small-M and segment-grouped BF16 multi-LoRA Triton kernels for Blackwell.
 
-For small decode batches (T = 1..16), FlashInfer's DirectDenseGemm / WarpSplitK kernels
-saturate all 148 B300 SMs at ~7 TB/s with zero T=1 2-row padding. This module overlaps
-a tiny slot-direct LoRA-A shrink on a side stream with the FlashInfer base GEMM, then
-runs a single fused LoRA-B expand + add (or expand + SiLU*mul for gate_up) kernel.
+Overlaps the stock base GEMM on the main stream with an active-slot LoRA-A shrink on a
+side stream, then fuses LoRA-B expand + add (or SiLU*mul for gate_up) reading pool
+weights in place without weight mirrors.
 """
 
 from __future__ import annotations
@@ -164,11 +163,10 @@ def _small_m_expand_add_kernel(
 
 
 class SmallMLoRARunner:
-    """Overlapped FlashInfer base GEMM + active-slot small-M BF16 LoRA runner (T <= 16)."""
+    """Overlapped base GEMM + active-slot small-M BF16 LoRA runner."""
 
-    def __init__(self, device: torch.device, max_t: int = 16):
+    def __init__(self, device: torch.device, max_t: int = 8):
         self.device = device
-        self.max_t = max_t
         self._stream = torch.cuda.Stream(device=device)
         # 2-slot ping-pong z scratch: [2, max_sk=16, max_t, max_slices=3, 32] FP32 (72 KB).
         self._z_ring = [
@@ -476,16 +474,10 @@ def _dense_split_k(K: int, T: int) -> int:
 
 
 class MidHighTCLoRARunner:
-    """Overlapped cuBLAS/FlashInfer base GEMM + active-slot TC shrink/expand (T = 64..256).
-
-    For narrow-N / wide-K BF16 layers (K >= 2*N, e.g. 35B shared_expert gate_up, attn o_proj,
-    9B mlp down_proj), avoids TLinear's 8x all-slot a_ctas compute and low-SM one-wave cap
-    while maintaining exact 1x base, 1x active-slot LoRA-A, and 1x active-slot LoRA-B reuse.
-    """
+    """Overlapped base GEMM + slot-grouped Tensor-Core LoRA shrink/expand."""
 
     def __init__(self, device: torch.device, max_t: int = 256):
         self.device = device
-        self.max_t = max_t
         self._stream = torch.cuda.Stream(device=device)
         # 2-slot ping-pong z scratch: [2, max_sk=4, max_t, max_slices=2 * 32] FP32 (512 KB).
         self._z_ring = [
@@ -552,8 +544,9 @@ class MidHighTCLoRARunner:
         out_n = N // 2 if silu_mul else N
         bn = 64 if out_n <= 2048 else 128
         bm = 16 if T <= 128 else 32
+        # Zero-init silu_mul output so padded decode CUDA-graph tail rows stay finite.
         out = (
-            torch.empty((T, out_n), dtype=y_base.dtype, device=self.device)
+            torch.zeros((T, out_n), dtype=y_base.dtype, device=self.device)
             if silu_mul
             else y_base
         )

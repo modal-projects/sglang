@@ -3,9 +3,39 @@
 import logging
 import time
 
+import cuda.bindings.driver as cuda
+import cutlass.cute as cute
 import torch
+from cutlass.cute.runtime import from_dlpack
 
 logger = logging.getLogger(__name__)
+
+# Alignment required per kernel argument: 16 B for TMA / vectorized tensors, 4 B for
+# 1D metadata slices (e.g. batch.scalings when max_loras_per_batch % 4 != 0).
+_ARG_ALIGN = (
+    16,  # w
+    16,  # x
+    16,  # a_buf
+    16,  # b_mirror
+    16,  # y
+    16,  # z
+    4,  # slots
+    4,  # ranks
+    4,  # scales
+    4,  # ready
+    4,  # epoch
+    4,  # active_mask
+    16,  # qn_w
+    16,  # kn_w
+    16,  # cs
+    4,  # pos
+    16,  # kc
+    16,  # vc
+    4,  # loc
+    16,  # q
+    16,  # gate
+    4,  # axis
+)
 
 
 class FusedProjection:
@@ -51,10 +81,6 @@ class FusedProjection:
         io=None,
     ):
         """y = x @ w.T + per-token BF16 LoRA."""
-        import cuda.bindings.driver as cuda
-        import cutlass.cute as cute
-        from cutlass.cute.runtime import from_dlpack
-
         K = w.shape[1]
         refs = [
             w.unsqueeze(-1),
@@ -96,7 +122,10 @@ class FusedProjection:
                 self._bf2,
                 self._axis,
             ]
-        args = [from_dlpack(t, assumed_align=16) for t in refs]
+        args = [
+            from_dlpack(t, assumed_align=align)
+            for t, align in zip(refs, _ARG_ALIGN, strict=True)
+        ]
         stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
         if self.fn is None:
             if torch.cuda.is_current_stream_capturing():

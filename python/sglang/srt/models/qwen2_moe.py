@@ -827,22 +827,25 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         self.alt_stream.wait_stream(current_stream)
         _bw_backend = getattr(self.experts, "lora_backend", None)
         _sm100 = getattr(_bw_backend, "_sm100", None)
-        _skip_clone = _sm100 is not None
+        _mega_decode = (
+            _sm100 is not None
+            and getattr(_bw_backend, "is_decode_active", False)
+            and getattr(
+                getattr(self.experts, "_moe_lora_runner", None), "_mega_bf16", None
+            )
+            is not None
+        )
         if self.shared_expert is not None:
             # Cap dual-stream shared_expert TLinear to the SMs reserved by MegaTExperts.
-            if _skip_clone:
-                from sglang.srt.lora.backend.blackwell.mega_bf16 import (
-                    SHARED_EXPERT_RESERVED_SMS,
-                )
-
-                _sm100._tlinear_max_grid = SHARED_EXPERT_RESERVED_SMS
+            if _mega_decode:
+                _sm100._tlinear_max_grid = _sm100.SHARED_EXPERT_RESERVED_SMS
             try:
                 shared_output = self._forward_shared_experts(
-                    hidden_states if _skip_clone else hidden_states.clone(),
+                    hidden_states if _mega_decode else hidden_states.clone(),
                     apply_gate=not use_fused_gate,
                 )
             finally:
-                if _skip_clone:
+                if _mega_decode:
                     _sm100._tlinear_max_grid = None
         else:
             shared_output = None
@@ -866,11 +869,10 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         # On decode, gate shared_output overlapped with MegaTExperts on alt_stream
         # and fuse the add into _finalize_kernel.
         bw_fuse_shared = (
-            _skip_clone
+            _mega_decode
             and shared_output is not None
             and use_fused_gate
             and not staged
-            and getattr(_bw_backend, "is_decode_active", False)
         )
         mega_bf16 = None
         if bw_fuse_shared:

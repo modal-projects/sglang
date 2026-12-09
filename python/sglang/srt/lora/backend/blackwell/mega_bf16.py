@@ -38,7 +38,10 @@ logger = logging.getLogger(__name__)
 SMEM_LIMIT = 232448
 QD = 8
 MAX_TOKENS = int(os.environ.get("SGLANG_BLACKWELL_MOE_LORA_MAX_TOKENS", "256"))
-BF16_GRID = int(os.environ.get("SGLANG_BLACKWELL_BF16_MOE_GRID", "116"))
+BF16_GRID = int(os.environ.get("SGLANG_BLACKWELL_BF16_MOE_GRID", "128"))
+_HAS_TRITON_PDL = hasattr(getattr(tl, "extra", None), "cuda") and hasattr(
+    tl.extra.cuda, "gdc_wait"
+)
 
 # Optional (shared_output, event) handed by Qwen2MoeSparseMoeBlock to fuse
 # routed + gated shared expert into _finalize_kernel on decode.
@@ -109,35 +112,6 @@ def ld_shared_v4_i32(addr):
     return [cutlass.Int32(llvm.extractvalue(i32, rr, [j])) for j in range(4)]
 
 
-@triton.jit
-def _prezero_bf16_kernel(
-    rtok,
-    rslot,
-    blk_expert,
-    blk_mask_gu,
-    a_s,
-    ad_s,
-    scratch,
-    gucnt,
-    ROWS_MAX: tl.constexpr,
-    MB: tl.constexpr,
-    AS_N: tl.constexpr,
-    SCR_N: tl.constexpr,
-):
-    """Parallel pre-zero for MegaTExperts BF16 routing tables (no zd zeroing)."""
-    pid = tl.program_id(0)
-    off = pid * 512 + tl.arange(0, 512)
-    tl.store(rtok + off, -1, mask=off < ROWS_MAX)
-    tl.store(rslot + off, -1, mask=off < ROWS_MAX)
-    bm = off < MB
-    tl.store(blk_expert + off, -1, mask=bm)
-    tl.store(blk_mask_gu + off, 0, mask=bm)
-    tl.store(gucnt + off, 0, mask=bm)
-    tl.store(a_s + off, -1, mask=off < AS_N)
-    tl.store(ad_s + off, -1, mask=off < AS_N)
-    tl.store(scratch + off, 0, mask=off < SCR_N)
-
-
 @triton.jit(do_not_specialize=["n_routes"])
 def _route_bf16_kernel(
     topk_ids,
@@ -148,6 +122,7 @@ def _route_bf16_kernel(
     rslot,
     blk_expert,
     blk_mask_gu,
+    gucnt,
     nblk,
     a_blk,
     a_s,
@@ -163,22 +138,43 @@ def _route_bf16_kernel(
     top_k,
     E: tl.constexpr,
     MB: tl.constexpr,
+    ROWS_MAX: tl.constexpr,
+    AS_N: tl.constexpr,
     BLOCK: tl.constexpr,
     EB: tl.constexpr,
     MBB: tl.constexpr,
     SL: tl.constexpr,
     SL_PAD: tl.constexpr,
     BLK_NT: tl.constexpr,
+    USE_PDL: tl.constexpr,
 ):
-    """Single-CTA router: packs (token, k) routes into BLK_NT-row expert blocks
-    and builds 2-slot A_gu pairs and 4-slot A_dn quads."""
+    """Single-CTA router: resets tables, packs (token, k) routes into BLK_NT-row
+    expert blocks, builds 2-slot A_gu pairs and 4-slot A_dn quads, and triggers PDL."""
+    e = tl.arange(0, EB)
+    tl.store(scratch + e, 0, mask=e < E)
+    b = tl.arange(0, MBB)
+    bm_v = b < MB
+    tl.store(blk_expert + b, -1, mask=bm_v)
+    tl.store(blk_mask_gu + b, 0, mask=bm_v)
+    tl.store(gucnt + b, 0, mask=bm_v)
+    for base in tl.static_range(0, ROWS_MAX, 512):
+        off = base + tl.arange(0, 512)
+        m = off < ROWS_MAX
+        tl.store(rtok + off, -1, mask=m)
+        tl.store(rslot + off, -1, mask=m)
+    for base in tl.static_range(0, AS_N, 512):
+        off = base + tl.arange(0, 512)
+        m = off < AS_N
+        tl.store(a_s + off, -1, mask=m)
+        tl.store(ad_s + off, -1, mask=m)
+    tl.debug_barrier()
+
     i = tl.arange(0, BLOCK)
     vi = i < n_routes
     loc = tl.load(topk_ids + i, mask=vi, other=-1).to(tl.int32)
     own = vi & (loc >= 0) & (loc < E)
     tok = i // top_k
     sl = tl.load(slots + tok, mask=own, other=-1)
-    e = tl.arange(0, EB)
     rank = tl.atomic_add(scratch + loc, 1, mask=own, sem="relaxed")
     tl.debug_barrier()
     cnt = tl.load(scratch + e, mask=e < E, other=0, volatile=True)
@@ -197,16 +193,15 @@ def _route_bf16_kernel(
         blk_mask_gu + row // BLK_NT, 1 << sl, mask=own & (sl >= 0), sem="relaxed"
     )
     tl.debug_barrier()
-    b = tl.arange(0, MBB)
-    bm = tl.load(blk_mask_gu + b, mask=b < MB, other=0, volatile=True)
+    bm = tl.load(blk_mask_gu + b, mask=bm_v, other=0, volatile=True)
     sr = tl.arange(0, SL_PAD)
     bit = ((bm[:, None] >> sr[None, :]) & 1) * (sr[None, :] < SL)
     rk = tl.cumsum(bit, 1) - bit
     scnt = tl.sum(bit, 1)
     npr = (scnt + 1) // 2
     aoff = tl.cumsum(npr, 0) - npr
-    tl.store(npairs + b, npr, mask=b < MB)
-    tl.store(zcnt + b, 0, mask=b < MB)
+    tl.store(npairs + b, npr, mask=bm_v)
+    tl.store(zcnt + b, 0, mask=bm_v)
     tl.store(n_a, tl.sum(npr, 0))
     aid = aoff[:, None] + rk // 2
     on = (bit != 0) & (b[:, None] < MB)
@@ -214,12 +209,14 @@ def _route_bf16_kernel(
     tl.store(a_blk + aid, b[:, None] + 0 * aid, mask=on)
     nq = (scnt + 3) // 4
     adoff = tl.cumsum(nq, 0) - nq
-    tl.store(nquads + b, nq, mask=b < MB)
-    tl.store(zdcnt + b, 0, mask=b < MB)
+    tl.store(nquads + b, nq, mask=bm_v)
+    tl.store(zdcnt + b, 0, mask=bm_v)
     tl.store(n_ad, tl.sum(nq, 0))
     adid = adoff[:, None] + rk // 4
     tl.store(ad_s + adid * 4 + rk % 4, sr[None, :] + 0 * adid, mask=on)
     tl.store(ad_blk + adid, b[:, None] + 0 * adid, mask=on)
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @triton.jit(do_not_specialize=["rscale"])
@@ -234,6 +231,7 @@ def _finalize_kernel(
     H: tl.constexpr,
     BH: tl.constexpr,
     ADD_BUF: tl.constexpr,
+    USE_PDL: tl.constexpr,
     rscale=1.0,
 ):
     """out[t] = sum_k w_tk * y[row(t, k)] * rscale (+ add_buf[t])."""
@@ -246,6 +244,8 @@ def _finalize_kernel(
     rows = tl.load(row_of + t * TOPK + kk, mask=km, other=-1)
     ws = tl.load(topk_w + t * TOPK + kk, mask=km, other=0.0)
     ok = rows >= 0
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
     v = tl.load(
         y + rows.to(tl.int64)[:, None] * H + cols[None, :],
         mask=ok[:, None] & cm[None, :],
@@ -321,24 +321,8 @@ class PrepBF16:
 
     def _launch_route(self, topk_ids, slots, n, BLOCK):
         eb = triton.next_power_of_2(self.E)
-        scr_n = eb * 2
-        as_n = self.MB * 8
-        pz_grid = (triton.cdiv(max(self.rows, as_n, scr_n), 512),)
-        _prezero_bf16_kernel[pz_grid](
-            self.rtok,
-            self.rslot,
-            self.blk_expert,
-            self.mask_gu,
-            self.a_s,
-            self.ad_s,
-            self.scratch,
-            self.gucnt,
-            ROWS_MAX=self.rows,
-            MB=self.MB,
-            AS_N=as_n,
-            SCR_N=scr_n,
-            num_warps=4,
-        )
+        pdl = _HAS_TRITON_PDL
+        kwargs = {"launch_pdl": True} if pdl else {}
         _route_bf16_kernel[(1,)](
             topk_ids.reshape(-1),
             slots,
@@ -348,6 +332,7 @@ class PrepBF16:
             self.rslot,
             self.blk_expert,
             self.mask_gu,
+            self.gucnt,
             self.nblk,
             self.a_blk,
             self.a_s,
@@ -363,19 +348,25 @@ class PrepBF16:
             self.K,
             E=self.E,
             MB=self.MB,
+            ROWS_MAX=self.rows,
+            AS_N=self.MB * 8,
             BLOCK=BLOCK,
             EB=eb,
             MBB=triton.next_power_of_2(self.MB),
             SL=self.n_slots,
             SL_PAD=max(2, triton.next_power_of_2(self.n_slots)),
             BLK_NT=self.NT,
+            USE_PDL=pdl,
             num_warps=8,
+            **kwargs,
         )
 
     def finalize(self, n_tokens, topk_w, out, rscale=1.0, add_buf=None):
         BH = 1024
         if topk_w.dtype != torch.float32:
             topk_w = topk_w.float()
+        pdl = _HAS_TRITON_PDL
+        kwargs = {"launch_pdl": True} if pdl else {}
         _finalize_kernel[(n_tokens, triton.cdiv(self.H, BH))](
             self.y,
             self.row_of,
@@ -387,7 +378,9 @@ class PrepBF16:
             H=self.H,
             BH=BH,
             ADD_BUF=(add_buf is not None),
+            USE_PDL=pdl,
             rscale=float(rscale),
+            **kwargs,
         )
 
 

@@ -1,16 +1,15 @@
-"""Blackwell (SM100/SM103) BF16 multi-LoRA decode backend built on TritonV2LoRABackend.
+"""Blackwell (SM100/SM103) BF16 dense decode fast path for TritonV2LoRABackend.
 
-Subclasses ``TritonV2LoRABackend`` so prefill, embeddings, pruned ``lm_head``, and any
-non-BF16 or unsupported shapes run natively on upstream's ``triton_v2`` dense runner.
-For BF16 decode batches (1 <= T <= 256, max rank 32, <= 8 adapter slots), dispatches to:
+Attached automatically on SM100/SM103 GPUs when ``max_loras_per_batch <= 8``,
+``SGLANG_BLACKWELL_BF16_LORA != "0"``, and ``--enable-lora-overlap-loading`` is
+disabled. Prefill, embeddings, pruned ``lm_head``, non-BF16 layers, SM90/H100/H200,
+and any unsupported shapes fall through cleanly to ``TritonV2LoRABackend``.
 
+Decode dispatch (1 <= T <= 256, max rank 32, <= 8 adapter slots):
   * ``SmallMLoRARunner`` (T <= 8, T*N*64 <= 6 MB, plus decode ``lm_head``);
   * ``MidHighTCLoRARunner`` (narrow-N / wide-K K >= 2*N, plus decode ``lm_head`` T > 8);
   * ``TLinear`` (single-kernel fused BF16 base + multi-LoRA, plus fused ``silu_mul``
     and ``qkv`` norm/RoPE/KV-cache epilogues).
-
-Routed BF16 MoE decode is accelerated inside ``MoeLoraRunner`` via ``MegaBf16DecodeRunner``
-(prefill stays on ``lora_cutedsl``).
 """
 
 from __future__ import annotations
@@ -20,7 +19,6 @@ import os
 
 import torch
 
-from sglang.srt.lora.backend.triton_v2_backend import TritonV2LoRABackend
 from sglang.srt.lora.dense.plan import DenseLoraKind
 from sglang.srt.lora.utils import Phase
 from sglang.srt.runtime_context import get_exec
@@ -35,8 +33,22 @@ SMALL_M_B_BYTES_MAX = int(
 )
 
 
-def _is_blackwell() -> bool:
-    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10
+def enabled(device: torch.device | None = None) -> bool:
+    if os.environ.get("SGLANG_BLACKWELL_BF16_LORA", "1") == "0":
+        return False
+    if not torch.cuda.is_available():
+        return False
+    dev = device if device is not None and device.type == "cuda" else None
+    if torch.cuda.get_device_capability(dev)[0] != 10:
+        return False
+    try:
+        from sglang.srt.runtime_context import get_lora
+
+        if get_lora().enable_lora_overlap_loading:
+            return False
+    except Exception:
+        pass
+    return True
 
 
 def _rl_on_policy_active() -> bool:
@@ -46,17 +58,20 @@ def _rl_on_policy_active() -> bool:
         return False
 
 
-class BlackwellLoRABackend(TritonV2LoRABackend):
-    name = "blackwell"
+class BlackwellBf16DenseDecode:
+    """SM100/SM103 BF16 dense decode plan helper owned by TritonV2LoRABackend."""
 
-    def __init__(self, max_loras_per_batch: int, device: torch.device, **kwargs):
-        super().__init__(max_loras_per_batch, device, **kwargs)
-        if not _is_blackwell():
-            raise ValueError("--lora-backend blackwell requires an SM100/SM103 GPU")
+    def __init__(self, backend):
         from sglang.srt.lora.backend.blackwell.small_m_bf16 import (
             MidHighTCLoRARunner,
             SmallMLoRARunner,
         )
+
+        self._backend = backend
+        device = backend.device
+        n_slots = backend.max_loras_per_batch
+        self.device = device
+        self.max_loras_per_batch = n_slots
 
         self._kernels = {}
         self._mirrored = []
@@ -71,7 +86,6 @@ class BlackwellLoRABackend(TritonV2LoRABackend):
         self._pad_slots = torch.full((2,), -1, dtype=torch.int32, device=device)
 
         self._small_m = SmallMLoRARunner(device, max_t=SMALL_M_MAX)
-        n_slots = max_loras_per_batch
         self._midhigh_tc = MidHighTCLoRARunner(device, max_t=MAX_TOKENS)
         self._tc_valid = False
         self._tc_bs = 0
@@ -91,24 +105,18 @@ class BlackwellLoRABackend(TritonV2LoRABackend):
         self._tc_pin_events = [None] * 4
         self._tc_pin_idx = 0
 
-    @property
-    def is_decode_active(self) -> bool:
-        return (
-            self.batch_info is not None
-            and not self.batch_info.is_prefill
-            and self.runner.phase is Phase.DECODE
-        )
+    @classmethod
+    def maybe_build(cls, backend) -> BlackwellBf16DenseDecode | None:
+        if backend.max_loras_per_batch > 8 or not enabled(backend.device):
+            return None
+        return cls(backend)
 
-    def reset_batch_state(self):
-        super().reset_batch_state()
+    def reset_batch_state(self) -> None:
         self._tc_valid = False
         self._all_dense_ranks_32 = True
 
-    def _fill_batch(self, batch, weight_indices, lora_ranks, scalings, lengths) -> None:
+    def fill_decode_batch(self, batch, weight_indices, lora_ranks, scalings) -> None:
         """Zero-alloc 4-slot pinned H2D ring for decode CUDA graphs (avoids cudaHostAlloc)."""
-        if lengths is not None:
-            super()._fill_batch(batch, weight_indices, lora_ranks, scalings, lengths)
-            return
         slots = self.max_loras_per_batch
         requests = len(weight_indices)
         if requests > batch.weight_indices.numel():
@@ -182,33 +190,18 @@ class BlackwellLoRABackend(TritonV2LoRABackend):
         self._tc_bs = bs
         self._tc_valid = True
 
-    def prepare_lora_batch(
-        self,
-        forward_batch,
-        weight_indices,
-        lora_ranks,
-        scalings,
-        use_decode_cuda_graph: bool,
-        use_prefill_cuda_graph: bool = False,
-    ):
+    def on_prepare_batch(
+        self, weight_indices, lora_ranks, *, use_prefill_cuda_graph: bool
+    ) -> None:
         self._tc_valid = False
         self._all_dense_ranks_32 = all(int(r) in (0, RANK) for r in lora_ranks)
-        super().prepare_lora_batch(
-            forward_batch,
-            weight_indices,
-            lora_ranks,
-            scalings,
-            use_decode_cuda_graph,
-            use_prefill_cuda_graph=use_prefill_cuda_graph,
-        )
-        batch = self.batch_info
+        batch = self._backend.batch_info
         if (
             batch is not None
-            and self.runner.phase is Phase.DECODE
+            and self._backend.runner.phase is Phase.DECODE
             and not use_prefill_cuda_graph
             and 1 <= batch.num_tokens <= MAX_TOKENS
         ):
-            # Include any graph-padded tail rows in the -1 segment so silu_mul writes all rows.
             self._prepare_tc_segments(weight_indices, batch.num_tokens)
 
     def sync_lora_weights(self, version) -> None:
@@ -236,8 +229,8 @@ class BlackwellLoRABackend(TritonV2LoRABackend):
         return m
 
     def _decode_tokens(self, x) -> int | None:
-        batch = self.batch_info
-        if batch is None or self.runner.phase is not Phase.DECODE:
+        batch = self._backend.batch_info
+        if batch is None or self._backend.runner.phase is not Phase.DECODE:
             return None
         if not isinstance(x, torch.Tensor) or x.dim() != 2 or x.dtype != torch.bfloat16:
             return None
@@ -248,9 +241,10 @@ class BlackwellLoRABackend(TritonV2LoRABackend):
 
     def _slots(self, T: int) -> torch.Tensor:
         """Per-token adapter slots (int32), padded to 2 rows for T=1 TMA."""
-        ts = self.batch_info.token_slots
+        batch = self._backend.batch_info
+        ts = batch.token_slots
         if T == 1:
-            if self.batch_info.use_cuda_graph and ts.numel() >= 2:
+            if batch.use_cuda_graph and ts.numel() >= 2:
                 return ts[:2]
             self._pad_slots[0].copy_(ts[0])
             return self._pad_slots
@@ -291,7 +285,7 @@ class BlackwellLoRABackend(TritonV2LoRABackend):
         )
 
     def _run_small_m(self, x, base_fn, lora_a, lora_b, rows, T: int, *, silu_mul: bool):
-        batch = self.batch_info
+        batch = self._backend.batch_info
         return self._small_m.forward(
             x.contiguous(),
             base_fn,
@@ -305,7 +299,7 @@ class BlackwellLoRABackend(TritonV2LoRABackend):
         )
 
     def _run_midhigh_tc(self, x, base_fn, lora_a, lora_b, rows, *, silu_mul: bool):
-        batch = self.batch_info
+        batch = self._backend.batch_info
         return self._midhigh_tc.forward(
             x.contiguous(),
             base_fn,
@@ -399,7 +393,7 @@ class BlackwellLoRABackend(TritonV2LoRABackend):
         mirror = self._b_mirror(layer, lora_b)
         if mirror is None:
             return None
-        batch = self.batch_info
+        batch = self._backend.batch_info
         x_p = self._pad(x.contiguous(), T, layer)
         y = torch.empty(x_p.shape[0], N, device=x.device, dtype=torch.bfloat16)
         kern(
@@ -415,39 +409,13 @@ class BlackwellLoRABackend(TritonV2LoRABackend):
         return y[:T] if T != x_p.shape[0] else y
 
     def forward_with_base(
-        self,
-        layer,
-        x,
-        base_fn,
-        lora_a,
-        lora_b,
-        output_offset,
-        offsets,
-        *,
-        all_reduce=None,
-        kind: DenseLoraKind = DenseLoraKind.LINEAR,
-        pruned_batch_info=None,
+        self, layer, x, base_fn, lora_a, lora_b, offsets, *, kind: DenseLoraKind
     ):
-        if pruned_batch_info is None and self.runner.phase is Phase.DECODE:
-            y = None
-            if kind is DenseLoraKind.LINEAR:
-                y = self._fused_bf16(layer, x, base_fn, lora_a, lora_b, offsets)
-            elif kind is DenseLoraKind.LM_HEAD:
-                y = self._fused_lm_head(x, base_fn, lora_a, lora_b, offsets)
-            if y is not None:
-                return all_reduce(y) if all_reduce is not None else y
-        return super().forward_with_base(
-            layer,
-            x,
-            base_fn,
-            lora_a,
-            lora_b,
-            output_offset,
-            offsets,
-            all_reduce=all_reduce,
-            kind=kind,
-            pruned_batch_info=pruned_batch_info,
-        )
+        if kind is DenseLoraKind.LINEAR:
+            return self._fused_bf16(layer, x, base_fn, lora_a, lora_b, offsets)
+        if kind is DenseLoraKind.LM_HEAD:
+            return self._fused_lm_head(x, base_fn, lora_a, lora_b, offsets)
+        return None
 
     def _kernel(
         self, N, K, T, rows, n_slots, epi="linear", pairings=None, qkv=None, eps=1e-6
@@ -587,7 +555,7 @@ class BlackwellLoRABackend(TritonV2LoRABackend):
         mirror = self._b_mirror(layer, layer.lora_b)
         if mirror is None:
             return None
-        batch = self.batch_info
+        batch = self._backend.batch_info
         x_p = self._pad(x.contiguous(), T, layer)
         y = torch.empty(x_p.shape[0], N // 2, device=x.device, dtype=torch.bfloat16)
         kern(
@@ -686,7 +654,7 @@ class BlackwellLoRABackend(TritonV2LoRABackend):
         mirror = self._b_mirror(layer, layer.lora_b)
         if mirror is None:
             return None
-        batch = self.batch_info
+        batch = self._backend.batch_info
         loc = spec.forward_batch.out_cache_loc[:T].to(torch.int64)
         pos = positions[..., :T].to(torch.int64)
         if T == 1:

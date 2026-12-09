@@ -1101,11 +1101,9 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
                 runner_backend = MoeRunnerBackend.TRITON
 
         self._lora_runner_backend = runner_backend
-        if (
-            lora_backend.name in ("triton_v2", "blackwell")
-        ) != runner_backend.is_lora():
+        if (lora_backend.name == "triton_v2") != runner_backend.is_lora():
             raise ValueError(
-                "Routed MoE LoRA must pair --lora-backend triton_v2 or blackwell with "
+                "Routed MoE LoRA must pair --lora-backend triton_v2 with "
                 "--moe-runner-backend lora_cutedsl, lora_triton, or lora_marlin; "
                 "mixing new and legacy LoRA backends is unsupported"
             )
@@ -1117,7 +1115,7 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
                 workspace=lora_backend.lora_workspace,
                 is_shared_outer=experts_shared_outer_loras,
                 physical_rank=max_lora_rank,
-                enable_blackwell_mega=lora_backend.name == "blackwell",
+                enable_blackwell_mega=getattr(lora_backend, "sm100_enabled", False),
             )
             derived = self._moe_lora_runner.derived_base_weights
             if derived is not None:

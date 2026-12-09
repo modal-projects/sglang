@@ -685,7 +685,7 @@ def kv_b_lora_correction(attn_module) -> str | None:
     layer = getattr(attn_module, "kv_b_proj", None)
     if not getattr(layer, "set_lora", False):
         return None
-    if layer.lora_backend.name not in ("triton_v2", "blackwell"):
+    if layer.lora_backend.name != "triton_v2":
         return "legacy"
     return "v2" if layer.lora_active else None
 

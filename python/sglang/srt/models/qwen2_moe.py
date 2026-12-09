@@ -826,11 +826,12 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
 
         self.alt_stream.wait_stream(current_stream)
         _bw_backend = getattr(self.experts, "lora_backend", None)
-        _skip_clone = getattr(_bw_backend, "name", None) == "blackwell"
+        _sm100 = getattr(_bw_backend, "_sm100", None)
+        _skip_clone = _sm100 is not None
         if self.shared_expert is not None:
             # Cap dual-stream shared_expert TLinear to the 20 SMs reserved by MegaTExperts.
             if _skip_clone:
-                _bw_backend._tlinear_max_grid = 20
+                _sm100._tlinear_max_grid = 20
             try:
                 shared_output = self._forward_shared_experts(
                     hidden_states if _skip_clone else hidden_states.clone(),
@@ -838,7 +839,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 )
             finally:
                 if _skip_clone:
-                    _bw_backend._tlinear_max_grid = None
+                    _sm100._tlinear_max_grid = None
         else:
             shared_output = None
 

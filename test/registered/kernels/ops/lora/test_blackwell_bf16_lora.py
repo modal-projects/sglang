@@ -26,10 +26,11 @@ SCALINGS = [1.5, 0.5, 1.0, 2.0, 1.0, 0.75, 1.25, 1.0]
 
 
 def _make_backend(T, slots, *, ranks_list=MIXED_RANKS, prefill=False):
-    from sglang.srt.lora.backend.blackwell_backend import BlackwellLoRABackend
+    from sglang.srt.lora.backend.triton_v2_backend import TritonV2LoRABackend
     from sglang.srt.lora.utils import Phase
 
-    be = BlackwellLoRABackend(SLOTS, DEVICE)
+    be = TritonV2LoRABackend(SLOTS, DEVICE)
+    assert be.sm100_enabled
     ranks = torch.tensor(ranks_list, device=DEVICE, dtype=torch.int32)
     scales = torch.tensor(SCALINGS, device=DEVICE, dtype=torch.float32)
     tok_slots = torch.tensor(
@@ -45,7 +46,7 @@ def _make_backend(T, slots, *, ranks_list=MIXED_RANKS, prefill=False):
         lora_ranks=ranks,
         scalings=scales,
     )
-    be._all_dense_ranks_32 = all(r in (0, RANK) for r in ranks_list)
+    be._sm100._all_dense_ranks_32 = all(r in (0, RANK) for r in ranks_list)
     be.runner.begin_batch(
         token_slots=tok_slots,
         lora_ranks=ranks,
@@ -55,8 +56,17 @@ def _make_backend(T, slots, *, ranks_list=MIXED_RANKS, prefill=False):
         graph_mode=False,
     )
     if not prefill:
-        be._prepare_tc_segments(slots.tolist(), T)
+        be._sm100._prepare_tc_segments(slots.tolist(), T)
     return be
+
+
+def test_sm100_plan_activation_guards(monkeypatch):
+    from sglang.srt.lora.backend.triton_v2_backend import TritonV2LoRABackend
+
+    assert TritonV2LoRABackend(8, DEVICE).sm100_enabled is True
+    assert TritonV2LoRABackend(16, DEVICE).sm100_enabled is False
+    monkeypatch.setenv("SGLANG_BLACKWELL_BF16_LORA", "0")
+    assert TritonV2LoRABackend(8, DEVICE).sm100_enabled is False
 
 
 def _pool(slices, K, N, seed, *, ranks_list=MIXED_RANKS):

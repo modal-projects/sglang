@@ -51,17 +51,18 @@ _VERSION = [None]
 
 
 def enabled() -> bool:
-    flag = os.environ.get("SGLANG_BLACKWELL_MOE_LORA", "1")
-    if flag == "0":
+    if os.environ.get("SGLANG_BLACKWELL_BF16_LORA", "1") == "0":
         return False
-    if flag == "force":
-        return True
+    if os.environ.get("SGLANG_BLACKWELL_MOE_LORA", "1") == "0":
+        return False
     try:
         from sglang.srt.runtime_context import get_lora
 
-        return get_lora().lora_backend == "blackwell"
+        if get_lora().enable_lora_overlap_loading:
+            return False
     except Exception:
-        return False
+        pass
+    return True
 
 
 def refresh_mirrors(version) -> None:

@@ -1227,7 +1227,7 @@ def init_lora_cuda_graph_moe_buffers(
     Sequential MoE layers reuse these buffers. Dense batch metadata is allocated
     later by DecodeCudaGraphRunner, which owns the capture-time batch sizes.
     """
-    if lora_manager.lora_backend.name in ("triton_v2", "blackwell"):
+    if lora_manager.lora_backend.name == "triton_v2":
         logger.debug("V2 MoE scratch is allocated during warmup, not reserved here")
         return
     from sglang.srt.lora.layers import FusedMoEWithLoRA

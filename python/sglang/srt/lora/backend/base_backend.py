@@ -103,6 +103,24 @@ class BaseLoRABackend(LoRABackendLmHeadMixing):
         """Raise before wrapping when this backend cannot execute its targets."""
         pass
 
+    def sync_lora_weights(self, version) -> None:
+        """Called before each batch is prepared with the memory pool's weights version, which
+        changes whenever a pool slot is loaded or cleared. Backends that keep derived copies
+        of the LoRA buffers refresh them here."""
+        pass
+
+    def forward_gate_up_swiglu(self, layer, x: torch.Tensor):
+        """silu(gate) * up of a merged gate/up LoRA linear (base GEMM + LoRA + activation in
+        one pass), or None when the backend does not fuse it for this batch."""
+        return None
+
+    def forward_attention_inputs(self, layer, x: torch.Tensor, spec):
+        """QKV LoRA linear followed by q/k RMSNorm, RoPE, the gated-query split and the KV
+        cache write, in one pass. Returns (q, gate) - gate is None without an output gate -
+        with K/V already stored, or None when the backend does not fuse it for this batch.
+        ``spec`` is an ``AttentionInputSpec``."""
+        return None
+
     def forward_with_base(
         self,
         layer,

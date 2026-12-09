@@ -269,6 +269,7 @@ RADIX_EVICTION_POLICY_CHOICES = [
 RL_ON_POLICY_TARGET_CHOICES = ["fsdp"]
 
 LORA_BACKEND_CHOICES = [
+    "blackwell",
     "triton",
     "csgmv",
     "ascend",

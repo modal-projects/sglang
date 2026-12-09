@@ -28,6 +28,17 @@ def atomic_add_acq_rel(ptr, value):
     )
 
 
+def atomic_add_relaxed(ptr, value):
+    return cutlass.Int32(
+        _asm(
+            ir.IntegerType.get_signless(32),
+            [ptr.toint().ir_value(), value.ir_value()],
+            "atom.relaxed.gpu.global.add.u32 $0,[$1],$2;",
+            "=r,l,r,~{memory}",
+        )
+    )
+
+
 def dsmem_load1(smem_ptr, rank):
     i32, f32 = ir.IntegerType.get_signless(32), ir.F32Type.get()
     remote = _asm(

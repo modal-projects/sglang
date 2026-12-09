@@ -288,13 +288,15 @@ def _seg_expand_tc_kernel(
 ):
     """Slot-grouped Tensor-Core LoRA-B expand + add (or fused silu_mul).
 
-    CTA (seg, n_blk) loads B[slot, n_blk*BN:+BN, :32] once and reuses it across all
-    tokens in the segment (exact 1x active-slot LoRA-B reuse, zero inactive-slot reads).
+    CTA (seg, n_blk, m_blk) loads B[slot, n_blk*BN:+BN, :32] and processes BM tokens of
+    the segment in parallel across m_blk so single-adapter batches stay parallelized.
     """
     pid_s = tl.program_id(0)
     seg_start = tl.load(seg_indptr + pid_s)
     seg_end = tl.load(seg_indptr + pid_s + 1)
-    if seg_start >= seg_end:
+    pid_m = tl.program_id(2)
+    m0 = seg_start + pid_m * BM
+    if m0 >= seg_end:
         return
     slot = tl.load(weight_indices + pid_s)
     rank = tl.load(lora_ranks + slot) if slot >= 0 else 0
@@ -307,6 +309,9 @@ def _seg_expand_tc_kernel(
     n_mask = n_off < out_n
     r_off = tl.arange(0, 32)
     r_mask = r_off < rank
+    m_off = m0 + tl.arange(0, BM)
+    m_mask = m_off < seg_end
+    tok = tl.load(permutation + m_off, mask=m_mask, other=0).to(tl.int64)
 
     if IS_SILU_MUL:
         half_n = N // 2
@@ -322,41 +327,37 @@ def _seg_expand_tc_kernel(
             mask=b_mask,
             other=0.0,
         )
-        for m0 in range(seg_start, seg_end, BM):
-            m_off = m0 + tl.arange(0, BM)
-            m_mask = m_off < seg_end
-            tok = tl.load(permutation + m_off, mask=m_mask, other=0).to(tl.int64)
-            yg = tl.load(
-                y_ptr + tok[:, None] * stride_ym + n_off[None, :],
-                mask=m_mask[:, None] & n_mask[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            yu = tl.load(
-                y_ptr + tok[:, None] * stride_ym + (half_n + n_off[None, :]),
-                mask=m_mask[:, None] & n_mask[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            if has_lora:
-                zg = tl.zeros((BM, 32), dtype=tl.float32)
-                zu = tl.zeros((BM, 32), dtype=tl.float32)
-                for sk in tl.static_range(0, SPLIT_K):
-                    zb = sk * stride_zp + tok[:, None] * stride_zm
-                    zg += tl.load(
-                        z_ptr + zb + r_off[None, :], mask=m_mask[:, None], other=0.0
-                    )
-                    zu += tl.load(
-                        z_ptr + zb + 32 + r_off[None, :],
-                        mask=m_mask[:, None],
-                        other=0.0,
-                    )
-                yg = tl.dot((zg * scale).to(tl.bfloat16), bg, yg, out_dtype=tl.float32)
-                yu = tl.dot((zu * scale).to(tl.bfloat16), bu, yu, out_dtype=tl.float32)
-            res = (yg * tl.sigmoid(yg) * yu).to(tl.bfloat16)
-            tl.store(
-                out_ptr + tok[:, None] * stride_om + n_off[None, :],
-                res,
-                mask=m_mask[:, None] & n_mask[None, :],
-            )
+        yg = tl.load(
+            y_ptr + tok[:, None] * stride_ym + n_off[None, :],
+            mask=m_mask[:, None] & n_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        yu = tl.load(
+            y_ptr + tok[:, None] * stride_ym + (half_n + n_off[None, :]),
+            mask=m_mask[:, None] & n_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        if has_lora:
+            zg = tl.zeros((BM, 32), dtype=tl.float32)
+            zu = tl.zeros((BM, 32), dtype=tl.float32)
+            for sk in tl.static_range(0, SPLIT_K):
+                zb = sk * stride_zp + tok[:, None] * stride_zm
+                zg += tl.load(
+                    z_ptr + zb + r_off[None, :], mask=m_mask[:, None], other=0.0
+                )
+                zu += tl.load(
+                    z_ptr + zb + 32 + r_off[None, :],
+                    mask=m_mask[:, None],
+                    other=0.0,
+                )
+            yg = tl.dot((zg * scale).to(tl.bfloat16), bg, yg, out_dtype=tl.float32)
+            yu = tl.dot((zu * scale).to(tl.bfloat16), bu, yu, out_dtype=tl.float32)
+        res = (yg * tl.sigmoid(yg) * yu).to(tl.bfloat16)
+        tl.store(
+            out_ptr + tok[:, None] * stride_om + n_off[None, :],
+            res,
+            mask=m_mask[:, None] & n_mask[None, :],
+        )
     else:
         if not has_lora:
             return
@@ -369,27 +370,21 @@ def _seg_expand_tc_kernel(
             mask=n_mask[None, :] & r_mask[:, None],
             other=0.0,
         )
-        for m0 in range(seg_start, seg_end, BM):
-            m_off = m0 + tl.arange(0, BM)
-            m_mask = m_off < seg_end
-            tok = tl.load(permutation + m_off, mask=m_mask, other=0).to(tl.int64)
-            yv = tl.load(
-                y_ptr + tok[:, None] * stride_ym + n_off[None, :],
-                mask=m_mask[:, None] & n_mask[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            zv = tl.zeros((BM, 32), dtype=tl.float32)
-            for sk in tl.static_range(0, SPLIT_K):
-                zb = sk * stride_zp + tok[:, None] * stride_zm + sl_id * 32
-                zv += tl.load(
-                    z_ptr + zb + r_off[None, :], mask=m_mask[:, None], other=0.0
-                )
-            yv = tl.dot((zv * scale).to(tl.bfloat16), bv, yv, out_dtype=tl.float32)
-            tl.store(
-                out_ptr + tok[:, None] * stride_om + n_off[None, :],
-                yv.to(tl.bfloat16),
-                mask=m_mask[:, None] & n_mask[None, :],
-            )
+        yv = tl.load(
+            y_ptr + tok[:, None] * stride_ym + n_off[None, :],
+            mask=m_mask[:, None] & n_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        zv = tl.zeros((BM, 32), dtype=tl.float32)
+        for sk in tl.static_range(0, SPLIT_K):
+            zb = sk * stride_zp + tok[:, None] * stride_zm + sl_id * 32
+            zv += tl.load(z_ptr + zb + r_off[None, :], mask=m_mask[:, None], other=0.0)
+        yv = tl.dot((zv * scale).to(tl.bfloat16), bv, yv, out_dtype=tl.float32)
+        tl.store(
+            out_ptr + tok[:, None] * stride_om + n_off[None, :],
+            yv.to(tl.bfloat16),
+            mask=m_mask[:, None] & n_mask[None, :],
+        )
 
 
 @triton.jit
@@ -409,11 +404,15 @@ def _dense_shrink_bf16_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
-    """CTA (seg, slice, split_k) -> z_ptr[split_k, tok, slice*32 : +32] FP32."""
+    """CTA (seg, slice, m_blk * SPLIT_K + split_k) -> z_ptr[split_k, tok, slice*32:+32]."""
     pid_s = tl.program_id(0)
     seg_start = tl.load(seg_indptr + pid_s)
     seg_end = tl.load(seg_indptr + pid_s + 1)
-    if seg_start >= seg_end:
+    pid_mk = tl.program_id(2)
+    pid_m = pid_mk // SPLIT_K
+    pid_k = pid_mk % SPLIT_K
+    m0 = seg_start + pid_m * BLOCK_M
+    if m0 >= seg_end:
         return
     slot = tl.load(weight_indices + pid_s)
     if slot < 0:
@@ -423,7 +422,6 @@ def _dense_shrink_bf16_kernel(
         return
 
     pid_sl = tl.program_id(1)
-    pid_k = tl.program_id(2)
 
     n_off = tl.arange(0, 32)
     r_mask = n_off < rank
@@ -434,38 +432,37 @@ def _dense_shrink_bf16_kernel(
     k_start = pid_k * k_per_split
     k_end = tl.minimum(k_start + k_per_split, K)
 
-    for m0 in range(seg_start, seg_end, BLOCK_M):
-        m_off = m0 + tl.arange(0, BLOCK_M)
-        m_mask = m_off < seg_end
-        tok = tl.load(permutation + m_off, mask=m_mask, other=0).to(tl.int64)
+    m_off = m0 + tl.arange(0, BLOCK_M)
+    m_mask = m_off < seg_end
+    tok = tl.load(permutation + m_off, mask=m_mask, other=0).to(tl.int64)
 
-        acc = tl.zeros((BLOCK_M, 32), dtype=tl.float32)
-        for k0 in range(k_start, k_end, BLOCK_K):
-            k_off = k0 + tl.arange(0, BLOCK_K)
-            k_mask = k_off < k_end
-            x_tile = tl.load(
-                x_ptr + tok[:, None] * K + k_off[None, :],
-                mask=m_mask[:, None] & k_mask[None, :],
-                other=0.0,
-            )
-            a_tile = tl.load(
-                a_ptr + a_row_base[None, :] + k_off[:, None],
-                mask=k_mask[:, None] & r_mask[None, :],
-                other=0.0,
-            )
-            acc = tl.dot(x_tile, a_tile, acc, out_dtype=tl.float32)
+    acc = tl.zeros((BLOCK_M, 32), dtype=tl.float32)
+    for k0 in range(k_start, k_end, BLOCK_K):
+        k_off = k0 + tl.arange(0, BLOCK_K)
+        k_mask = k_off < k_end
+        x_tile = tl.load(
+            x_ptr + tok[:, None] * K + k_off[None, :],
+            mask=m_mask[:, None] & k_mask[None, :],
+            other=0.0,
+        )
+        a_tile = tl.load(
+            a_ptr + a_row_base[None, :] + k_off[:, None],
+            mask=k_mask[:, None] & r_mask[None, :],
+            other=0.0,
+        )
+        acc = tl.dot(x_tile, a_tile, acc, out_dtype=tl.float32)
 
-        z_base = (
-            pid_k.to(tl.int64) * stride_zp
-            + tok[:, None] * stride_zm
-            + pid_sl * 32
-            + n_off[None, :]
-        )
-        tl.store(
-            z_ptr + z_base,
-            tl.where(r_mask[None, :], acc, 0.0),
-            mask=m_mask[:, None],
-        )
+    z_base = (
+        pid_k.to(tl.int64) * stride_zp
+        + tok[:, None] * stride_zm
+        + pid_sl * 32
+        + n_off[None, :]
+    )
+    tl.store(
+        z_ptr + z_base,
+        tl.where(r_mask[None, :], acc, 0.0),
+        mask=m_mask[:, None],
+    )
 
 
 def _dense_split_k(K: int, T: int) -> int:
@@ -524,8 +521,9 @@ class MidHighTCLoRARunner:
         self._stream.wait_stream(cur)
         block_m = 16 if T <= 64 else 32
         block_k = 128 if K >= 1024 else 64
+        n_m_shrink = triton.cdiv(T, block_m)
         with torch.cuda.stream(self._stream):
-            _dense_shrink_bf16_kernel[(n_segs, slices, sk)](
+            _dense_shrink_bf16_kernel[(n_segs, slices, n_m_shrink * sk)](
                 x,
                 lora_a,
                 z_buf,
@@ -560,7 +558,7 @@ class MidHighTCLoRARunner:
             else y_base
         )
         r0 = slice_rows[0] if slices >= 2 else N
-        _seg_expand_tc_kernel[(n_segs, triton.cdiv(out_n, bn))](
+        _seg_expand_tc_kernel[(n_segs, triton.cdiv(out_n, bn), triton.cdiv(T, bm))](
             y_base,
             z_buf,
             lora_b,

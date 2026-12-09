@@ -829,9 +829,13 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         _sm100 = getattr(_bw_backend, "_sm100", None)
         _skip_clone = _sm100 is not None
         if self.shared_expert is not None:
-            # Cap dual-stream shared_expert TLinear to the 20 SMs reserved by MegaTExperts.
+            # Cap dual-stream shared_expert TLinear to the SMs reserved by MegaTExperts.
             if _skip_clone:
-                _sm100._tlinear_max_grid = 20
+                from sglang.srt.lora.backend.blackwell.mega_bf16 import (
+                    SHARED_EXPERT_RESERVED_SMS,
+                )
+
+                _sm100._tlinear_max_grid = SHARED_EXPERT_RESERVED_SMS
             try:
                 shared_output = self._forward_shared_experts(
                     hidden_states if _skip_clone else hidden_states.clone(),

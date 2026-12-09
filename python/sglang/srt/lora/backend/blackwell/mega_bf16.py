@@ -23,7 +23,7 @@ from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
-from .ptx import _asm, atomic_add_acq_rel, wait_count
+from .ptx import _asm, atomic_add_acq_rel, atomic_add_relaxed, wait_count
 from .tlinear import (
     fence_proxy_async,
     load_cg4,
@@ -39,6 +39,7 @@ SMEM_LIMIT = 232448
 QD = 8
 MAX_TOKENS = int(os.environ.get("SGLANG_BLACKWELL_MOE_LORA_MAX_TOKENS", "256"))
 BF16_GRID = int(os.environ.get("SGLANG_BLACKWELL_BF16_MOE_GRID", "128"))
+SHARED_EXPERT_RESERVED_SMS = 20
 _HAS_TRITON_PDL = hasattr(getattr(tl, "extra", None), "cuda") and hasattr(
     tl.extra.cuda, "gdc_wait"
 )
@@ -181,6 +182,7 @@ def _route_bf16_kernel(
     nbe = (cnt + BLK_NT - 1) // BLK_NT
     bstart = tl.cumsum(nbe, 0) - nbe
     tl.store(nblk, tl.sum(nbe, 0))
+    tl.store(nblk + 1, 0)
     tl.store(scratch + EB + e, bstart, mask=e < E)
     tl.debug_barrier()
     bs = tl.load(scratch + EB + loc, mask=own, other=0, volatile=True)
@@ -446,8 +448,8 @@ class MegaTExperts:
         self.tmem_cols = 128 if (2 * self.NA * self.NT > 64) else 64
         self.tiler16 = (128, self.NT, self.kb)
         self.tilerL = (128, self.NT, self.kl)
-        # Leave 20 SMs unallocated so C=1 dual-stream shared_expert TLinear fits in one wave.
-        max_sm = max(1, sms - 20)
+        # Leave SHARED_EXPERT_RESERVED_SMS SMs free so C=1 dual-stream shared_expert TLinear fits in one wave.
+        max_sm = max(1, sms - SHARED_EXPERT_RESERVED_SMS)
         cap = min(grid_cap, max_sm) if grid_cap else max_sm
         self.grid = min(cap, max_blocks * (self.m_gu + self.m_dn))
         from . import plans
@@ -806,20 +808,19 @@ class MegaTExperts:
             cur = cutlass.Int32(n_units)
             if bid < n_units:
                 cur = bid
-            pend = cutlass.Int32(n_units)
             if lane == 0:
                 uq[0] = cur
                 cute.arch.mbarrier_arrive(uq_full)
-                pend = cur + G
             qk = qk + 1
             while cur < n_units:
                 slot = qk % QD
                 if qk >= QD:
                     cute.arch.mbarrier_wait(uq_empty + slot, (qk // QD - 1) % 2)
                 if lane == 0:
-                    nv = cutlass.min(pend, n_units)
-                    if nv < n_units:
-                        pend = nv + G
+                    nv = G + atomic_add_relaxed(
+                        nblk.iterator + cutlass.Int32(1), cutlass.Int32(1)
+                    )
+                    nv = cutlass.min(nv, n_units)
                     uq[slot] = nv
                     cute.arch.mbarrier_arrive(uq_full + slot)
                 cute.arch.sync_warp()
@@ -1659,7 +1660,7 @@ class MegaTExperts:
             for kt in cutlass.range(total, unroll=1):
                 s = c % S
                 cute.arch.mbarrier_wait(full + s, (c // S) % 2)
-                if uu < u_ad0:
+                if (uu < u_ad0) & (kt < nbase):
                     fence_proxy_async()
                 if is_a != 0:
                     for q in cutlass.range_constexpr(self.AP):

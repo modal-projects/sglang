@@ -7,7 +7,6 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=300, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
@@ -56,7 +55,7 @@ def _make_backend(T, slots, *, ranks_list=MIXED_RANKS, prefill=False):
         graph_mode=False,
     )
     if not prefill:
-        be._sm100._prepare_tc_segments(slots.tolist(), T)
+        be._sm100._prepare_tc_segments(slots.tolist(), T, ranks_list)
     return be
 
 
@@ -492,6 +491,236 @@ def test_mega_bf16_moe_decode_and_refresh(E, I, H, K, S, T, all_base):
         torch.testing.assert_close(g_out.float(), ref_fn(), atol=0.005, rtol=0.03)
         assert torch.equal(before[slots != 2], g_out[slots != 2])
         assert not torch.equal(before[slots == 2], g_out[slots == 2])
+
+
+@pytest.mark.parametrize(
+    "N,K,T,rows,pairing,epi,force_ks2",
+    [
+        (2048, 256, 32, (2048,), "none", "linear", False),
+        (2048, 256, 32, (2048,), "none", "linear", True),
+        (4096, 4096, 64, (4096,), "none", "linear", False),
+        (4096, 2048, 64, (2048, 4096), "halves", "silu_mul", False),
+        (4096, 2048, 256, (2048, 4096), "halves", "silu_mul", False),
+        (4608, 2048, 64, (4096, 4352, 4608), "none", "linear", False),
+        (2048, 2048, 64, (2048,), "adjacent", "linear", False),
+    ],
+)
+def test_tlinear_dynamic_active_slot_mask_cuda_graph(
+    N, K, T, rows, pairing, epi, force_ks2
+):
+    from sglang.srt.lora.backend.blackwell import tlinear
+    from sglang.srt.lora.backend.blackwell.runner import FusedProjection
+
+    dev = torch.device("cuda")
+    sms = torch.cuda.get_device_properties(dev).multi_processor_count
+    g = torch.Generator(device=dev).manual_seed(77)
+    SL = 8
+    slices = len(rows)
+    w = (torch.randn(N, K, device=dev, generator=g) * 0.03).bfloat16().contiguous()
+    x = (torch.randn(T, K, device=dev, generator=g) * 0.5).bfloat16().contiguous()
+    a = (
+        (torch.randn(SL, slices * 32, K, device=dev, generator=g) * 0.03)
+        .bfloat16()
+        .contiguous()
+    )
+    b = (torch.randn(SL, N, 32, device=dev, generator=g) * 0.03).bfloat16().contiguous()
+    bm = b.permute(1, 0, 2).reshape(N, SL * 32).contiguous()
+    ranks = (
+        torch.full((SL,), 32, dtype=torch.int32, device=dev)
+        if slices > 1
+        else torch.tensor([32, 16, 32, 0, 32, 8, 32, 32], dtype=torch.int32, device=dev)
+    )
+    scales = torch.linspace(0.5, 1.5, SL, dtype=torch.float32, device=dev)
+
+    if force_ks2:
+        op = tlinear.TLinear(
+            N, K, T, rows, 2, 2, None, SL, pairing=pairing, cluster=2, epi=epi, tile_t=T
+        )
+    else:
+        ks, a_sp, C, tt = tlinear.plan_bf16_v1(N, K, rows, SL, sms, T, pairing, epi)
+        op = tlinear.TLinear(
+            N,
+            K,
+            T,
+            rows,
+            ks,
+            a_sp,
+            None,
+            SL,
+            pairing=pairing,
+            cluster=C,
+            epi=epi,
+            tile_t=tt,
+        )
+    fn = FusedProjection(op, dev)
+    y = torch.empty(
+        T, N // 2 if epi == "silu_mul" else N, device=dev, dtype=torch.bfloat16
+    )
+    slots_buf = torch.zeros(T, dtype=torch.int32, device=dev)
+    mask_buf = torch.full((1,), 0xFF, dtype=torch.int32, device=dev)
+
+    fn(w, x, a, bm, slots_buf, ranks, scales, y, active_mask=mask_buf)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        fn(w, x, a, bm, slots_buf, ranks, scales, y, active_mask=mask_buf)
+
+    patterns = [
+        torch.full((T,), -1, dtype=torch.int32, device=dev),
+        torch.zeros((T,), dtype=torch.int32, device=dev),
+        torch.full((T,), 7, dtype=torch.int32, device=dev),
+        torch.where(torch.arange(T, device=dev) % 2 == 0, 0, 5).int(),
+        torch.full((T,), 3, dtype=torch.int32, device=dev),
+        torch.arange(T, device=dev, dtype=torch.int32) % SL,
+        torch.full((T,), -1, dtype=torch.int32, device=dev),
+    ]
+    all_ones = torch.full((1,), 0xFF, dtype=torch.int32, device=dev)
+    for sl_t in patterns:
+        slots_buf.copy_(sl_t)
+        m = 0
+        for s_i in range(SL):
+            if int((sl_t == s_i).any().item()) and int(ranks[s_i].item()) > 0:
+                m |= 1 << s_i
+        mask_buf.fill_(m)
+        graph.replay()
+        y_all = torch.empty_like(y)
+        fn(w, x, a, bm, sl_t, ranks, scales, y_all, active_mask=all_ones)
+        torch.cuda.synchronize()
+        assert torch.equal(y, y_all)
+
+
+@pytest.mark.parametrize("T,silu_mul", [(128, False), (256, False), (256, True)])
+def test_midhigh_tc_single_adapter_m_tiling(T, silu_mul):
+    from sglang.srt.lora.backend.blackwell.small_m_bf16 import MidHighTCLoRARunner
+
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(91)
+    SL, N, K = 8, 2048, 4096
+    rows = (N // 2, N) if silu_mul else (N,)
+    slices = len(rows)
+    w = (torch.randn(N, K, device=dev, generator=g) * 0.03).bfloat16().contiguous()
+    x = (torch.randn(T, K, device=dev, generator=g) * 0.5).bfloat16().contiguous()
+    a = (
+        (torch.randn(SL, slices * 32, K, device=dev, generator=g) * 0.03)
+        .bfloat16()
+        .contiguous()
+    )
+    b = (torch.randn(SL, N, 32, device=dev, generator=g) * 0.03).bfloat16().contiguous()
+    ranks = torch.full((SL,), 32, dtype=torch.int32, device=dev)
+    scales = torch.full((SL,), 0.75, dtype=torch.float32, device=dev)
+
+    # All T tokens assigned to single adapter slot 2 (exercises M-tile parallelism).
+    seg_indptr = torch.zeros(SL + 2, dtype=torch.int32, device=dev)
+    seg_indptr[3:] = T
+    seg_wi = torch.tensor(list(range(SL)) + [-1], dtype=torch.int32, device=dev)
+    perm = torch.arange(T, dtype=torch.int32, device=dev)
+
+    runner = MidHighTCLoRARunner(dev, max_t=256)
+    out = runner.forward(
+        x,
+        lambda: torch.nn.functional.linear(x, w),
+        a,
+        b,
+        seg_indptr,
+        seg_wi,
+        perm,
+        ranks,
+        scales,
+        SL + 1,
+        rows,
+        silu_mul=silu_mul,
+    )
+    ref = torch.nn.functional.linear(x.float(), w.float())
+    if silu_mul:
+        half = N // 2
+        g_ref = ref[:, :half] + 0.75 * (
+            (x.float() @ a[2, :32].float().T) @ b[2, :half].float().T
+        )
+        u_ref = ref[:, half:] + 0.75 * (
+            (x.float() @ a[2, 32:].float().T) @ b[2, half:].float().T
+        )
+        ref = torch.nn.functional.silu(g_ref) * u_ref
+    else:
+        ref = ref + 0.75 * ((x.float() @ a[2].float().T) @ b[2].float().T)
+    torch.testing.assert_close(out.float(), ref, atol=2e-2, rtol=2e-2)
+
+
+def test_dual_stream_shared_expert_sm_split_and_midhigh_fallback():
+    from sglang.srt.lora.backend.blackwell import mega_bf16, tlinear
+    from sglang.srt.lora.backend.blackwell.dense_decode import BlackwellBf16DenseDecode
+    from sglang.srt.lora.dense.plan import DenseLoraKind
+    from sglang.srt.lora.utils import Phase
+
+    dev = torch.device("cuda")
+    cap = mega_bf16.SHARED_EXPERT_RESERVED_SMS
+
+    # Shared expert gate_up (I=256, 512) and down (I=256, 512) must fit in C=1 <= reserved SMs.
+    for N, K, rows, pair, epi in [
+        (512, 2048, (256, 512), "halves", "silu_mul"),
+        (1024, 2048, (512, 1024), "halves", "silu_mul"),
+        (2048, 256, (2048,), "none", "linear"),
+        (2048, 512, (2048,), "none", "linear"),
+    ]:
+        ks, a_sp, C, tt = tlinear.plan_bf16_v1(
+            N, K, rows, 8, cap, 64, pair, epi, max_cluster=1
+        )
+        op = tlinear.TLinear(
+            N,
+            K,
+            64,
+            rows,
+            ks,
+            a_sp,
+            None,
+            8,
+            pairing=pair,
+            cluster=C,
+            epi=epi,
+            tile_t=tt,
+        )
+        assert op.C == 1 and op.grid <= cap
+
+    # Larger shared_expert (N=4096) exceeds 20 SMs -> must fall back to MidHighTC, not None!
+    T, N, K, SL = 64, 4096, 512, 8
+    slots = torch.arange(T, dtype=torch.int32, device=dev) % SL
+    ranks = torch.full((SL,), 32, dtype=torch.int32, device=dev)
+    scales = torch.ones((SL,), dtype=torch.float32, device=dev)
+    batch = SimpleNamespace(
+        num_tokens=T,
+        token_slots=slots,
+        lora_ranks=ranks,
+        scalings=scales,
+        use_cuda_graph=False,
+    )
+    backend = SimpleNamespace(
+        device=dev,
+        max_loras_per_batch=SL,
+        batch_info=batch,
+        runner=SimpleNamespace(phase=Phase.DECODE),
+    )
+    sm100 = BlackwellBf16DenseDecode(backend)
+    sm100.on_prepare_batch(
+        [i % SL for i in range(T)], [32] * SL, use_prefill_cuda_graph=False
+    )
+    w = (torch.randn(N, K, device=dev) * 0.02).bfloat16().contiguous()
+    x = torch.randn(T, K, device=dev, dtype=torch.bfloat16)
+    a = (torch.randn(SL, 32, K, device=dev) * 0.02).bfloat16().contiguous()
+    b = (torch.randn(SL, N, 32, device=dev) * 0.02).bfloat16().contiguous()
+    layer = SimpleNamespace(base_layer=SimpleNamespace(weight=w, bias=None))
+    sm100._tlinear_max_grid = cap
+    try:
+        out = sm100.forward_with_base(
+            layer,
+            x,
+            lambda: torch.nn.functional.linear(x, w),
+            a,
+            b,
+            [0, N],
+            kind=DenseLoraKind.LINEAR,
+        )
+    finally:
+        sm100._tlinear_max_grid = None
+    assert out is not None and out.shape == (T, N)
 
 
 if __name__ == "__main__":

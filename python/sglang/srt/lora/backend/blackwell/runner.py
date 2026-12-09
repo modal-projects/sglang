@@ -23,6 +23,9 @@ class FusedProjection:
         )
         self.ready = torch.zeros(1, device=device, dtype=torch.int32)
         self.epoch = torch.zeros(op.grid, device=device, dtype=torch.int32)
+        self._all_slots = torch.full(
+            (1,), (1 << op.n_slots) - 1, device=device, dtype=torch.int32
+        )
         self._f32 = torch.zeros(16, device=device, dtype=torch.float32)
         self._i64 = torch.zeros(16, device=device, dtype=torch.int64)
         self._bf3 = torch.zeros(1, 1, 16, device=device, dtype=torch.bfloat16)
@@ -33,7 +36,20 @@ class FusedProjection:
     def compiled(self):
         return self.fn is not None
 
-    def __call__(self, w, x, a_buf, b_mirror, slots, ranks, scales, y, *, io=None):
+    def __call__(
+        self,
+        w,
+        x,
+        a_buf,
+        b_mirror,
+        slots,
+        ranks,
+        scales,
+        y,
+        *,
+        active_mask=None,
+        io=None,
+    ):
         """y = x @ w.T + per-token BF16 LoRA."""
         import cuda.bindings.driver as cuda
         import cutlass.cute as cute
@@ -52,6 +68,7 @@ class FusedProjection:
             scales,
             self.ready,
             self.epoch,
+            active_mask if active_mask is not None else self._all_slots,
         ]
         if io is not None:
             refs += [

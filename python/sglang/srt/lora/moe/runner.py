@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -64,6 +65,7 @@ class MoeLoraBatch(msgspec.Struct, kw_only=True):
     token_lora_mapping: torch.Tensor  # [T] int, adapter slot per token (-1 = base)
     use_cuda_graph: bool = False  # Graph-stable storage for either graph family.
     is_prefill: bool = False  # MoE plan phase; target verification uses decode.
+    is_decode_phase: bool = True  # False on TARGET_VERIFY / DLLM_EXTEND.
 
     @property
     def max_loras(self) -> int:
@@ -79,6 +81,7 @@ class MoeLoraRunner:
         routed_scaling_factor: float | None,
         activation: ActivationFn = ActivationFn.SILU,
         is_gated: bool = True,
+        swiglu_limit: float | None = None,
         workspace: LoraWorkspace | None = None,
     ) -> None:
         if not providers:
@@ -107,8 +110,10 @@ class MoeLoraRunner:
         self.routed_scaling_factor = routed_scaling_factor
         self.activation = activation
         self.is_gated = is_gated
+        self.swiglu_limit = swiglu_limit
         self.workspace = workspace if workspace is not None else LoraWorkspace()
         self.plans: dict[Phase, SelectedPlan] = {}
+        self._mega_bf16 = None
 
     @classmethod
     def from_layer(
@@ -118,6 +123,7 @@ class MoeLoraRunner:
         workspace: LoraWorkspace | None = None,
         is_shared_outer: bool,
         physical_rank: int,
+        enable_blackwell_mega: bool = False,
     ) -> MoeLoraRunner:
         family = cls._admit(base_layer)
         weight_device = base_layer.w2_weight.device
@@ -156,11 +162,40 @@ class MoeLoraRunner:
             routed_scaling_factor=config.routed_scaling_factor,
             activation=activation,
             is_gated=bool(config.is_gated),
+            swiglu_limit=(
+                float(config.swiglu_limit) if config.swiglu_limit is not None else None
+            ),
             workspace=workspace,
         )
         for sel in plans.values():
             runner.validate_plan(sel.plan, base_gemm_rows=sel.base_gemm_rows)
         runner.plans = dict(plans)
+        if (
+            enable_blackwell_mega
+            and major == 10
+            and family == "bf16"
+            and vendor == "cutedsl"
+        ):
+            from sglang.srt.lora.backend.blackwell.mega_bf16 import MegaBf16DecodeRunner
+
+            runner._mega_bf16 = MegaBf16DecodeRunner.maybe_build(
+                base_layer,
+                family=family,
+                physical_rank=physical_rank,
+                top_k=int(config.top_k),
+                routed_scaling_factor=(
+                    1.0
+                    if config.routed_scaling_factor is None
+                    else float(config.routed_scaling_factor)
+                ),
+                is_gated=bool(config.is_gated),
+                activation_name=activation.value,
+                swiglu_limit=(
+                    float(config.swiglu_limit)
+                    if config.swiglu_limit is not None
+                    else None
+                ),
+            )
         return runner
 
     @staticmethod
@@ -244,18 +279,27 @@ class MoeLoraRunner:
         config = base_layer.moe_runner_config
         # Membership by value: `str in Enum` raises TypeError before Python 3.12.
         supported_activation = config.activation in {fn.value for fn in ActivationFn}
+        bad_swiglu_limit = config.swiglu_limit is not None and (
+            config.activation != ActivationFn.SILU.value
+            or not config.is_gated
+            or not (
+                math.isfinite(float(config.swiglu_limit))
+                and float(config.swiglu_limit) > 0.0
+            )
+        )
         if (
             not supported_activation
             or config.gemm1_alpha is not None
             or config.gemm1_clamp_limit is not None
-            or config.swiglu_limit is not None
+            or bad_swiglu_limit
             or config.apply_router_weight_on_input
             or config.no_combine
             or config.num_fused_shared_experts
         ):
             raise NotImplementedError(
-                "MoE LoRA supports SiLU or ReLU2 (gated or not) without "
-                "fused shared experts, with route weighting owned by finalize"
+                "MoE LoRA supports SiLU (with optional positive finite swiglu_limit) "
+                "or ReLU2 (gated or not) without fused shared experts, with route "
+                "weighting owned by finalize"
             )
         return family
 
@@ -320,6 +364,22 @@ class MoeLoraRunner:
         self.workspace.begin_forward(
             graph_mode=batch.use_cuda_graph, is_prefill_graph=batch.is_prefill
         )
+        if (
+            self._mega_bf16 is not None
+            and not batch.is_prefill
+            and batch.is_decode_phase
+        ):
+            y = self._mega_bf16.run(
+                dispatch_output,
+                batch,
+                alloc_out=lambda: self._allocate_output(
+                    num_tokens=num_tokens,
+                    dtype=hidden_states.dtype,
+                    device=hidden_states.device,
+                ),
+            )
+            if y is not None:
+                return StandardCombineInput(hidden_states=y)
         routes = build_moe_routes(
             selected.plan,
             topk_ids=topk_ids,
@@ -663,6 +723,7 @@ class MoeLoraRunner:
                 act_out,
                 act_pairs,
                 activation=self.activation.value,
+                swiglu_limit=self.swiglu_limit,
                 **({"act_quant": act_quant} if act_quant is not None else {}),
             )
             # Pair-major input needs no gather.
@@ -683,6 +744,7 @@ class MoeLoraRunner:
                 if plan.gate_up_a.output_layout is BridgeLayout.TOKEN_MAJOR
                 else 1
             ),
+            swiglu_limit=self.swiglu_limit,
         )
         if exposes_pair_activation:
             return act_out, act_pairs, None

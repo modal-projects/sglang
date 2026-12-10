@@ -100,6 +100,18 @@ class BaseLoRABackend(LoRABackendLmHeadMixing):
         """Raise before wrapping when this backend cannot execute its targets."""
         pass
 
+    def sync_lora_weights(self, version) -> None:
+        """Called before each batch is prepared with the memory pool's weights version."""
+        pass
+
+    def forward_gate_up_swiglu(self, layer, x: torch.Tensor):
+        """Fused gate/up + LoRA + SiLU*mul in one pass, or None to fall back."""
+        return None
+
+    def forward_attention_inputs(self, layer, x: torch.Tensor, spec):
+        """Fused QKV + LoRA + q/k RMSNorm + RoPE + KV write, or None to fall back."""
+        return None
+
     def forward_with_base(
         self,
         layer,

@@ -147,6 +147,7 @@ class ContiguousRowDomainProvider(MoeBaseProvider):
         activation_lora_input: torch.Tensor,
         *,
         activation: str = "silu",
+        swiglu_limit: float | None = None,
         act_quant: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> None:
         if act_quant is not None:
@@ -162,6 +163,7 @@ class ContiguousRowDomainProvider(MoeBaseProvider):
             gate_first=self.contract.gate_first,
             interleaved=self.contract.interleaved,
             activation=activation,
+            swiglu_limit=swiglu_limit,
             act_quant=(
                 (*act_quant, self.contract.act_quant_group)
                 if act_quant is not None
@@ -182,6 +184,7 @@ class ContiguousRowDomainProvider(MoeBaseProvider):
         bridge_gateup: torch.Tensor | None = None,
         b_gate_up: torch.Tensor | None = None,
         bridge_top_k: int = 1,
+        swiglu_limit: float | None = None,
     ) -> None:
         fused_b_act(
             activation=activation,
@@ -197,6 +200,7 @@ class ContiguousRowDomainProvider(MoeBaseProvider):
             bridge_gateup=bridge_gateup,
             b_gate_up=b_gate_up,
             bridge_top_k=bridge_top_k,
+            swiglu_limit=swiglu_limit,
         )
 
     def gateup_out_shape(self, row_state: ContiguousRowState) -> tuple[int, ...]:

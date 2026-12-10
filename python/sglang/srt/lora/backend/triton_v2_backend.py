@@ -61,6 +61,28 @@ class TritonV2LoRABackend(BaseLoRABackend):
         )
         self.lm_head_runner: DenseLoraRunner | None = None
         self.decode_cuda_graph_batch_info: _BatchInfo | None = None
+        self._sm100 = None
+        if max_loras_per_batch <= 8:
+            # Deferred so non-Blackwell hosts avoid loading CuTeDSL/blackwell helpers.
+            from sglang.srt.lora.backend.blackwell.dense_decode import (
+                BlackwellBf16DenseDecode,
+            )
+
+            self._sm100 = BlackwellBf16DenseDecode.maybe_build(
+                self, server_args=kwargs.get("server_args")
+            )
+
+    @property
+    def sm100_enabled(self) -> bool:
+        return self._sm100 is not None
+
+    @property
+    def is_decode_active(self) -> bool:
+        return (
+            self.batch_info is not None
+            and not self.batch_info.is_prefill
+            and self.runner.phase is Phase.DECODE
+        )
 
     def validate_lora_targets(self, base_model, target_modules: set[str]) -> None:
         if "lm_head" in target_modules and self.lm_head_runner is None:
@@ -77,6 +99,12 @@ class TritonV2LoRABackend(BaseLoRABackend):
         self.runner.reset()
         if self.lm_head_runner is not None:
             self.lm_head_runner.reset()
+        if self._sm100 is not None:
+            self._sm100.reset_batch_state()
+
+    def sync_lora_weights(self, version) -> None:
+        if self._sm100 is not None:
+            self._sm100.sync_lora_weights(version)
 
     def reset_routing_cache(self) -> None:
         self.runner.reset_routes()
@@ -144,6 +172,9 @@ class TritonV2LoRABackend(BaseLoRABackend):
         scalings: list[float],
         lengths: list[int] | None,
     ) -> None:
+        if lengths is None and self._sm100 is not None:
+            self._sm100.fill_decode_batch(batch, weight_indices, lora_ranks, scalings)
+            return
         slots = self.max_loras_per_batch
         requests = len(weight_indices)
         if requests > batch.weight_indices.numel():
@@ -234,6 +265,12 @@ class TritonV2LoRABackend(BaseLoRABackend):
                 self._prepare_lm_head_batch_info(forward_batch, weight_indices)
             )
             self._lm_head_pass_idx = None
+        if self._sm100 is not None:
+            self._sm100.on_prepare_batch(
+                weight_indices,
+                lora_ranks,
+                use_prefill_cuda_graph=use_prefill_cuda_graph,
+            )
 
     def _prepare_lm_head_batch_info(self, forward_batch, weight_indices):
         pruned_lens = get_lm_head_pruned_lens(forward_batch)
@@ -290,6 +327,16 @@ class TritonV2LoRABackend(BaseLoRABackend):
         )
         return self.lm_head_runner
 
+    def forward_gate_up_swiglu(self, layer, x: torch.Tensor):
+        if self._sm100 is None:
+            return None
+        return self._sm100.forward_gate_up_swiglu(layer, x)
+
+    def forward_attention_inputs(self, layer, x: torch.Tensor, spec):
+        if self._sm100 is None:
+            return None
+        return self._sm100.forward_attention_inputs(layer, x, spec)
+
     def forward_with_base(
         self,
         layer,
@@ -304,6 +351,16 @@ class TritonV2LoRABackend(BaseLoRABackend):
         kind: DenseLoraKind = DenseLoraKind.LINEAR,
         pruned_batch_info: _LmHeadBatchInfo | None = None,
     ):
+        if (
+            self._sm100 is not None
+            and pruned_batch_info is None
+            and self.runner.phase is Phase.DECODE
+        ):
+            y = self._sm100.forward_with_base(
+                layer, x, base_fn, lora_a, lora_b, offsets, kind=kind
+            )
+            if y is not None:
+                return all_reduce(y) if all_reduce is not None else y
         runner = self._runner_for(pruned_batch_info)
         plan = runner.plan_for(
             kind,

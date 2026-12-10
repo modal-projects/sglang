@@ -49,6 +49,22 @@ class MoELoRABatchInfo:
 
 
 @dataclass
+class AttentionInputSpec:
+    """Parameters for fused QKV + q/k RMSNorm + RoPE + KV-cache write."""
+
+    positions: torch.Tensor
+    forward_batch: object
+    layer_id: int
+    num_heads: int
+    num_kv_heads: int
+    head_dim: int
+    q_norm: torch.nn.Module
+    k_norm: torch.nn.Module
+    rotary_emb: torch.nn.Module
+    gated: bool = False
+
+
+@dataclass
 class LoRABatchInfo:
     # The forward mode is using CUDA Graph.
     use_cuda_graph: bool
@@ -396,8 +412,9 @@ def get_target_module_name(full_module_name: str, target_modules: Set[str]) -> s
     are substrings), the longest match wins to avoid ambiguity.
     """
     best = None
+    padded = f".{full_module_name}."
     for target_module in target_modules:
-        if target_module in full_module_name:
+        if f".{target_module}." in padded:
             if best is None or len(target_module) > len(best):
                 best = target_module
     if best is not None:

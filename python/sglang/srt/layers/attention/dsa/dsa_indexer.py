@@ -47,11 +47,17 @@ from sglang.srt.layers.attention.dsa.utils import (
 from sglang.srt.layers.attention.graph_variants import DSA_DENSE
 from sglang.srt.layers.attention.mqa_logits_utils import (
     MQA_LOGITS_BYTES_PER_ELEM,
+    MQA_LOGITS_CAPTURE_MAX_BYTES,
     MQA_LOGITS_MAX_BYTES_ROCM,
+    MQA_LOGITS_SCRATCH_MAX_BYTES,
     MQA_LOGITS_STATIC_SKIP_ELEMS,
     MQA_LOGITS_TOTAL_MEM_FRACTION,
+    mqa_logits_aligned_rows_per_chunk,
+    mqa_logits_alloc_bytes,
     mqa_logits_budget_bytes,
     mqa_logits_free_mem_fraction,
+    mqa_logits_paged_chunk_units,
+    mqa_logits_scratch_pool_ctx,
     mqa_logits_should_chunk,
     mqa_logits_static_budget_bytes,
 )
@@ -1182,6 +1188,29 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         weights = torch.nn.functional.pad(weights, (0, target_heads - num_heads))
         return q_fp8, weights, num_heads
 
+    def _mqa_logits(
+        self,
+        q_fp8: torch.Tensor,
+        kv_fp8: Tuple[torch.Tensor, torch.Tensor],
+        weights: torch.Tensor,
+        ks: torch.Tensor,
+        ke: torch.Tensor,
+        *,
+        alloc_ctx=None,
+    ) -> torch.Tensor:
+        q_padded, w_padded, _ = self._pad_heads_for_deep_gemm(q_fp8, weights)
+        fn = resolve_fp8_mqa_logits_fn()
+        use_ctx = alloc_ctx is not None and fn.__name__ != "_fp8_mqa_logits_torch"
+        with alloc_ctx if use_ctx else contextlib.nullcontext():
+            return fn(
+                q_padded,
+                kv_fp8,
+                w_padded,
+                ks,
+                ke,
+                clean_logits=False,
+            )
+
     def _mask_init_and_local_tokens(
         self,
         logits: torch.Tensor,
@@ -1315,11 +1344,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 seqlens_32_2d = seqlens_32.reshape(-1).contiguous().view(-1, 1)
         else:
             seqlens_32_2d = seqlens_32.contiguous().view(-1, 1)
-        if _is_cuda:
-            if schedule_metadata is None:
-                schedule_metadata = resolve_paged_mqa_logits_metadata_fn()(
-                    seqlens_32_2d, blocksize, self.sm_count
-                )
 
         assert len(kv_cache_fp8.shape) == 2
         block_kv = page_size
@@ -1331,133 +1355,229 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         assert len(weights.shape) == 3
         weights = weights.squeeze(2)
 
+        if q_offset == 0:
+            return torch.full(
+                (q_fp8.shape[0], self.index_topk),
+                -1,
+                dtype=torch.int32,
+                device=q_fp8.device,
+            )
+
+        is_target_verify = forward_batch.forward_mode.is_target_verify()
+        use_aiter_paged = self.paged_mqa_logits_backend.is_aiter()
+        uses_deepgemm = not use_aiter_paged and not _is_xpu and not use_cute_dsl
+        request_grouped = use_dg_native or (
+            use_cute_dsl and is_target_verify and next_n >= 2
+        )
+        unit_rows = next_n if request_grouped else 1
+        num_units = B if request_grouped else q_offset
+
         # SM100 DeepGEMM paged MQA requires batch_size <= num_sms; chunk larger batches.
-        def _chunked_fp8_paged_mqa_logits(
-            q: torch.Tensor,
-            kv_cache: torch.Tensor,
-            w: torch.Tensor,
-            context_lens: torch.Tensor,
-            block_table: torch.Tensor,
-            mqa_schedule_metadata: torch.Tensor,
-            max_len: int,
-            clean_logits: bool = False,
-        ) -> torch.Tensor:
-            batch_size, chunk_next_n = q.shape[:2]
-            if batch_size == 0:
-                return torch.empty((0, max_len), dtype=torch.float32, device=q.device)
-            if batch_size <= self.sm_count:
-                return resolve_fp8_paged_mqa_logits_fn()(
-                    q,
-                    kv_cache,
-                    w,
-                    context_lens,
-                    block_table,
-                    mqa_schedule_metadata,
-                    max_len,
-                    clean_logits=clean_logits,
-                )
-            logits_chunks = []
-            for start in range(0, batch_size, self.sm_count):
-                end = min(start + self.sm_count, batch_size)
-                chunk_context_lens = context_lens[start:end]
-                chunk_schedule_metadata = resolve_paged_mqa_logits_metadata_fn()(
-                    chunk_context_lens, blocksize, self.sm_count
-                )
-                logits_chunks.append(
-                    resolve_fp8_paged_mqa_logits_fn()(
-                        q[start:end],
-                        kv_cache,
-                        w[start * chunk_next_n : end * chunk_next_n],
-                        chunk_context_lens,
-                        block_table[start:end],
-                        chunk_schedule_metadata,
-                        max_len,
-                        clean_logits=clean_logits,
+        max_units_backend = self.sm_count if (uses_deepgemm and _is_cuda) else None
+        device_index = q_fp8.device.index if q_fp8.device.index is not None else 0
+
+        def _paged_budget_bytes() -> int:
+            in_capture = (
+                torch.cuda.is_current_stream_capturing()
+                if _is_gfx95_supported
+                else (
+                    get_is_capture_mode()
+                    or (
+                        _is_cuda
+                        and torch.cuda.is_available()
+                        and torch.cuda.is_current_stream_capturing()
                     )
                 )
-            return torch.cat(logits_chunks, dim=0)
+            )
+            if in_capture:
+                budget = mqa_logits_static_budget_bytes(device_index=device_index)
+                return min(budget, MQA_LOGITS_CAPTURE_MAX_BYTES)
+            return self._get_mqa_logits_budget_bytes(device_index)
 
-        if self.paged_mqa_logits_backend.is_aiter():
-            logits = aiter_paged_mqa_logits(
-                q_fp8,
-                kv_cache_fp8,
-                weights,
-                seqlens_32,
-                block_tables,
-                max_seq_len,
-                preshuffle=_use_aiter_preshuffle,
-                kv_block_size=block_kv,
+        chunk_units = mqa_logits_paged_chunk_units(
+            num_units=num_units,
+            unit_rows=unit_rows,
+            max_seq_len=max_seq_len,
+            get_budget_bytes=_paged_budget_bytes,
+            rocm=_is_hip,
+            max_units_per_call=max_units_backend,
+        )
+
+        def _compute_paged_logits_chunk(
+            unit_start: int,
+            unit_end: int,
+            is_chunked: bool,
+        ) -> torch.Tensor:
+            row_start = unit_start * unit_rows
+            row_end = unit_end * unit_rows
+            chunk_rows = row_end - row_start
+            chunk_units_count = unit_end - unit_start
+            chunk_q = q_fp8[row_start:row_end]
+            chunk_w = weights[row_start:row_end]
+            chunk_bt = block_tables[row_start:row_end] if is_chunked else block_tables
+
+            if use_aiter_paged:
+                row_lens = seqlens_32[row_start:row_end]
+                return aiter_paged_mqa_logits(
+                    chunk_q,
+                    kv_cache_fp8,
+                    chunk_w,
+                    row_lens,
+                    chunk_bt,
+                    max_seq_len,
+                    preshuffle=_use_aiter_preshuffle,
+                    kv_block_size=block_kv,
+                )
+            if _is_xpu:
+                chunk_ctx = seqlens_32_2d[row_start:row_end]
+                return sgl_fp8_paged_mqa_logits(
+                    chunk_q,
+                    kv_cache_fp8,
+                    chunk_w,
+                    chunk_ctx,
+                    chunk_bt,
+                    None,
+                    max_seq_len,
+                    clean_logits=False,
+                )
+            if use_cute_dsl:
+                chunk_ctx_1d = metadata.get_seqlens_int32()[unit_start:unit_end]
+                chunk_expand_factor, chunk_atom = dsl_expand_factor, dsl_atom
+                if is_chunked and is_target_verify and next_n >= 2:
+                    chunk_expand_factor, chunk_atom = pick_dsl_expand(
+                        next_n,
+                        batch_size=chunk_units_count,
+                        max_ctx=max_seq_len,
+                        num_sms=self.sm_count,
+                        kernel_atoms=(1, 2, 3, 4),
+                        num_heads=self.n_heads,
+                    )
+                chunk_sched = schedule_metadata
+                if (is_chunked or chunk_sched is None) and not (
+                    is_target_verify and next_n >= 2
+                ):
+                    chunk_sched = resolve_paged_mqa_logits_metadata_fn()(
+                        chunk_ctx_1d.unsqueeze(-1), blocksize, self.sm_count
+                    )
+                return cutedsl_paged_mqa_logits(
+                    chunk_q,
+                    kv_cache_fp8,
+                    chunk_w,
+                    chunk_ctx_1d,
+                    chunk_bt,
+                    chunk_sched,
+                    max_seq_len,
+                    q_offset=chunk_rows,
+                    B=chunk_units_count,
+                    next_n=next_n if request_grouped else 1,
+                    is_target_verify=is_target_verify,
+                    dsl_expand_factor=chunk_expand_factor,
+                    dsl_atom=chunk_atom,
+                    blocksize=blocksize,
+                    sm_count=self.sm_count,
+                    get_paged_mqa_logits_metadata_fn=resolve_paged_mqa_logits_metadata_fn(),
+                )
+            if use_dg_native:
+                chunk_ctx_2d = seqlens_32_2d[unit_start:unit_end]
+                chunk_sched = (
+                    resolve_paged_mqa_logits_metadata_fn()(
+                        chunk_ctx_2d, blocksize, self.sm_count
+                    )
+                    if (is_chunked or schedule_metadata is None)
+                    else schedule_metadata
+                )
+                return deepgemm_paged_mqa_logits_native(
+                    resolve_fp8_paged_mqa_logits_fn(),
+                    chunk_q,
+                    kv_cache_fp8,
+                    chunk_w,
+                    chunk_ctx_2d,
+                    chunk_bt,
+                    chunk_sched,
+                    max_seq_len,
+                    q_offset=chunk_rows,
+                    B=chunk_units_count,
+                    next_n=next_n,
+                )
+            chunk_ctx_2d = seqlens_32_2d[row_start:row_end]
+            chunk_sched = (
+                resolve_paged_mqa_logits_metadata_fn()(
+                    chunk_ctx_2d, blocksize, self.sm_count
+                )
+                if (_is_cuda and (is_chunked or schedule_metadata is None))
+                else schedule_metadata
             )
-        elif _is_xpu:
-            logits = sgl_fp8_paged_mqa_logits(
-                q_fp8[:q_offset],
+            return deepgemm_paged_mqa_logits_split(
+                resolve_fp8_paged_mqa_logits_fn(),
+                chunk_q,
                 kv_cache_fp8,
-                weights[:q_offset],
-                seqlens_32_2d,
-                block_tables,
-                None,
+                chunk_w,
+                chunk_ctx_2d,
+                chunk_bt,
+                chunk_sched,
                 max_seq_len,
-                clean_logits=False,
-            )
-        elif use_cute_dsl:
-            logits = cutedsl_paged_mqa_logits(
-                q_fp8,
-                kv_cache_fp8,
-                weights,
-                metadata.get_seqlens_int32(),
-                block_tables,
-                schedule_metadata,
-                max_seq_len,
-                q_offset=q_offset,
-                B=B,
-                next_n=next_n,
-                is_target_verify=forward_batch.forward_mode.is_target_verify(),
-                dsl_expand_factor=dsl_expand_factor,
-                dsl_atom=dsl_atom,
-                blocksize=blocksize,
-                sm_count=self.sm_count,
-                get_paged_mqa_logits_metadata_fn=resolve_paged_mqa_logits_metadata_fn(),
-            )
-        elif use_dg_native:
-            logits = deepgemm_paged_mqa_logits_native(
-                _chunked_fp8_paged_mqa_logits,
-                q_fp8,
-                kv_cache_fp8,
-                weights,
-                seqlens_32_2d,
-                block_tables,
-                schedule_metadata,
-                max_seq_len,
-                q_offset=q_offset,
-                B=B,
-                next_n=next_n,
-            )
-        else:
-            logits = deepgemm_paged_mqa_logits_split(
-                _chunked_fp8_paged_mqa_logits,
-                q_fp8,
-                kv_cache_fp8,
-                weights,
-                seqlens_32_2d,
-                block_tables,
-                schedule_metadata,
-                max_seq_len,
-                q_offset=q_offset,
+                q_offset=chunk_rows,
             )
 
-        # NOTE(dark): logits should be cleaned in topk_transform
-        self._mask_init_and_local_tokens(logits, seqlens_32)
-        topk_result = metadata.topk_transform(logits, self.index_topk)
-        # Restore possible padding exist in the hidden states.
-        if not _is_hip and q_offset < q_fp8.shape[0]:
-            pad_len = q_fp8.shape[0] - q_offset
-            padding = torch.full(
-                (pad_len, topk_result.shape[1]),
+        def _select_paged_topk_chunk(
+            logits_chunk: torch.Tensor,
+            row_start: int,
+            row_end: int,
+            is_chunked: bool,
+        ) -> torch.Tensor:
+            # NOTE(dark): logits should be cleaned in topk_transform
+            lengths_chunk = seqlens_32[row_start:row_end] if is_chunked else seqlens_32
+            self._mask_init_and_local_tokens(logits_chunk, lengths_chunk)
+            if is_chunked:
+                return metadata.topk_transform(
+                    logits_chunk,
+                    self.index_topk,
+                    ke_offset=lengths_chunk,
+                    row_slice=slice(row_start, row_end),
+                )
+            return metadata.topk_transform(logits_chunk, self.index_topk)
+
+        if chunk_units is None:
+            logits = _compute_paged_logits_chunk(0, num_units, is_chunked=False)
+            topk_result = _select_paged_topk_chunk(
+                logits, 0, q_offset, is_chunked=False
+            )
+            del logits
+            # Restore possible padding exist in the hidden states.
+            if q_offset < q_fp8.shape[0]:
+                pad_len = q_fp8.shape[0] - q_offset
+                padding = torch.full(
+                    (pad_len, topk_result.shape[1]),
+                    -1,
+                    dtype=topk_result.dtype,
+                    device=topk_result.device,
+                )
+                topk_result = torch.cat([topk_result, padding], dim=0)
+            return topk_result
+
+        topk_result = (
+            torch.empty(
+                (q_offset, self.index_topk), dtype=torch.int32, device=q_fp8.device
+            )
+            if q_offset == q_fp8.shape[0]
+            else torch.full(
+                (q_fp8.shape[0], self.index_topk),
                 -1,
-                dtype=topk_result.dtype,
-                device=topk_result.device,
+                dtype=torch.int32,
+                device=q_fp8.device,
             )
-            topk_result = torch.cat([topk_result, padding], dim=0)
+        )
+        for unit_start in range(0, num_units, chunk_units):
+            unit_end = min(unit_start + chunk_units, num_units)
+            row_start = unit_start * unit_rows
+            row_end = unit_end * unit_rows
+            logits_chunk = _compute_paged_logits_chunk(
+                unit_start, unit_end, is_chunked=True
+            )
+            topk_result[row_start:row_end] = _select_paged_topk_chunk(
+                logits_chunk, row_start, row_end, is_chunked=True
+            )
+            del logits_chunk
         return topk_result
 
     def _get_mqa_logits_budget_bytes(self, device_index: int) -> int:
@@ -1467,7 +1587,18 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         # Graph capture cannot sync the host; use the static guard and do not
         # cache it, so the first eager prefill still measures the real budget.
-        if get_is_capture_mode():
+        if (
+            torch.cuda.is_current_stream_capturing()
+            if _is_gfx95_supported
+            else (
+                get_is_capture_mode()
+                or (
+                    _is_cuda
+                    and torch.cuda.is_available()
+                    and torch.cuda.is_current_stream_capturing()
+                )
+            )
+        ):
             return mqa_logits_static_budget_bytes(device_index=device_index)
 
         budget_bytes = mqa_logits_budget_bytes(
@@ -1565,15 +1696,47 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         token_to_batch_idx = metadata.get_token_to_batch_idx()
         q_offset = ks.shape[0]
         k_offset = k_fp8.shape[0]
+        elem_bytes = MQA_LOGITS_BYTES_PER_ELEM
+        use_cuda_scratch = _is_cuda and not _is_hip and not _is_xpu
+        scratch_cap_bytes = 0
+
+        def _get_effective_budget_bytes() -> int:
+            nonlocal scratch_cap_bytes
+            budget = self._get_mqa_logits_budget_bytes(device_index)
+            if use_cuda_scratch:
+                scratch_cap_bytes = min(budget, MQA_LOGITS_SCRATCH_MAX_BYTES)
+                return scratch_cap_bytes
+            return budget
+
         need_chunk, logits_budget_bytes = mqa_logits_should_chunk(
             num_rows=q_offset,
             num_cols=k_offset,
-            get_budget_bytes=lambda: self._get_mqa_logits_budget_bytes(device_index),
+            get_budget_bytes=_get_effective_budget_bytes,
             rocm=_is_hip,
         )
+        if use_cuda_scratch and scratch_cap_bytes > 0 and not need_chunk:
+            total_alloc = mqa_logits_alloc_bytes(
+                num_rows=q_offset,
+                num_cols=k_offset,
+                elem_bytes=elem_bytes,
+            )
+            if total_alloc > scratch_cap_bytes:
+                need_chunk = True
 
         if not need_chunk:
             assert q_fp8[:q_offset].shape[0] != 0
+            alloc_ctx = None
+            if use_cuda_scratch and scratch_cap_bytes > 0:
+                alloc_ctx = mqa_logits_scratch_pool_ctx(
+                    device_index,
+                    alloc_bytes=mqa_logits_alloc_bytes(
+                        num_rows=q_offset,
+                        num_cols=k_offset,
+                        elem_bytes=elem_bytes,
+                    ),
+                    cap_bytes=scratch_cap_bytes,
+                    is_capture_mode=get_is_capture_mode(),
+                )
             with self._with_real_sm_count():
                 if _is_hip:
                     from aiter.ops.triton.fp8_mqa_logits import fp8_mqa_logits
@@ -1602,28 +1765,34 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                         clean_logits=False,
                     )
                 else:
-                    q_padded, w_padded, _ = self._pad_heads_for_deep_gemm(
-                        q_fp8[:q_offset], weights[:q_offset]
-                    )
-                    logits = resolve_fp8_mqa_logits_fn()(
-                        q_padded,
+                    logits = self._mqa_logits(
+                        q_fp8[:q_offset],
                         kv_fp8,
-                        w_padded,
+                        weights[:q_offset],
                         ks,
                         ke,
-                        clean_logits=False,
+                        alloc_ctx=alloc_ctx,
                     )
             assert logits.shape[0] == len(seq_lens_expanded)
             assert logits.shape[1] == k_offset
 
             self._mask_init_and_local_tokens(logits, seq_lens_expanded, ks)
             raw_topk_result = metadata.topk_transform(logits, self.index_topk, ks=ks)
+            del logits
             topk_result[:q_offset] = raw_topk_result
             return topk_result
 
-        bytes_per_row = k_offset * self._MQA_LOGITS_BYTES_PER_ELEM
-        max_rows = max(1, int(logits_budget_bytes // max(bytes_per_row, 1)))
-        max_rows = min(max_rows, q_offset)
+        if use_cuda_scratch and scratch_cap_bytes > 0:
+            max_rows = mqa_logits_aligned_rows_per_chunk(
+                num_rows=q_offset,
+                num_cols=k_offset,
+                budget_bytes=scratch_cap_bytes,
+                elem_bytes=elem_bytes,
+            )
+        else:
+            bytes_per_row = k_offset * self._MQA_LOGITS_BYTES_PER_ELEM
+            max_rows = max(1, int(logits_budget_bytes // max(bytes_per_row, 1)))
+            max_rows = min(max_rows, q_offset)
 
         global_topk_offset = metadata.attn_metadata.topk_indices_offset
         cu_seqlens_q_full = None
@@ -1667,16 +1836,25 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                         clean_logits=False,
                     )
                 else:
-                    q_padded, w_padded, _ = self._pad_heads_for_deep_gemm(
-                        q_fp8[start:end], weights[start:end]
-                    )
-                    logits_chunk = resolve_fp8_mqa_logits_fn()(
-                        q_padded,
+                    alloc_ctx = None
+                    if use_cuda_scratch and scratch_cap_bytes > 0:
+                        alloc_ctx = mqa_logits_scratch_pool_ctx(
+                            device_index,
+                            alloc_bytes=mqa_logits_alloc_bytes(
+                                num_rows=end - start,
+                                num_cols=k_offset,
+                                elem_bytes=elem_bytes,
+                            ),
+                            cap_bytes=scratch_cap_bytes,
+                            is_capture_mode=get_is_capture_mode(),
+                        )
+                    logits_chunk = self._mqa_logits(
+                        q_fp8[start:end],
                         kv_fp8,
-                        w_padded,
+                        weights[start:end],
                         ks[start:end],
                         ke[start:end],
-                        clean_logits=False,
+                        alloc_ctx=alloc_ctx,
                     )
 
             lengths_chunk = seq_lens_expanded[start:end]
@@ -1703,6 +1881,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 batch_idx_list=batch_idx_chunk,
                 topk_indices_offset_override=topk_offset_chunk,
             )
+            del logits_chunk
             topk_result[start:end] = raw_topk_chunk
             start = end
 

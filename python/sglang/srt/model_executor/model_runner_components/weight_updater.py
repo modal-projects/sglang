@@ -28,7 +28,6 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.network import NetworkAddress
 from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
-from sglang.srt.weight_sync.rank_weight_stager import RankWeightStager
 from sglang.srt.weight_sync.tensor_bucket import (
     FlattenedTensorBucket,
     FlattenedTensorMetadata,
@@ -235,6 +234,9 @@ class WeightUpdater:
             active_loader: DefaultModelLoader,
             weight_filter: Optional[Callable[[str], bool]],
         ) -> None:
+            # A half held by an earlier load (a failed one, say) must not pair
+            # with this load's other half.
+            _discard_pending_weight_halves(model)
             active_loader.restore_weights_before_loading(model, target_device)
             weights = active_loader._get_all_weights(self.model_config, model)
             if weight_filter is not None:
@@ -336,6 +338,9 @@ class WeightUpdater:
 
         stager = None
         try:
+            # Lazy import: RankWeightStager pulls in optional zstandard.
+            from sglang.srt.weight_sync.rank_weight_stager import RankWeightStager
+
             with torch.cuda.device(self.gpu_id):
                 stager = RankWeightStager(
                     self.get_model(),
@@ -448,20 +453,25 @@ class WeightUpdater:
 
     def begin_weight_update(self: WeightUpdater) -> None:
         self._assert_direct_update_allowed("begin_weight_update")
-        error = _unsupported_derived_weight_cache_error(self.get_model())
+        model = self.get_model()
+        error = _unsupported_derived_weight_cache_error(model)
         if error is not None:
             raise RuntimeError(error)
         DefaultModelLoader.restore_weights_before_loading(
-            self.get_model(), torch.device(self.device)
+            model, torch.device(self.device)
         )
+        # A load outside a session (startup, update from disk) may have left a
+        # half that would otherwise pair with this session's other half.
+        _discard_pending_weight_halves(model)
 
-    def end_weight_update(self: WeightUpdater, *, run_post_load: bool) -> None:
+    def end_weight_update(self: WeightUpdater, *, run_post_load: bool) -> Optional[str]:
+        """Finish the session; return why the update is incomplete, or None."""
         self._assert_direct_update_allowed("end_weight_update")
+        model = self.get_model()
         if run_post_load:
-            post_load_weights(self.get_model())
-        DefaultModelLoader.postprocess_weights(
-            self.get_model(), torch.device(self.device)
-        )
+            post_load_weights(model)
+        DefaultModelLoader.postprocess_weights(model, torch.device(self.device))
+        return _unpaired_weight_halves_error(model)
 
     def load_weights_from_distributed(
         self: WeightUpdater, named_tensors: List[Tuple[str, torch.Tensor]]
@@ -566,15 +576,46 @@ class WeightUpdater:
                 SGLangCheckpointEngineWorkerExtensionImpl,
             )
 
+            # An IPC update loads its buckets in several load_weights calls with
+            # no session around them: drop halves held from before, and log any
+            # left after.
+            _discard_pending_weight_halves(self.get_model())
             # Create a worker extension that integrates with SGLang's model
             worker = SGLangCheckpointEngineWorkerExtensionImpl(self.get_model_runner())
             worker.update_weights_from_ipc(recv_req.zmq_handles)
+            error = _unpaired_weight_halves_error(self.get_model())
+            if error is not None:
+                logger.error(error)
             return True, "IPC weight update completed successfully"
         except ImportError as e:
             return False, f"IPC weight update failed: ImportError {e}"
         except Exception as e:
             logger.error(f"IPC weight update failed: {e}")
             return False, str(e)
+
+
+def _discard_pending_weight_halves(model: torch.nn.Module) -> List[str]:
+    """Loaders that fuse several checkpoint tensors into one param hold a half
+    until its pair arrives, possibly in a later load_weights call. A wrapper
+    model (a VLM, say) holds such a loader as a submodule."""
+    return [
+        name
+        for module in model.modules()
+        if hasattr(module, "discard_pending_weight_halves")
+        for name in module.discard_pending_weight_halves()
+    ]
+
+
+def _unpaired_weight_halves_error(model: torch.nn.Module) -> Optional[str]:
+    """Drop the halves still waiting for their pair; say which, if any."""
+    pending = _discard_pending_weight_halves(model)
+    if not pending:
+        return None
+    shown = ", ".join(pending[:8]) + (", ..." if len(pending) > 8 else "")
+    return (
+        f"The update sent only one half of {len(pending)} fused weights, "
+        f"so their params keep the old values: {shown}"
+    )
 
 
 def _model_load_weights_direct(model, named_tensors: List[Tuple[str, torch.Tensor]]):
@@ -587,6 +628,18 @@ def _unwrap_tensor(tensor, tp_rank, device):
     if isinstance(tensor, LocalSerializedTensor):
         tensor = tensor.get(tp_rank)
     return tensor.to(device)
+
+
+def unwrap_local_serialized_tensors(named_tensors, device: str):
+    if not any(isinstance(t, LocalSerializedTensor) for _, t in named_tensors):
+        return named_tensors
+    monkey_patch_torch_reductions()
+    tp_rank = get_parallel().tp_rank
+    current_device = torch.get_device_module(device).current_device()
+    return [
+        (name, _unwrap_tensor(tensor, tp_rank=tp_rank, device=current_device))
+        for name, tensor in named_tensors
+    ]
 
 
 @dataclass

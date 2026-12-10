@@ -2,15 +2,22 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import torch
+
 from sglang.srt.managers.io_struct import (
     BeginWeightUpdateReqInput,
     EndWeightUpdateReqInput,
+    ReleaseMemoryOccupationReqInput,
+    ResumeMemoryOccupationReqInput,
     UpdateWeightVersionReqInput,
 )
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.weight_updater import (
     SchedulerWeightUpdaterManager,
     _WeightUpdateSession,
+)
+from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    LocalSerializedTensor,
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -120,6 +127,8 @@ def _runner(result=(True, "ok")):
         "load_weights_from_distributed",
     ):
         getattr(runner.weight_updater, method).return_value = result
+    runner.weight_updater.end_weight_update.return_value = None
+    runner.device = "cpu"
     return runner
 
 
@@ -358,6 +367,129 @@ class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
         self.assertFalse(output.success)
         self.assertIn("begin_weight_update", output.message)
         target.weight_updater.receive_weights_from_distributed.assert_not_called()
+
+    def test_end_reports_an_incomplete_update_and_closes_the_session(self):
+        """A fused param whose other half never arrived keeps old values; the caller must hear it."""
+        target, draft = _runner(), _runner()
+        draft.weight_updater.end_weight_update.return_value = "only one half"
+        manager = self._manager(target, draft)
+
+        output = manager.end_weight_update(EndWeightUpdateReqInput())
+
+        self.assertFalse(output.success)
+        self.assertEqual(output.message, "draft: only one half")
+        target.weight_updater.end_weight_update.assert_called_once()
+        self.assertIsNone(manager._session)
+
+    def test_end_reports_other_ranks_incomplete_update_once(self):
+        """Only rank 0 replies: halves left unpaired on ranks 1 and 2 fail its reply, named once."""
+        manager = self._manager(_runner())
+
+        with patch.object(
+            SchedulerWeightUpdaterManager,
+            "_all_gather",
+            return_value=[None, "target: only one half", "target: only one half"],
+        ):
+            output = manager.end_weight_update(EndWeightUpdateReqInput())
+
+        self.assertFalse(output.success)
+        self.assertEqual(output.message, "target: only one half")
+        self.assertIsNone(manager._session)
+
+
+class TestRepeatedMemoryOccupationRequests(_WeightUpdaterManagerTestBase):
+    def test_a_failed_release_retries_only_unreleased_tags(self):
+        """A tag released before a later tag failed is not released again on retry."""
+        manager = self._manager(Mock(), session=False)
+        manager.scheduler = None
+        manager.memory_saver_adapter = Mock()
+        manager.memory_saver_adapter.pause.side_effect = [None, RuntimeError, None]
+        manager.flush_cache = Mock()
+        request = ReleaseMemoryOccupationReqInput(tags=["kv_cache", "cuda_graph"])
+
+        with patch("torch.get_device_module"):
+            with self.assertRaises(RuntimeError):
+                manager.release_memory_occupation(request)
+            manager.release_memory_occupation(request)
+            # A third call with all tags already released is a no-op.
+            manager.release_memory_occupation(request)
+
+        self.assertEqual(
+            [c.args[0] for c in manager.memory_saver_adapter.pause.call_args_list],
+            ["kv_cache", "cuda_graph", "cuda_graph"],
+        )
+        self.assertEqual(manager.offload_tags, {"kv_cache", "cuda_graph"})
+
+    def test_a_failed_resume_retries_only_released_tags(self):
+        """A tag resumed before a later tag failed is not resumed again on retry."""
+        manager = self._manager(Mock(), session=False)
+        manager.scheduler = None
+        manager.memory_saver_adapter = Mock()
+        manager.memory_saver_adapter.resume.side_effect = [None, RuntimeError, None]
+        manager.offload_tags.update({"kv_cache", "cuda_graph"})
+        request = ResumeMemoryOccupationReqInput(tags=["kv_cache", "cuda_graph"])
+
+        with self.assertRaises(RuntimeError):
+            manager.resume_memory_occupation(request)
+        manager.resume_memory_occupation(request)
+        # Repeating resume once tags are already resumed does not raise KeyError.
+        manager.resume_memory_occupation(request)
+
+        self.assertEqual(
+            [c.args[0] for c in manager.memory_saver_adapter.resume.call_args_list],
+            ["cuda_graph", "kv_cache", "kv_cache"],
+        )
+        self.assertEqual(manager.offload_tags, set())
+
+
+class TestUnwrapLocalSerializedTensorsOnce(_WeightUpdaterManagerTestBase):
+    def test_unwraps_serialized_tensor_once_across_target_and_draft(self):
+        """CUDA-IPC handles must be rebuilt once, not once per runner."""
+        target, draft = _runner(), _runner()
+        tensor = torch.tensor([1.0, 2.0])
+        serialized = LocalSerializedTensor(values=[b"rank0"])
+        manager = self._manager(target, draft)
+        manager.tp_worker.deserialize_own_rank = lambda payloads: [("w", serialized)]
+
+        with (
+            patch.object(LocalSerializedTensor, "get", return_value=tensor) as get_mock,
+            patch(
+                "sglang.srt.model_executor.model_runner_components.weight_updater."
+                "monkey_patch_torch_reductions"
+            ),
+            patch(
+                "torch.get_device_module",
+                return_value=SimpleNamespace(
+                    current_device=lambda: torch.device("cpu")
+                ),
+            ),
+            get_parallel().override(tp_rank=0, tp_size=1),
+        ):
+            output = manager.update_weights_from_tensor(_request())
+
+        self.assertTrue(output.success)
+        get_mock.assert_called_once_with(0)
+        for runner in (target, draft):
+            named = runner.weight_updater.update_weights_from_tensor.call_args.kwargs[
+                "named_tensors"
+            ]
+            self.assertEqual(len(named), 1)
+            self.assertEqual(named[0][0], "w")
+            self.assertIsInstance(named[0][1], torch.Tensor)
+
+    def test_gemma_load_weights_does_not_mutate_shared_norm_tensor(self):
+        """Sharing an unwrapped tensor across target and draft runners requires out-of-place norm + 1."""
+        from sglang.srt.models.gemma import GemmaForCausalLM
+
+        model = GemmaForCausalLM.__new__(GemmaForCausalLM)
+        param = torch.nn.Parameter(torch.zeros(4), requires_grad=False)
+        model.named_parameters = lambda: iter([("model.norm.weight", param)])
+        shared = torch.tensor([1.0, 2.0, 3.0, 4.0])
+
+        model.load_weights([("model.norm.weight", shared)])
+
+        torch.testing.assert_close(shared, torch.tensor([1.0, 2.0, 3.0, 4.0]))
+        torch.testing.assert_close(param.data, torch.tensor([2.0, 3.0, 4.0, 5.0]))
 
 
 if __name__ == "__main__":

@@ -114,6 +114,7 @@ from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
 from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
 from sglang.srt.layers.utils.layer_list import make_pp_layers
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from sglang.srt.lora.utils import AttentionInputSpec
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -1643,13 +1644,43 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
         """Full attention forward pass."""
-        q, k, v, gate = self._prepare_qkv_gate(
-            positions=positions,
-            hidden_states=hidden_states,
-            forward_batch=forward_batch,
-        )
-
-        attn_output = self.attn(q, k, v, forward_batch)
+        if forward_batch.forward_mode.is_decode() and hasattr(
+            self.qkv_proj, "forward_attention_inputs"
+        ):
+            fused = self.qkv_proj.forward_attention_inputs(
+                hidden_states,
+                AttentionInputSpec(
+                    positions=positions,
+                    forward_batch=forward_batch,
+                    layer_id=self.attn.layer_id,
+                    num_heads=self.num_heads,
+                    num_kv_heads=self.num_kv_heads,
+                    head_dim=self.head_dim,
+                    q_norm=self.q_norm,
+                    k_norm=self.k_norm,
+                    rotary_emb=self.rotary_emb,
+                    gated=bool(self.attn_output_gate),
+                ),
+            )
+            if fused is not None:
+                q, gate = fused
+                attn_output = self.attn(
+                    q, None, None, forward_batch, save_kv_cache=False
+                )
+            else:
+                q, k, v, gate = self._prepare_qkv_gate(
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    forward_batch=forward_batch,
+                )
+                attn_output = self.attn(q, k, v, forward_batch)
+        else:
+            q, k, v, gate = self._prepare_qkv_gate(
+                positions=positions,
+                hidden_states=hidden_states,
+                forward_batch=forward_batch,
+            )
+            attn_output = self.attn(q, k, v, forward_batch)
 
         if self.attn_output_gate:
             if _fp8_tuple_input(self.o_proj, attn_output.shape[0]):

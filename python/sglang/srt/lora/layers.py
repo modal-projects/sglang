@@ -550,6 +550,11 @@ class ColumnParallelLinearWithLoRA(BaseLayerWithLoRA):
 
 
 class MergedColumnParallelLinearWithLoRA(ColumnParallelLinearWithLoRA):
+    def forward_swiglu(self, x: torch.Tensor) -> Optional[torch.Tensor]:
+        if not self.lora_active:
+            return None
+        return self.lora_backend.forward_gate_up_swiglu(self, x)
+
     def __init__(
         self,
         base_layer: MergedColumnParallelLinear,
@@ -698,6 +703,11 @@ class InklingQKVRLinearWithLoRA(MergedColumnParallelLinearWithLoRA):
 
 
 class QKVParallelLinearWithLoRA(ColumnParallelLinearWithLoRA):
+    def forward_attention_inputs(self, x: torch.Tensor, spec):
+        if not self.lora_active:
+            return None
+        return self.lora_backend.forward_attention_inputs(self, x, spec)
+
     def __init__(
         self,
         base_layer: QKVParallelLinear,
@@ -1105,6 +1115,7 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
                 workspace=lora_backend.lora_workspace,
                 is_shared_outer=experts_shared_outer_loras,
                 physical_rank=max_lora_rank,
+                enable_blackwell_mega=getattr(lora_backend, "sm100_enabled", False),
             )
             derived = self._moe_lora_runner.derived_base_weights
             if derived is not None:
@@ -1282,6 +1293,9 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
                 token_lora_mapping=batch_info.token_slots[: batch_info.num_tokens],
                 use_cuda_graph=batch_info.use_cuda_graph,
                 is_prefill=batch_info.is_prefill,
+                is_decode_phase=getattr(
+                    self.lora_backend, "is_decode_active", not batch_info.is_prefill
+                ),
             ),
         )
 

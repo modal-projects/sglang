@@ -29,6 +29,7 @@ from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.lora.utils import (
     ATTN_TP_LORA_MODULE_NAMES,
     EMBEDDING_NAMES,
+    LINEAR_ATTN_TP_LORA_MODULE_NAMES,
     REPLICATED_LINEAR_LORA_NAMES,
     ROW_PARALLELISM_LINEAR_LORA_NAMES,
     LoRAType,
@@ -260,7 +261,9 @@ class LoRAMemoryPool:
                 return False
             if config.lora_added_tokens_size > self.lora_added_tokens_size:
                 return False
-            target_module_names = get_normalized_target_modules(config.target_modules)
+            target_module_names = get_normalized_target_modules(
+                config.target_modules, getattr(self, "base_model", None)
+            )
             if "all" in target_module_names:
                 return True
             return target_module_names.issubset(self.target_modules)
@@ -291,6 +294,12 @@ class LoRAMemoryPool:
             return self.moe_tp_size
         if module_name in ATTN_TP_LORA_MODULE_NAMES:
             return self.attn_tp_size
+        if module_name in LINEAR_ATTN_TP_LORA_MODULE_NAMES:
+            return (
+                self.tp_size
+                if get_parallel().enable_cp_tp_group_sharing
+                else self.attn_tp_size
+            )
         return self.tp_size
 
     def _dense_local_dim(
@@ -313,7 +322,10 @@ class LoRAMemoryPool:
                     hasattr(base_layer, "input_size_per_partition")
                     or hasattr(base_layer, "output_partition_sizes")
                 ):
-                    linears.setdefault((name.rsplit(".", 1)[-1], layer_id), base_layer)
+                    parts = name.split(".")
+                    # Keyed by leaf and by parent-qualified name (e.g. "shared_experts.down_proj").
+                    linears.setdefault((parts[-1], layer_id), base_layer)
+                    linears.setdefault((".".join(parts[-2:]), layer_id), base_layer)
             self._dense_linears = linears
         base_layer = linears.get((module_name, layer_idx))
         if base_layer is None:

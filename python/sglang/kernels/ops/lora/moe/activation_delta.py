@@ -87,6 +87,7 @@ def _act_delta_kernel(
     ERR_MSE: tl.constexpr,
     ERR_FAST: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    SWIGLU_LIMIT: tl.constexpr = 0.0,
 ):
     pair_idx_int32 = tl.program_id(0)
     pair_idx = pair_idx_int32.to(tl.int64)
@@ -116,6 +117,8 @@ def _act_delta_kernel(
             # The delta is always contiguous [gate | up].
             dg = tl.load(delta_row + offs, mask=mask & valid, other=0.0).to(tl.float32)
             g += dg
+        if SWIGLU_LIMIT > 0.0:
+            g = tl.minimum(g, SWIGLU_LIMIT)
         act = apply_activation(g, ACTIVATION_TYPE)
         if NUM_SLICES == 2:
             u = tl.load(gateup_row + up_offs, mask=mask & valid, other=0.0).to(
@@ -128,6 +131,8 @@ def _act_delta_kernel(
                     other=0.0,
                 ).to(tl.float32)
                 u += du
+            if SWIGLU_LIMIT > 0.0:
+                u = tl.maximum(tl.minimum(u, SWIGLU_LIMIT), -SWIGLU_LIMIT)
             act = act * u
         act_bf16 = act.to(act_out_ptr.dtype.element_ty)
 
@@ -254,6 +259,7 @@ def act_delta(
     gate_first: bool = True,
     interleaved: bool = False,
     activation: str = "silu",
+    swiglu_limit: float | None = None,
     act_quant: tuple[torch.Tensor, torch.Tensor, int] | BlockScaledRows | None = None,
 ) -> None:
     """Add LoRA deltas, apply activation, and optionally quantize the down input.
@@ -304,5 +310,6 @@ def act_delta(
         QUANT_GROUP=group,
         WHOLE_ROW=whole_row,
         BLOCK_SIZE=block_size,
+        SWIGLU_LIMIT=float(swiglu_limit) if swiglu_limit is not None else 0.0,
         **blockscaled,
     )

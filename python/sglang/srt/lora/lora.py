@@ -151,7 +151,7 @@ class LoRAAdapter(nn.Module):
 
         # Get normalized target modules for filtering
         normalized_target_modules = get_normalized_target_modules(
-            self.config.target_modules
+            self.config.target_modules, self.base_model
         )
         for name, loaded_weight in loader._get_weights_iterator(
             DefaultModelLoader.Source(
@@ -164,7 +164,7 @@ class LoRAAdapter(nn.Module):
 
     def initialize_weights_from_tensors(self, tensors: Dict[str, torch.Tensor]):
         normalized_target_modules = get_normalized_target_modules(
-            self.config.target_modules
+            self.config.target_modules, self.base_model
         )
         for name, tensor in tensors.items():
             self._process_weight(name, tensor, normalized_target_modules)
@@ -209,7 +209,12 @@ class LoRAAdapter(nn.Module):
             )
 
     def _normalize_weights(self):
+        normalize_model_weights = getattr(
+            self.base_model, "normalize_lora_layer_weights", None
+        )
         for layer in self.layers:
+            if normalize_model_weights is not None:
+                normalize_model_weights(layer.weights)
             weight_names = list(layer.weights.keys())
             self.normalize_qkv_proj(weight_names, layer.weights)
             self.normalize_inkling_qkvr_proj(weight_names, layer.weights)

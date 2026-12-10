@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -129,6 +130,7 @@ class MoeLoraRunner:
         routed_scaling_factor: float | None,
         activation: ActivationFn = ActivationFn.SILU,
         is_gated: bool = True,
+        swiglu_limit: float | None = None,
         workspace: LoraWorkspace | None = None,
     ) -> None:
         if not providers:
@@ -162,6 +164,7 @@ class MoeLoraRunner:
         self.routed_scaling_factor = routed_scaling_factor
         self.activation = activation
         self.is_gated = is_gated
+        self.swiglu_limit = swiglu_limit
         self.workspace = workspace if workspace is not None else LoraWorkspace()
         self.plans: dict[Phase, SelectedPlan] = {}
 
@@ -257,6 +260,9 @@ class MoeLoraRunner:
             routed_scaling_factor=config.routed_scaling_factor,
             activation=activation,
             is_gated=bool(config.is_gated),
+            swiglu_limit=(
+                float(config.swiglu_limit) if config.swiglu_limit is not None else None
+            ),
             workspace=workspace,
         )
         for sel in plans.values():
@@ -282,6 +288,11 @@ class MoeLoraRunner:
                 ),
                 is_gated=bool(config.is_gated),
                 activation_name=activation.value,
+                swiglu_limit=(
+                    float(config.swiglu_limit)
+                    if config.swiglu_limit is not None
+                    else None
+                ),
             )
         if plans:
             _log_selection(plan_key, plans, runner.providers)
@@ -315,11 +326,19 @@ class MoeLoraRunner:
         config = base_layer.moe_runner_config
         # Membership by value: `str in Enum` raises TypeError before Python 3.12.
         supported_activation = config.activation in {fn.value for fn in ActivationFn}
+        bad_swiglu_limit = config.swiglu_limit is not None and (
+            config.activation != ActivationFn.SILU.value
+            or not config.is_gated
+            or not (
+                math.isfinite(float(config.swiglu_limit))
+                and float(config.swiglu_limit) > 0.0
+            )
+        )
         if (
             not supported_activation
             or config.gemm1_alpha is not None
             or config.gemm1_clamp_limit is not None
-            or config.swiglu_limit is not None
+            or bad_swiglu_limit
             or config.apply_router_weight_on_input
             or config.no_combine
             or config.num_fused_shared_experts
@@ -510,6 +529,7 @@ class MoeLoraRunner:
             act_out,
             None,
             activation=self.activation.value,
+            swiglu_limit=self.swiglu_limit,
         )
         down_out = provider.down_output(row_state, self.workspace)
         provider.down(row_state, act_out, down_out)
@@ -788,6 +808,7 @@ class MoeLoraRunner:
                 act_out,
                 act_pairs,
                 activation=self.activation.value,
+                swiglu_limit=self.swiglu_limit,
             )
             # Pair-major input needs no gather.
             return act_out, act_pairs, None
@@ -807,6 +828,7 @@ class MoeLoraRunner:
                 if plan.gate_up_a.output_layout is BridgeLayout.TOKEN_MAJOR
                 else 1
             ),
+            swiglu_limit=self.swiglu_limit,
         )
         if exposes_pair_activation:
             return act_out, act_pairs, None

@@ -114,10 +114,13 @@ PRESERVED_LORA_TARGET_NAMES = frozenset({"self_attn.gate_proj"})
 
 def get_normalized_target_modules(
     target_modules: Union[str, Iterable[str]],
+    base_model: Optional[object] = None,
 ) -> set[str]:
     """
     Mapping a list of target module name to names of the normalized LoRA weights.
     Handles both base module names (e.g., "gate_proj") and prefixed module names (e.g., "feed_forward.gate_proj").
+    A base model may define ``lora_target_module_aliases`` to map leaf names
+    to its own normalized names ahead of the generic mapping.
 
     The attention gate must be named "self_attn.gate_proj"; bare "gate_proj"
     maps only to the MLP/MoE gate_up_proj.
@@ -160,6 +163,7 @@ def get_normalized_target_modules(
         "weights_proj": "indexer.weights_proj",
     }
 
+    aliases = getattr(base_model, "lora_target_module_aliases", None) or {}
     result = set()
     for name in target_modules:
         qualified_name = ".".join(name.split(".")[-2:])
@@ -167,6 +171,8 @@ def get_normalized_target_modules(
             result.add(qualified_name)
             continue
         base_name = name.split(".")[-1]
-        normalized_name = params_mapping.get(base_name, base_name)
+        normalized_name = aliases.get(base_name) or params_mapping.get(
+            base_name, base_name
+        )
         result.add(normalized_name)
     return result

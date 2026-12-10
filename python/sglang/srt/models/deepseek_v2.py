@@ -171,6 +171,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
     get_embedding_tp_kwargs,
 )
+from sglang.srt.lora.layers import BaseLayerWithLoRA, check_lora_input
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -393,11 +394,13 @@ class DeepseekV2MLP(nn.Module):
             # fp8 (q, scale) of x for the gate_up GEMM instead of re-quantizing
             # inside the fp8 linear method. q rows may be padded to a multiple
             # of 4; the caller slices the MLP output back.
+            check_lora_input(self.gate_up_proj, gateup_pre_quant)
             gate_up, _ = self.gate_up_proj(gateup_pre_quant)
         else:
             if (
                 gemm_output_zero_allocator is not None
                 and x.shape[0] <= 256
+                and not isinstance(self.gate_up_proj, BaseLayerWithLoRA)
                 and getattr(self.gate_up_proj, "weight", None) is not None
                 and self.gate_up_proj.weight.dtype == torch.uint8
             ):
@@ -406,6 +409,7 @@ class DeepseekV2MLP(nn.Module):
                 ).view(x.shape[0], self.gate_up_proj.output_size_per_partition)
                 x = (x, None, y)
 
+            check_lora_input(self.gate_up_proj, x)
             gate_up, _ = self.gate_up_proj(x)
 
         if _is_sail and self.allow_fused_down:
@@ -426,6 +430,7 @@ class DeepseekV2MLP(nn.Module):
             and getattr(self.down_proj, "weight", None) is not None
             and self.down_proj.weight.dtype == torch.uint8
             and hasattr(self.down_proj, "weight_scale_inv")
+            and not isinstance(self.down_proj, BaseLayerWithLoRA)
         ):
             M, N = gate_up.shape
             down_input_fp8 = gate_up.new_empty((M, N // 2), dtype=torch.float8_e4m3fn)
@@ -516,6 +521,7 @@ class DeepseekV2MLP(nn.Module):
                 silu_and_mul_clamp(gate_up, x, float(self.swiglu_limit))
         else:
             x = self.act_fn(gate_up)
+        check_lora_input(self.down_proj, x)
         x, _ = self.down_proj(x)
         return x
 
@@ -1905,7 +1911,11 @@ class DeepseekV2MoE(nn.Module):
         pre_quant_input: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ):
         if (hidden_states.shape[0] > 0) and (self.num_fused_shared_experts == 0):
-            if pre_quant_input is None and _is_hip:
+            if (
+                pre_quant_input is None
+                and _is_hip
+                and not isinstance(self.shared_experts.gate_up_proj, BaseLayerWithLoRA)
+            ):
                 # the gfx950 FFN norm launch's fp8 + ue8m0 of these rows
                 pre_quant_input = getattr(hidden_states, "_hip_mxfp8_operand", None)
             if pre_quant_input is not None:
@@ -1975,6 +1985,8 @@ class DeepseekV2MoE(nn.Module):
         if self.shared_experts_weight_block_size != [128, 128]:
             return False, "shared weight block size != [128, 128]"
         gate_up = self.shared_experts.gate_up_proj
+        if isinstance(gate_up, BaseLayerWithLoRA):
+            return False, "shared gate_up has LoRA"
         if not isinstance(gate_up.quant_method, Fp8LinearMethod):
             return False, "shared gate_up quant method not Fp8LinearMethod"
         linear_fn = gate_up.quant_method.w8a8_block_fp8_linear

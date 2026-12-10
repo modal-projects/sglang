@@ -348,8 +348,9 @@ def get_target_module_name(full_module_name: str, target_modules: Set[str]) -> s
     are substrings), the longest match wins to avoid ambiguity.
     """
     best = None
+    padded = f".{full_module_name}."
     for target_module in target_modules:
-        if target_module in full_module_name:
+        if f".{target_module}." in padded:
             if best is None or len(target_module) > len(best):
                 best = target_module
     if best is not None:
@@ -367,6 +368,9 @@ ROW_PARALLELISM_LINEAR_LORA_NAMES = [
     "down_proj_moe",
     "down_proj_shared_moe",
     "wo_ud",
+    # DeepSeek-V4
+    "self_attn.wo_b",
+    "shared_experts.down_proj",
 ]
 DSA_INDEXER_LORA_NAMES = frozenset(
     {"indexer.wq_b", "indexer.wk", "indexer.weights_proj"}
@@ -375,8 +379,14 @@ REPLICATED_LINEAR_LORA_NAMES = [
     "fused_qkv_a_proj_with_mqa",
     "fc1_latent_proj",
     "fc2_latent_proj",
+    "f_a_proj",
+    "g_a_proj",
     *DSA_INDEXER_LORA_NAMES,
+    # DeepSeek-V4
+    "self_attn.wqkv_a",
 ]
+# Fused q_a + kv_a projections; LoRA B splits into two slices at q_lora_rank.
+FUSED_QKV_A_LORA_NAMES = frozenset({"fused_qkv_a_proj_with_mqa", "wqkv_a"})
 # Attention-projection LoRA modules shard on the attention-TP group, which
 # under attention DP is `attn_tp_size = tp_size // attn_dp_size` rather
 # than the outer TP size. in_proj / in_proj_qkvz (linear-attention hybrids)
@@ -394,8 +404,13 @@ ATTN_TP_LORA_MODULE_NAMES = frozenset(
         "in_proj",
         "in_proj_qkvz",
         "self_attn.gate_proj",
+        # DeepSeek-V4
+        "self_attn.wq_b",
+        "self_attn.wo_b",
     }
 )
+# Linear-attention projections sharded on linear_attn_parallel_group() ("tp" under CP-TP sharing, else "attn_tp").
+LINEAR_ATTN_TP_LORA_MODULE_NAMES = frozenset({"b_proj", "f_b_proj", "g_b_proj"})
 
 # Normalized module names that the LoRA system fully supports
 # (i.e. get_hidden_dim, init_buffers, and init_lora_modules can handle them).
@@ -418,6 +433,16 @@ _KNOWN_LORA_TARGET_MODULES = frozenset(
         "fused_qkv_a_proj_with_mqa",
         "q_b_proj",
         "kv_b_proj",
+        "b_proj",
+        "f_a_proj",
+        "f_b_proj",
+        "g_a_proj",
+        "g_b_proj",
+        "self_attn.wqkv_a",
+        "self_attn.wq_b",
+        "self_attn.wo_b",
+        "shared_experts.gate_up_proj",
+        "shared_experts.down_proj",
     }
     | DSA_INDEXER_LORA_NAMES
     | PRESERVED_LORA_TARGET_NAMES

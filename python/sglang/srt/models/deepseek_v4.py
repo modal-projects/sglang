@@ -141,6 +141,9 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from sglang.srt.lora import deepseek_v4_targets as v4_lora
+from sglang.srt.lora.layers import BaseLayerWithLoRA, check_lora_input
+from sglang.srt.lora.utils import get_default_hidden_dim, get_stacked_multiply
 from sglang.srt.managers.mm_utils import (
     embed_mm_inputs,
     pad_mm_tokens,
@@ -226,6 +229,7 @@ from sglang.srt.runtime_context import (
     get_device,
     get_exec,
     get_forward,
+    get_lora,
     get_parallel,
     get_platform,
 )
@@ -1237,6 +1241,8 @@ class MqaAttentionBase(nn.Module):
     def use_flashinfer_mxfp8_wo_b(self) -> bool:
         """Whether wo_b consumes FlashInfer-swizzled MXFP8, so wo_a can fuse the
         quantization into its epilogue. Not known until wo_b's weights load."""
+        if isinstance(self.wo_b, BaseLayerWithLoRA):
+            return False
         # Test harnesses stand non-module objects in for wo_b, so the fetch must
         # tolerate a missing quant_method (isinstance(None, ...) is False).
         quant_method = getattr(self.wo_b, "quant_method", None)
@@ -1391,7 +1397,8 @@ class MqaAttentionBase(nn.Module):
         # The indexer needs the BF16 normalized row; wq_b needs the quantized one.
         if _is_hip:
             return _hip.q_norm_for_wq_b(self, q)
-        method = self.wq_b.quant_method
+        # None when LoRA wraps wq_b, which keeps its input in BF16.
+        method = getattr(self.wq_b, "quant_method", None)
         if (
             _is_cuda
             and self.is_dsv41
@@ -1664,7 +1671,9 @@ class MQALayer(MqaAttentionBase):
         )
 
         self.mega_wq_b_permuted = (
-            self.n_local_heads in (64, 128) and self._wq_b_uses_flashinfer_mxfp8()
+            self.n_local_heads in (64, 128)
+            and not get_lora().enable_lora
+            and self._wq_b_uses_flashinfer_mxfp8()
         )
         if self.mega_wq_b_permuted:
             method = self.wq_b.quant_method
@@ -1693,10 +1702,14 @@ class MQALayer(MqaAttentionBase):
         self.mega_wo_a = quantize_wo_a(interleave_output_columns(wo_a))
 
     def accepts_deepgemm_mxfp8_input(self) -> bool:
-        return self.fuse_wqa_wkv and self.wqkv_a.deepgemm_mxfp8_input
+        if isinstance(self.wqkv_a, BaseLayerWithLoRA):
+            return False
+        return self.fuse_wqa_wkv and getattr(self.wqkv_a, "deepgemm_mxfp8_input", False)
 
     def _wq_b_uses_flashinfer_mxfp8(self) -> bool:
-        method = self.wq_b.quant_method
+        if isinstance(self.wq_b, BaseLayerWithLoRA):
+            return False
+        method = getattr(self.wq_b, "quant_method", None)
         backend = getattr(method, "mxfp8_dense_backend", None)
         return bool(
             (
@@ -1745,7 +1758,11 @@ class MQALayer(MqaAttentionBase):
         )
 
     def _mega_mxfp8_output(self, rows: int) -> bool:
-        return self.wo_b.deepgemm_mxfp8_input and mhc.fused_mxfp8_rows(rows)
+        if isinstance(self.wo_b, BaseLayerWithLoRA):
+            return False
+        return getattr(
+            self.wo_b, "deepgemm_mxfp8_input", False
+        ) and mhc.fused_mxfp8_rows(rows)
 
     def _mega_core(
         self,
@@ -1828,6 +1845,7 @@ class MQALayer(MqaAttentionBase):
             method = getattr(linear, "quant_method", None)
             return bool(
                 linear is not None
+                and not isinstance(linear, BaseLayerWithLoRA)
                 and getattr(method, "mxfp8_dense_backend", None)
                 in (
                     Mxfp8DenseGemmBackend.FLASHINFER_CUTEDSL,
@@ -1864,6 +1882,7 @@ class MQALayer(MqaAttentionBase):
         positions: torch.Tensor,
         q_out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        check_lora_input(self.wq_b, q)
         q, _ = self.wq_b(q)
         q = q.view(-1, self.n_local_heads, self.head_dim)
         if self.use_mega_attention:
@@ -2431,6 +2450,7 @@ class MQALayer(MqaAttentionBase):
                 q_lora_quant = q_for_wqb
             else:
                 q_lora, q_for_wqb = self._normalize_q_lora(q_lora)
+                check_lora_input(self.wq_b, q_for_wqb)
                 q, _ = self.wq_b(q_for_wqb)
 
             kv = (
@@ -2756,6 +2776,8 @@ class MQALayer(MqaAttentionBase):
     ) -> Union[torch.Tensor, mhc.AttnOutput]:
         if not get_attn_tp_context().input_scattered and x.shape[0] == 0:
             return x
+        if x_quant is not None:
+            check_lora_input(self.wqkv_a if self.fuse_wqa_wkv else self.wq_a, x_quant)
 
         attn_backend = get_attn_backend()
         if TYPE_CHECKING:
@@ -2810,7 +2832,11 @@ class MQALayer(MqaAttentionBase):
                     # Other MXFP8 backends may share mutable GEMM workspace.
                     and (
                         _is_gfx95_supported
-                        or getattr(self.wq_b.quant_method, "mxfp8_dense_backend", None)
+                        or getattr(
+                            getattr(self.wq_b, "quant_method", None),
+                            "mxfp8_dense_backend",
+                            None,
+                        )
                         == Mxfp8DenseGemmBackend.FLASHINFER_CUTEDSL
                     )
                 )
@@ -3272,6 +3298,7 @@ class MQALayer(MqaAttentionBase):
             fused_o = _hip.fused_wo_b(self, o)
             if fused_o is not None:
                 return fused_o
+        check_lora_input(self.wo_b, o)
         o, _ = self.wo_b(
             o.flatten(1) if isinstance(o, torch.Tensor) else o,
             skip_all_reduce=defer_all_reduce,
@@ -5297,6 +5324,41 @@ class DeepseekV4ForCausalLM(
             )
 
         return input_ids, input_embeds
+
+    # LoRA covers the attention projections and the unfused shared experts.
+    lora_target_module_aliases = v4_lora.TARGET_MODULE_ALIASES
+
+    def normalize_lora_layer_weights(self, weights: Dict[str, torch.Tensor]) -> None:
+        v4_lora.normalize_layer_weights(
+            weights, self.config.q_lora_rank, self.config.head_dim
+        )
+
+    def get_hidden_dim(self, module_name: str, layer_idx: int) -> Tuple[int, int]:
+        dims = v4_lora.hidden_dims(module_name, self.config)
+        if dims is None:
+            return get_default_hidden_dim(module_name, self.config, layer_idx)
+        return dims
+
+    def get_stacked_multiply(self, module_name: str) -> int:
+        return v4_lora.STACKED_MULTIPLY.get(module_name) or get_stacked_multiply(
+            module_name
+        )
+
+    def validate_lora_target_modules(self, target_modules: Set[str]) -> None:
+        model = getattr(self, "model", None)
+        mega_fused_shared = model is not None and any(
+            getattr(m, "mega_shared_l1_weights", None) is not None
+            for m in model.modules()
+        )
+        v4_lora.validate_target_modules(
+            target_modules,
+            quantized=self.quant_config is not None,
+            cuda=_is_cuda,
+            attn_cp_size=get_parallel().attn_cp_size,
+            fuse_wqa_wkv=envs.SGLANG_OPT_FUSE_WQA_WKV.get(),
+            fused_shared_experts=bool(self.num_fused_shared_experts)
+            or mega_fused_shared,
+        )
 
     def forward(
         self,

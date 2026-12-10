@@ -7,6 +7,10 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+
+from sglang.kernels.ops.lora.common.routing import build_route
+from sglang.kernels.ops.lora.moe.activation_delta import act_delta
+from sglang.kernels.ops.lora.moe.fused_act import fused_b_act
 from sglang.srt.lora.backend.blackwell import mega_bf16, tlinear
 from sglang.srt.lora.backend.blackwell.dense_decode import SHARED_EXPERT_RESERVED_SMS
 from sglang.srt.lora.backend.blackwell.runner import FusedProjection
@@ -759,6 +763,232 @@ def test_dual_stream_sm_split_unaligned_slots_and_fallback_guards():
         )
         is None
     )
+
+
+def test_swiglu_limit_mega_and_act_delta():
+    """Verify GLM-5.3 swiglu_limit=10.0 clamping in MegaTExperts, act_delta, and fused_b_act."""
+    E, I, H, K, S, T, R = 16, 256, 2048, 4, 4, 32, 32
+    limit = 10.0
+    g = torch.Generator(device=DEVICE).manual_seed(1028)
+
+    # Non-finite or non-positive swiglu_limit must be rejected at admission.
+    dummy = SimpleNamespace(
+        w13_weight=torch.empty(E, 2 * I, H, dtype=torch.bfloat16, device=DEVICE),
+        w2_weight=torch.empty(E, H, I, dtype=torch.bfloat16, device=DEVICE),
+        num_local_experts=E,
+    )
+    for bad in (0.0, -1.0, float("nan"), float("inf")):
+        assert (
+            mega_bf16.MegaBf16DecodeRunner.maybe_build(
+                dummy,
+                family="bf16",
+                physical_rank=R,
+                top_k=K,
+                routed_scaling_factor=1.0,
+                is_gated=True,
+                activation_name="silu",
+                swiglu_limit=bad,
+            )
+            is None
+        )
+
+    # Scale inputs so gate and up routinely exceed +-10.0 and clamping is exercised.
+    x = (torch.randn(T, H, device=DEVICE, generator=g) * 0.4).bfloat16()
+    w13 = (torch.randn(E, 2 * I, H, device=DEVICE, generator=g) * 0.35).bfloat16()
+    w2 = (torch.randn(E, H, I, device=DEVICE, generator=g) * 0.05).bfloat16()
+    a_gu = (torch.randn(S, E, 2 * R, H, device=DEVICE, generator=g) * 0.1).bfloat16()
+    b_gu = (torch.randn(S, E, 2 * I, R, device=DEVICE, generator=g) * 0.1).bfloat16()
+    a_d = (torch.randn(S, E, R, I, device=DEVICE, generator=g) * 0.05).bfloat16()
+    b_d = (torch.randn(S, E, H, R, device=DEVICE, generator=g) * 0.05).bfloat16()
+    ids = (
+        torch.rand(T, E, device=DEVICE, generator=g)
+        .argsort(-1)[:, :K]
+        .contiguous()
+        .int()
+    )
+    weights = torch.softmax(torch.randn(T, K, device=DEVICE, generator=g), -1)
+    slots = torch.tensor(
+        [(-1 if i % 4 == 0 else i % S) for i in range(T)],
+        device=DEVICE,
+        dtype=torch.int32,
+    )
+
+    base = SimpleNamespace(w13_weight=w13, w2_weight=w2, num_local_experts=E)
+    runner = mega_bf16.MegaBf16DecodeRunner(
+        base, top_k=K, routed_scaling_factor=1.0, swiglu_limit=limit
+    )
+    dispatch = SimpleNamespace(
+        hidden_states=x, topk_output=SimpleNamespace(topk_ids=ids, topk_weights=weights)
+    )
+    batch = MoeLoraBatch(
+        gate_up_lora_a=a_gu,
+        gate_up_lora_b=b_gu,
+        down_lora_a=a_d,
+        down_lora_b=b_d,
+        token_lora_mapping=slots,
+        use_cuda_graph=False,
+        is_prefill=False,
+    )
+    y = runner.run(dispatch, batch)
+    assert y is not None
+
+    ref = torch.zeros(T, H, device=DEVICE)
+    clamped_count = 0
+    for t in range(T):
+        s = int(slots[t])
+        xx = x[t].float()
+        for j in range(K):
+            e = int(ids[t, j])
+            gu = w13[e].float() @ xx
+            if s >= 0:
+                gu[:I] += b_gu[s, e, :I].float() @ (a_gu[s, e, :R].float() @ xx)
+                gu[I:] += b_gu[s, e, I:].float() @ (a_gu[s, e, R:].float() @ xx)
+            clamped_count += int(
+                (gu[:I] > limit).sum().item() + (gu[I:].abs() > limit).sum().item()
+            )
+            gate = torch.clamp(gu[:I], max=limit)
+            up = torch.clamp(gu[I:], min=-limit, max=limit)
+            act = (torch.nn.functional.silu(gate) * up).bfloat16().float()
+            out_e = w2[e].float() @ act
+            if s >= 0:
+                out_e = out_e + b_d[s, e].float() @ (a_d[s, e].float() @ act)
+            ref[t] += weights[t, j] * out_e
+    assert clamped_count > 0
+    rel_err = ((y.float() - ref).norm() / ref.norm()).item()
+    assert rel_err < 5e-3, f"clamped MegaTExperts rel_err={rel_err:.6f}"
+    # Verify clamping actually changed the output (unclamped runner must differ strongly).
+    unclamped = mega_bf16.MegaBf16DecodeRunner(
+        base, top_k=K, routed_scaling_factor=1.0, swiglu_limit=None
+    ).run(dispatch, batch)
+    assert ((unclamped.float() - ref).norm() / ref.norm()).item() > 0.1
+
+    # Also verify Triton act_delta with swiglu_limit=10.0 on [-25, +25] values.
+    gateup_rows = (
+        torch.randn(T * K, 2 * I, device=DEVICE, generator=g) * 15.0
+    ).bfloat16()
+    delta = (torch.randn(T, K, 2 * I, device=DEVICE, generator=g) * 5.0).bfloat16()
+    act_out = torch.empty(T * K, I, device=DEVICE, dtype=torch.bfloat16)
+    act_pairs = torch.empty(T, K, I, device=DEVICE, dtype=torch.bfloat16)
+    pair_to_row = torch.arange(T * K, device=DEVICE, dtype=torch.int32)
+    act_delta(
+        gateup_rows,
+        delta,
+        act_out,
+        act_pairs,
+        pair_to_row,
+        ids,
+        num_local_experts=E,
+        activation="silu",
+        swiglu_limit=limit,
+    )
+    gu_ref = gateup_rows.float() + delta.view(T * K, 2 * I).float()
+    expected = (
+        torch.nn.functional.silu(torch.clamp(gu_ref[:, :I], max=limit))
+        * torch.clamp(gu_ref[:, I:], min=-limit, max=limit)
+    ).bfloat16()
+    torch.testing.assert_close(act_out, expected, atol=0.05, rtol=0.02)
+    torch.testing.assert_close(act_pairs.view(T * K, I), expected, atol=0.05, rtol=0.02)
+
+    # Verify fused_b_act (ActFamily.B_ACTIVATION) applies the same swiglu_limit clamp.
+    bridge = (torch.randn(T * K, 2 * R, device=DEVICE, generator=g) * 0.8).bfloat16()
+    b_gu_big = (
+        torch.randn(S, E, 2 * I, R, device=DEVICE, generator=g) * 0.8
+    ).bfloat16()
+    route = build_route(
+        slots, group_ids=ids, groups_per_slot=E, max_loras=S, block_size=16
+    )
+    fused_rows = torch.empty(T * K, I, device=DEVICE, dtype=torch.bfloat16)
+    fused_pairs = torch.empty(T, K, I, device=DEVICE, dtype=torch.bfloat16)
+    fused_b_act(
+        activation="silu",
+        base_gateup=gateup_rows,
+        act_rows=fused_rows,
+        act_pairs=fused_pairs,
+        pair_to_row=pair_to_row,
+        routing=route,
+        num_local_experts=E,
+        gate_first=True,
+        interleaved=False,
+        config={
+            "BLOCK_SIZE_W": 64,
+            "BLOCK_SIZE_K": 32,
+            "GROUP_SIZE_M": 4,
+            "num_warps": 4,
+            "num_stages": 2,
+        },
+        bridge_gateup=bridge,
+        b_gate_up=b_gu_big.flatten(0, 1),
+        bridge_top_k=1,
+        swiglu_limit=limit,
+    )
+    fused_ref = torch.empty(T * K, I, device=DEVICE, dtype=torch.float32)
+    for t in range(T):
+        s = int(slots[t])
+        for j in range(K):
+            p = t * K + j
+            e = int(ids[t, j])
+            gv = gateup_rows[p, :I].float()
+            uv = gateup_rows[p, I:].float()
+            if s >= 0:
+                gv = gv + b_gu_big[s, e, :I].float() @ bridge[p, :R].float()
+                uv = uv + b_gu_big[s, e, I:].float() @ bridge[p, R:].float()
+            fused_ref[p] = torch.nn.functional.silu(
+                torch.clamp(gv, max=limit)
+            ) * torch.clamp(uv, min=-limit, max=limit)
+    torch.testing.assert_close(fused_rows.float(), fused_ref, atol=0.1, rtol=0.03)
+    torch.testing.assert_close(
+        fused_pairs.view(T * K, I).float(), fused_ref, atol=0.1, rtol=0.03
+    )
+
+
+@pytest.mark.parametrize("T", [4, 64])
+@pytest.mark.parametrize(
+    ("N", "K", "rows"),
+    [
+        (1792, 5120, (1280, 1792)),  # DeepSeek-V4 wqkv_a
+        (4096, 1280, (4096,)),  # DeepSeek-V4 wq_b (TP=8)
+        (576, 5120, (288, 576)),  # DeepSeek-V4 shared_experts.gate_up_proj (TP=8)
+    ],
+)
+def test_quantized_base_small_m_and_midhigh_tc_parity(T, N, K, rows):
+    """FP8/quantized dense layers run SmallM (T<=8) and MidHighTC (T>8) via base_fn."""
+    g = torch.Generator(device=DEVICE).manual_seed(1100 + T + N)
+    x = (torch.randn(T, K, device=DEVICE, generator=g) * 0.5).bfloat16().contiguous()
+    w_bf16 = (
+        (torch.randn(N, K, device=DEVICE, generator=g) * K**-0.5)
+        .bfloat16()
+        .contiguous()
+    )
+    w_fp8 = w_bf16.to(torch.float8_e4m3fn)
+    a, b = _pool(len(rows), K, N, 1200 + T + N, ranks_list=MIXED_RANKS)
+    slots = torch.tensor(
+        [(-1 if i % 5 == 0 else i % SLOTS) for i in range(T)],
+        device=DEVICE,
+        dtype=torch.int32,
+    )
+    be = _make_backend(T, slots, ranks_list=MIXED_RANKS)
+    # Simulate an FP8 quantized base linear whose base_fn computes the FP8 GEMM.
+    layer = SimpleNamespace(base_layer=SimpleNamespace(weight=w_fp8, bias=None))
+    y = be._sm100.forward_with_base(
+        layer,
+        x,
+        lambda: torch.nn.functional.linear(x, w_fp8.to(torch.bfloat16)),
+        a,
+        b,
+        (0, *rows),
+        kind=DenseLoraKind.LINEAR,
+    )
+    assert y is not None
+    ref = _reference(
+        x,
+        w_fp8.to(torch.bfloat16).float(),
+        a,
+        b,
+        slots,
+        (0, *rows),
+        ranks_list=MIXED_RANKS,
+    )
+    assert ((y.float() - ref).norm() / ref.norm()).item() < 5e-3
 
 
 if __name__ == "__main__":

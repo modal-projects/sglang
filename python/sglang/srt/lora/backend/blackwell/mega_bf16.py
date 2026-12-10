@@ -8,6 +8,7 @@ Prefill and out-of-contract shapes fall straight through to ``lora_cutedsl``.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import time
 import weakref
@@ -393,6 +394,7 @@ class MegaTExperts:
         a_experts=0,
         grid_cap=116,
         nt=16,
+        clamp=0.0,
     ):
         assert inter % 128 == 0 and hidden % 256 == 0
         assert nt in (8, 16, 32)
@@ -400,6 +402,7 @@ class MegaTExperts:
         self.I = inter
         self.H = hidden
         self.NT = int(nt)
+        self.clamp = float(clamp)
         self.NA = 2
         self.m_gu = inter // 128
         self.m_dn = hidden // 256
@@ -1988,6 +1991,11 @@ class MegaTExperts:
             mm, t = cd[i]
             gv = r0[i]
             uv = r1[i]
+            if cutlass.const_expr(self.clamp > 0.0):
+                gv = cute.arch.fmin(gv, f32(self.clamp))
+                uv = cute.arch.fmax(
+                    cute.arch.fmin(uv, f32(self.clamp)), -f32(self.clamp)
+                )
             sout[t, mm] = (
                 gv
                 * cute.arch.rcp_approx(f32(1.0) + cute.math.exp(-gv, fastmath=True))
@@ -2084,8 +2092,8 @@ def _get_prep(T_max, K, E, H, I, SL, R, device, nt):
     return _PREPS[key]
 
 
-def _get_kernel(E, I, H, MB, SL, EA, device, nt):
-    key = (E, I, H, MB, SL, EA, BF16_GRID, nt, device)
+def _get_kernel(E, I, H, MB, SL, EA, device, nt, clamp=0.0):
+    key = (E, I, H, MB, SL, EA, BF16_GRID, nt, float(clamp), device)
     if key not in _KERNELS:
         sms = torch.cuda.get_device_properties(device).multi_processor_count
         mg = MegaTExperts(
@@ -2098,6 +2106,7 @@ def _get_kernel(E, I, H, MB, SL, EA, device, nt):
             a_experts=EA,
             grid_cap=BF16_GRID,
             nt=nt,
+            clamp=clamp,
         )
         _KERNELS[key] = dict(mega=mg, fn=None)
     return _KERNELS[key]
@@ -2137,13 +2146,21 @@ class _MegaLayerState:
 class MegaBf16DecodeRunner:
     """Blackwell BF16 decode accelerator attached to MoeLoraRunner (prefill uses lora_cutedsl)."""
 
-    def __init__(self, base_layer, *, top_k: int, routed_scaling_factor: float):
+    def __init__(
+        self,
+        base_layer,
+        *,
+        top_k: int,
+        routed_scaling_factor: float,
+        swiglu_limit: float | None = None,
+    ):
         self.base_layer = base_layer
         w13 = base_layer.w13_weight
         self.E, i2, self.H = w13.shape
         self.I = i2 // 2
         self.K = int(top_k)
         self.rscale = float(routed_scaling_factor)
+        self.clamp = 0.0 if swiglu_limit is None else float(swiglu_limit)
         self._state: _MegaLayerState | None = None
 
     @classmethod
@@ -2157,10 +2174,15 @@ class MegaBf16DecodeRunner:
         routed_scaling_factor: float,
         is_gated: bool,
         activation_name: str,
+        swiglu_limit: float | None = None,
     ):
         if not enabled() or family != "bf16" or physical_rank != 32:
             return None
         if not is_gated or activation_name != "silu":
+            return None
+        if swiglu_limit is not None and not (
+            math.isfinite(float(swiglu_limit)) and float(swiglu_limit) > 0.0
+        ):
             return None
         w13 = getattr(base_layer, "w13_weight", None)
         w2 = getattr(base_layer, "w2_weight", None)
@@ -2188,6 +2210,7 @@ class MegaBf16DecodeRunner:
             base_layer,
             top_k=top_k,
             routed_scaling_factor=routed_scaling_factor,
+            swiglu_limit=swiglu_limit,
         )
 
     def run(self, dispatch_output, batch, alloc_out=None):
@@ -2232,7 +2255,7 @@ class MegaBf16DecodeRunner:
         nt = 8 if T <= 64 else 16
         prep = _get_prep(_t_max(T), self.K, self.E, self.H, self.I, SL, 32, dev, nt)
         EA = a_gu.shape[1]
-        k = _get_kernel(self.E, self.I, self.H, prep.MB, SL, EA, dev, nt)
+        k = _get_kernel(self.E, self.I, self.H, prep.MB, SL, EA, dev, nt, self.clamp)
         if k["fn"] is None and torch.cuda.is_current_stream_capturing():
             return None
 

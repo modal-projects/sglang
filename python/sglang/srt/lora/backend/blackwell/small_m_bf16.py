@@ -159,7 +159,7 @@ def _small_m_expand_add_kernel(
                 d1 = tl.sum(bv * z1[None, :], axis=1)
                 d2 = tl.sum(bv * z2[None, :], axis=1)
                 yv += tl.where(m_off < R0, d0, tl.where(m_off < R1, d1, d2))
-        tl.store(out_ptr + o_row + m_off, yv.to(tl.bfloat16), mask=m_mask)
+        tl.store(out_ptr + o_row + m_off, yv.to(out_ptr.dtype.element_ty), mask=m_mask)
 
 
 class SmallMLoRARunner:
@@ -227,6 +227,9 @@ class SmallMLoRARunner:
         y_base = base_fn()
         if isinstance(y_base, tuple):
             y_base = y_base[0]
+        assert y_base.ndim == 2 and y_base.shape[0] == T and y_base.shape[1] >= N, (
+            f"base_fn shape mismatch: got {tuple(y_base.shape)}, expected ({T}, >={N})"
+        )
         if y_base.stride(-1) != 1:
             y_base = y_base.contiguous()
         cur.wait_stream(self._stream)
@@ -380,7 +383,7 @@ def _seg_expand_tc_kernel(
         yv = tl.dot((zv * scale).to(tl.bfloat16), bv, yv, out_dtype=tl.float32)
         tl.store(
             out_ptr + tok[:, None] * stride_om + n_off[None, :],
-            yv.to(tl.bfloat16),
+            yv.to(out_ptr.dtype.element_ty),
             mask=m_mask[:, None] & n_mask[None, :],
         )
 
@@ -537,12 +540,18 @@ class MidHighTCLoRARunner:
         y_base = base_fn()
         if isinstance(y_base, tuple):
             y_base = y_base[0]
+        assert y_base.ndim == 2 and y_base.shape[0] == T and y_base.shape[1] >= N, (
+            f"base_fn shape mismatch: got {tuple(y_base.shape)}, expected ({T}, >={N})"
+        )
         if y_base.stride(-1) != 1:
             y_base = y_base.contiguous()
         cur.wait_stream(self._stream)
 
         out_n = N // 2 if silu_mul else N
+        r0 = slice_rows[0] if slices >= 2 else N
         bn = 64 if out_n <= 2048 else 128
+        if slices == 2 and not silu_mul and r0 % bn != 0:
+            bn = 64 if r0 % 64 == 0 else 32
         bm = 16 if T <= 128 else 32
         # Zero-init silu_mul output so padded decode CUDA-graph tail rows stay finite.
         out = (
@@ -550,7 +559,6 @@ class MidHighTCLoRARunner:
             if silu_mul
             else y_base
         )
-        r0 = slice_rows[0] if slices >= 2 else N
         _seg_expand_tc_kernel[(n_segs, triton.cdiv(out_n, bn), triton.cdiv(T, bm))](
             y_base,
             z_buf,

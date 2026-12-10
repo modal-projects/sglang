@@ -1702,13 +1702,22 @@ class Glm5NextForConditionalGeneration(nn.Module):
     fall_back_to_pt_during_load = False
 
     def get_hidden_dim(self, module_name: str, layer_idx: int):
-        if self.config.is_kda_layer(layer_idx):
-            linear = self.config.linear_attn_config
-            width = linear["num_heads"] * linear["head_dim"]
-            if module_name == "qkv_proj":
-                return self.config.hidden_size, 3 * width
-            if module_name == "o_proj":
-                return width, self.config.hidden_size
+        linear = getattr(self.config, "linear_attn_config", None)
+        if linear is not None:
+            head_dim = linear["head_dim"]
+            num_heads = linear["num_heads"]
+            width = num_heads * head_dim
+            if module_name in ("f_a_proj", "g_a_proj"):
+                return self.config.hidden_size, head_dim
+            if module_name in ("f_b_proj", "g_b_proj"):
+                return head_dim, width
+            if module_name == "b_proj":
+                return self.config.hidden_size, num_heads
+            if self.config.is_kda_layer(layer_idx):
+                if module_name == "qkv_proj":
+                    return self.config.hidden_size, 3 * width
+                if module_name == "o_proj":
+                    return width, self.config.hidden_size
         return get_default_hidden_dim(module_name, self.config, layer_idx)
 
     def __init__(

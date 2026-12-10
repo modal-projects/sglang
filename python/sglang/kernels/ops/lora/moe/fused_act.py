@@ -118,6 +118,7 @@ def _b_act_kernel(
     VEC: tl.constexpr,
     PACK_E2M1: tl.constexpr,
     NVFP4: tl.constexpr,
+    SWIGLU_LIMIT: tl.constexpr = 0.0,
 ):
     pid = tl.program_id(0)
     # Keep the tile count constexpr for grouped scheduling.
@@ -190,14 +191,20 @@ def _b_act_kernel(
         mask=base_valid[:, None] & w_mask[None, :],
         other=0.0,
     ).to(tl.float32)
-    act = apply_activation(base_gate + delta_gate, activation_type)
+    g_val = base_gate + delta_gate
+    if SWIGLU_LIMIT > 0.0:
+        g_val = tl.minimum(g_val, SWIGLU_LIMIT)
+    act = apply_activation(g_val, activation_type)
     if num_slices == 2:
         base_up = tl.load(
             base_ptr + dst_rows[:, None] * stride_pm + up_cols[None, :] * stride_pn,
             mask=base_valid[:, None] & w_mask[None, :],
             other=0.0,
         ).to(tl.float32)
-        act = act * (base_up + delta_up)
+        u_val = base_up + delta_up
+        if SWIGLU_LIMIT > 0.0:
+            u_val = tl.maximum(tl.minimum(u_val, SWIGLU_LIMIT), -SWIGLU_LIMIT)
+        act = act * u_val
     value = act.to(act_rows_ptr.dtype.element_ty)
     tl.store(
         act_rows_ptr + dst_rows[:, None] * stride_am + w_offsets[None, :] * stride_an,
@@ -258,6 +265,7 @@ def fused_b_act(
     bridge_gateup: torch.Tensor,
     b_gate_up: torch.Tensor,
     bridge_top_k: int = 1,
+    swiglu_limit: float | None = None,
     act_quant: BlockScaledRows | None = None,
 ) -> None:
     """Fuse gate/up LoRA-B and activation.
@@ -323,6 +331,7 @@ def fused_b_act(
         block_k=int(config["BLOCK_SIZE_K"]),
         group_m=int(config["GROUP_SIZE_M"]),
         store_pair_act=act_pairs is not None,
+        SWIGLU_LIMIT=float(swiglu_limit) if swiglu_limit is not None else 0.0,
         num_warps=int(config["num_warps"]),
         num_stages=int(config["num_stages"]),
         **quant,

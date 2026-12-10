@@ -20,6 +20,7 @@ import os
 import weakref
 
 import torch
+
 from sglang.srt.lora.backend.blackwell.small_m_bf16 import (
     MidHighTCLoRARunner,
     SmallMLoRARunner,
@@ -298,10 +299,8 @@ class BlackwellBf16DenseDecode:
             self._tc_valid and self._tc_bs == T and T <= MAX_TOKENS and slices <= 2
         ):
             return False
-        if slices == 2 and not silu_mul:
-            bn = 64 if N <= 2048 else 128
-            if rows[0] % bn != 0:
-                return False
+        if slices == 2 and not silu_mul and rows[0] % 32 != 0:
+            return False
         return True
 
     def _use_midhigh_tc(
@@ -402,24 +401,31 @@ class BlackwellBf16DenseDecode:
         T = self._decode_tokens(x)
         if T is None:
             return None
-        base = layer.base_layer
-        w = getattr(base, "weight", None)
         if (
-            w is None
-            or getattr(base, "bias", None) is not None
-            or w.dtype != torch.bfloat16
-            or not w.is_contiguous()
-            or lora_a.dtype != torch.bfloat16
+            lora_a.dtype != torch.bfloat16
             or lora_b.dtype != torch.bfloat16
+            or lora_b.shape[-1] != RANK
+            or lora_a.shape[0] > 8
+            or lora_a.shape[1] % RANK
         ):
             return None
-        N, K = w.shape
-        if lora_b.shape[-1] != RANK or lora_a.shape[0] > 8 or lora_a.shape[1] % RANK:
-            return None
         slices = lora_a.shape[1] // RANK
+        N = lora_b.shape[1]
+        K = lora_a.shape[2]
         rows = tuple(int(o) for o in offsets[1:])
-        if len(rows) != slices or rows[-1] != N:
+        if len(rows) != slices or rows[-1] != N or x.shape[1] != K:
             return None
+        base = layer.base_layer
+        w = getattr(base, "weight", None)
+        is_bf16_w = (
+            w is not None
+            and getattr(base, "bias", None) is None
+            and w.dtype == torch.bfloat16
+            and w.is_contiguous()
+            and w.shape == (N, K)
+        )
+        # SmallM and MidHighTC delegate base GEMM to base_fn() and never read
+        # base.weight, so they accelerate quantized (FP8/MXFP8/NVFP4) bases too.
         if (
             base_fn is not None
             and 1 <= T <= SMALL_M_MAX
@@ -430,6 +436,10 @@ class BlackwellBf16DenseDecode:
         ):
             return self._run_small_m(
                 x, base_fn, lora_a, lora_b, rows, T, silu_mul=False
+            )
+        if not is_bf16_w:
+            return self._maybe_midhigh_tc(
+                x, base_fn, lora_a, lora_b, T, N, K, rows, silu_mul=False, force=True
             )
         if self._tlinear_max_grid is None:
             out = self._maybe_midhigh_tc(

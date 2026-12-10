@@ -262,6 +262,7 @@ class CuteDslFp8MaskedProvider(_CuteDslFp8Mixin, MaskedRowDomainProvider):
         activation_lora_input: torch.Tensor,
         *,
         activation: str = "silu",
+        swiglu_limit: float | None = None,
     ) -> None:
         self._act_kernel(
             gateup_out,
@@ -274,6 +275,7 @@ class CuteDslFp8MaskedProvider(_CuteDslFp8Mixin, MaskedRowDomainProvider):
             gate_first=self.contract.gate_first,
             interleaved=self.contract.interleaved,
             activation=activation,
+            swiglu_limit=swiglu_limit,
             act_quant=(row_state.act_fp8, row_state.act_scale, QUANT_GROUP),
         )
         row_state.act_quant_ready = True

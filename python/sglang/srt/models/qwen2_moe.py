@@ -242,6 +242,11 @@ class Qwen2MoeMLP(nn.Module):
         self,
         x,
     ):
+        fused_swiglu = getattr(self.gate_up_proj, "forward_swiglu", None)
+        act = fused_swiglu(x) if fused_swiglu is not None else None
+        if act is not None:
+            x, _ = self.down_proj(act)
+            return x
         gate_up, _ = self.gate_up_proj(x)
         if self._enable_silu_fp4_quant_fusion and not isinstance(gate_up, tuple):
             x, _ = self.down_proj(self._silu_fp4_quant_fused(gate_up))
@@ -761,13 +766,31 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             return router_output, shared_output
 
         self.alt_stream.wait_stream(current_stream)
-        shared_output = (
-            self._forward_shared_experts(
-                hidden_states.clone(), apply_gate=not use_fused_gate
-            )
-            if self.shared_expert is not None
-            else None
+        _bw_backend = getattr(self.experts, "lora_backend", None)
+        _sm100 = getattr(_bw_backend, "_sm100", None)
+        _mega_runner = getattr(
+            getattr(self.experts, "_moe_lora_runner", None), "_mega_bf16", None
         )
+        _mega_decode = (
+            _sm100 is not None
+            and getattr(_bw_backend, "is_decode_active", False)
+            and _mega_runner is not None
+            and hidden_states.shape[0] <= _sm100.MAX_TOKENS
+        )
+        if self.shared_expert is not None:
+            # Cap dual-stream shared_expert TLinear to the SMs reserved by MegaTExperts.
+            if _mega_decode:
+                _sm100._tlinear_max_grid = _sm100.SHARED_EXPERT_RESERVED_SMS
+            try:
+                shared_output = self._forward_shared_experts(
+                    hidden_states if _mega_decode else hidden_states.clone(),
+                    apply_gate=not use_fused_gate,
+                )
+            finally:
+                if _mega_decode:
+                    _sm100._tlinear_max_grid = None
+        else:
+            shared_output = None
 
         # ===== TO BE REFACTORED ====
         # Shared-add overlap (SGLANG_OPT_LORA_SHARED_ADD_OVERLAP): hand the add to the LoRA
@@ -785,10 +808,36 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 staged = True
         # ===== END TO BE REFACTORED ====
 
-        with torch.cuda.stream(self.alt_stream):
-            router_output = self._forward_router_experts(hidden_states)
+        # On decode, gate shared_output overlapped with MegaTExperts on alt_stream
+        # and fuse the add into _finalize_kernel.
+        bw_fuse_shared = (
+            _mega_decode and shared_output is not None and use_fused_gate and not staged
+        )
+        mega_bf16 = None
+        if bw_fuse_shared:
+            from sglang.srt.lora.backend.blackwell import mega_bf16
+
+            shared_output = self._gate_shared_output_out_of_place(
+                hidden_states, shared_output
+            )
+            shared_output.record_stream(self.alt_stream)
+            shared_done_ev = current_stream.record_event()
+            mega_bf16.PENDING_SHARED_ADD[0] = (shared_output, shared_done_ev)
+
+        try:
+            with torch.cuda.stream(self.alt_stream):
+                router_output = self._forward_router_experts(hidden_states)
+        finally:
+            if bw_fuse_shared:
+                consumed = mega_bf16.PENDING_SHARED_ADD[0] is None
+                mega_bf16.PENDING_SHARED_ADD[0] = None
 
         current_stream.wait_stream(self.alt_stream)
+
+        if bw_fuse_shared:
+            if not consumed:
+                router_output.add_(shared_output)
+            shared_output = None
 
         if staged and unstage_shared_expert_add() is None:
             # The dispatch consumed the staging (add already enqueued); skip the caller's add.

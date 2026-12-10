@@ -123,6 +123,7 @@ class MaskedRowDomainProvider(MoeBaseProvider):
         activation_lora_input: torch.Tensor,
         *,
         activation: str = "silu",
+        swiglu_limit: float | None = None,
     ) -> None:
         self._act_kernel(
             gateup_out,
@@ -135,6 +136,7 @@ class MaskedRowDomainProvider(MoeBaseProvider):
             gate_first=self.contract.gate_first,
             interleaved=self.contract.interleaved,
             activation=activation,
+            swiglu_limit=swiglu_limit,
         )
 
     def fused_act(
@@ -150,6 +152,7 @@ class MaskedRowDomainProvider(MoeBaseProvider):
         bridge_gateup: torch.Tensor | None = None,
         b_gate_up: torch.Tensor | None = None,
         bridge_top_k: int = 1,
+        swiglu_limit: float | None = None,
     ) -> None:
         self._fused_act(
             activation=activation,
@@ -165,6 +168,7 @@ class MaskedRowDomainProvider(MoeBaseProvider):
             bridge_gateup=bridge_gateup,
             b_gate_up=b_gate_up,
             bridge_top_k=bridge_top_k,
+            swiglu_limit=swiglu_limit,
         )
 
     def gateup_out_shape(self, row_state: MaskedRowState) -> tuple[int, ...]:

@@ -1,3 +1,4 @@
+import itertools
 import logging
 import re
 from typing import (
@@ -44,6 +45,7 @@ from sglang.srt.utils import is_pin_memory_available
 from sglang.srt.utils.hf_transformers_utils import AutoConfig
 
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
+_POOL_ID_COUNTER = itertools.count(1)
 
 logger = logging.getLogger(__name__)
 
@@ -215,6 +217,9 @@ class LoRAMemoryPool:
 
         # Lora uid -> buffer idx in memory pool
         self.uid_to_buffer_id: Dict[Optional[str], int] = {}
+        # Monotonic pool id + weight version so backends refresh mirrors without id() reuse.
+        self.pool_id = next(_POOL_ID_COUNTER)
+        self.weights_version = 0
 
         # Buffer idx -> lora uid in memory pool
         # All uids are initialized as `EmptySlot` for empty buffer slots
@@ -924,6 +929,7 @@ class LoRAMemoryPool:
 
     def _clear_buffer_slot_for_base(self, buffer_id: int) -> None:
         """Make an evicted slot safe for graph-captured base-model replay."""
+        self.weights_version += 1
         for buffers in (*self.A_buffer.values(), *self.B_buffer.values()):
             for tensor in buffers:
                 if tensor is not None:
@@ -959,6 +965,8 @@ class LoRAMemoryPool:
         lora_embed_tokens_module: Optional[BaseLayerWithLoRA],
         lora_lm_head_module: Optional[BaseLayerWithLoRA],
     ):
+        self.weights_version += 1
+
         def load_lora_weight_tensor(
             buffer_view: torch.Tensor, weight: Optional[torch.Tensor]
         ):

@@ -105,6 +105,7 @@ from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from sglang.srt.lora.utils import AttentionInputSpec
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -885,11 +886,18 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             DUAL_STREAM_TOKEN_THRESHOLD = 1024
 
         seq_len, _ = hidden_states.shape
+        # Avoid launching two uncapped spin-waiting Blackwell TLinear kernels concurrently.
+        _bw_gdn_decode = any(
+            getattr(getattr(m, "lora_backend", None), "sm100_enabled", False)
+            and getattr(getattr(m, "lora_backend", None), "is_decode_active", False)
+            for m in (self.in_proj_qkvz, self.in_proj_ba)
+        )
         if (
             self.alt_stream is not None
             and get_is_capture_mode()
             and seq_len < DUAL_STREAM_TOKEN_THRESHOLD
             and _gdn_use_alt_stream
+            and not _bw_gdn_decode
         ):
             current_stream = torch.cuda.current_stream()
             self.alt_stream.wait_stream(current_stream)
@@ -1626,13 +1634,43 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
         """Full attention forward pass."""
-        q, k, v, gate = self._prepare_qkv_gate(
-            positions=positions,
-            hidden_states=hidden_states,
-            forward_batch=forward_batch,
-        )
-
-        attn_output = self.attn(q, k, v, forward_batch)
+        if forward_batch.forward_mode.is_decode() and hasattr(
+            self.qkv_proj, "forward_attention_inputs"
+        ):
+            fused = self.qkv_proj.forward_attention_inputs(
+                hidden_states,
+                AttentionInputSpec(
+                    positions=positions,
+                    forward_batch=forward_batch,
+                    layer_id=self.attn.layer_id,
+                    num_heads=self.num_heads,
+                    num_kv_heads=self.num_kv_heads,
+                    head_dim=self.head_dim,
+                    q_norm=self.q_norm,
+                    k_norm=self.k_norm,
+                    rotary_emb=self.rotary_emb,
+                    gated=bool(self.attn_output_gate),
+                ),
+            )
+            if fused is not None:
+                q, gate = fused
+                attn_output = self.attn(
+                    q, None, None, forward_batch, save_kv_cache=False
+                )
+            else:
+                q, k, v, gate = self._prepare_qkv_gate(
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    forward_batch=forward_batch,
+                )
+                attn_output = self.attn(q, k, v, forward_batch)
+        else:
+            q, k, v, gate = self._prepare_qkv_gate(
+                positions=positions,
+                hidden_states=hidden_states,
+                forward_batch=forward_batch,
+            )
+            attn_output = self.attn(q, k, v, forward_batch)
 
         if self.attn_output_gate:
             if _fp8_tuple_input(self.o_proj, attn_output.shape[0]):

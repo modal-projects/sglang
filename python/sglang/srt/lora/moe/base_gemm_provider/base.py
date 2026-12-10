@@ -125,6 +125,7 @@ class MoeBaseProvider:
         activation_lora_input: torch.Tensor,
         *,
         activation: str = "silu",
+        swiglu_limit: float | None = None,
     ) -> None:
         raise NotImplementedError
 
@@ -141,6 +142,7 @@ class MoeBaseProvider:
         bridge_gateup: torch.Tensor | None = None,
         b_gate_up: torch.Tensor | None = None,
         bridge_top_k: int = 1,
+        swiglu_limit: float | None = None,
     ) -> None:
         raise NotImplementedError(
             f"{self.contract.key} has no fused-act implementation"

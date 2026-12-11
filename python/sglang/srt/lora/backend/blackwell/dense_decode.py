@@ -233,17 +233,27 @@ class BlackwellBf16DenseDecode:
         self._tc_valid = True
 
     def on_prepare_batch(
-        self, weight_indices, lora_ranks, *, use_prefill_cuda_graph: bool
+        self,
+        weight_indices,
+        lora_ranks,
+        *,
+        use_prefill_cuda_graph: bool,
+        override_num_tokens: int | None = None,
     ) -> None:
         self._tc_valid = False
         batch = self._backend.batch_info
+        num_tokens = (
+            override_num_tokens
+            if override_num_tokens is not None
+            else (0 if batch is None else batch.num_tokens)
+        )
         if (
             batch is not None
             and self._backend.runner.phase is Phase.DECODE
             and not use_prefill_cuda_graph
-            and 1 <= batch.num_tokens <= MAX_TOKENS
+            and 1 <= num_tokens <= MAX_TOKENS
         ):
-            self._prepare_tc_segments(weight_indices, batch.num_tokens, lora_ranks)
+            self._prepare_tc_segments(weight_indices, num_tokens, lora_ranks)
 
     def sync_lora_weights(self, version) -> None:
         """Refresh LoRA-B mirrors after the memory pool loads or clears a slot."""

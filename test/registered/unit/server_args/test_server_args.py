@@ -1327,6 +1327,21 @@ class TestLoraForwardDomains(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         check_lora_server_args(args)
 
+    def test_triton_v2_accepts_dp_attention(self):
+        for runner in ("auto", "lora_cutedsl"):
+            with self.subTest(runner=runner):
+                args = ServerArgs(
+                    model_path="dummy",
+                    tp_size=2,
+                    attn_dp_size=2,
+                    enable_lora=True,
+                    lora_backend="triton_v2",
+                    moe_runner_backend=runner,
+                    max_lora_rank=8,
+                    lora_target_modules=["down_proj"],
+                )
+                check_lora_server_args(args)
+
 
 class TestLoadBalanceMethod(unittest.TestCase):
     def _load_balance_args(self, **kwargs):

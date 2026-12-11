@@ -1732,7 +1732,9 @@ class ModelRunner:
         else:
             forward_batch.prepare_attn_tp_scatter_input(self)
         if self.lora_manager is not None and self.lora_manager.attn_dp_enabled:
-            self.lora_manager.prepare_lora_batch(forward_batch)
+            self.lora_manager.prepare_lora_batch(
+                forward_batch, use_decode_cuda_graph=False
+            )
 
         # Derive the LOCAL num_token_non_padded from the GLOBAL scalar. sharded is
         # cleared for DSA and MLA prefill CP: those flavors

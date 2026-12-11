@@ -516,7 +516,12 @@ class LoRAManager:
     def reset_routing_cache(self) -> None:
         self.lora_backend.reset_routing_cache()
 
-    def prepare_lora_batch(self, forward_batch: ForwardBatch):
+    def prepare_lora_batch(
+        self,
+        forward_batch: ForwardBatch,
+        *,
+        use_decode_cuda_graph: Optional[bool] = None,
+    ):
         # Some internal-only backends (currently UNO) use explicit token-row
         # routing for their adapted forwards and want all-base batches to run
         # through the plain model path.  Clear any routing retained by the
@@ -528,7 +533,8 @@ class LoRAManager:
             return
 
         # set up batch info shared by all lora modules
-        use_decode_cuda_graph = self._use_cuda_graph_batch(forward_batch)
+        if use_decode_cuda_graph is None:
+            use_decode_cuda_graph = self._use_cuda_graph_batch(forward_batch)
         # Eligible extend batches refresh the static prefill batch info in
         # place so captured kernels read current values at replay.
         use_prefill_cuda_graph = (
@@ -596,9 +602,15 @@ class LoRAManager:
                 self.lora_backend.batch_info = None
 
     def _use_cuda_graph_batch(self, forward_batch: ForwardBatch) -> bool:
+        if not hasattr(self, "max_bs_in_decode_cuda_graph"):
+            return False
+        effective_bs = forward_batch.batch_size
+        if self.attn_dp_enabled:
+            orig_tokens = getattr(forward_batch, "original_global_num_tokens_cpu", None)
+            if orig_tokens is not None:
+                effective_bs = max(orig_tokens, default=0)
         return (
-            hasattr(self, "max_bs_in_decode_cuda_graph")
-            and forward_batch.batch_size <= self.max_bs_in_decode_cuda_graph
+            effective_bs <= self.max_bs_in_decode_cuda_graph
             and forward_batch.forward_mode.is_cuda_graph()
             and (not self.attn_dp_enabled or forward_batch.can_run_decode_cuda_graph)
         )

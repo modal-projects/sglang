@@ -755,6 +755,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     def _resolve_lora_variant(self, forward_batch: ForwardBatch):
         if not self.record_nolora_graph:
             return None
+        lora_manager = self.model_runner.lora_manager
+        if lora_manager is not None and lora_manager.attn_dp_enabled:
+            return (
+                "lora"
+                if getattr(lora_manager.lora_backend, "has_global_active_lora", True)
+                else "nolora"
+            )
         if forward_batch.lora_ids is not None and any(
             uid is not None for uid in forward_batch.lora_ids
         ):
@@ -873,10 +880,18 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         else:
             cuda_graph_bs = forward_batch.batch_size
 
+        lora_manager = self.model_runner.lora_manager
+        can_run_variant = (
+            "lora"
+            if self.record_nolora_graph
+            and lora_manager is not None
+            and lora_manager.attn_dp_enabled
+            else self._resolve_lora_variant(forward_batch)
+        )
         graph_key = self._make_graph_key(
             cuda_graph_bs,
             stream_idx=get_current_stream_idx() if self.enable_pdmux else None,
-            variant_label=self._resolve_lora_variant(forward_batch),
+            variant_label=can_run_variant,
             attention_variant=(
                 self._resolve_attention_variant(forward_batch, cuda_graph_bs)
                 if self.disable_padding
@@ -1395,7 +1410,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self.tbo_plugin.capture_one_batch_size(forward_batch, num_tokens=num_tokens)
 
             if forward_batch.lora_ids is not None:
-                self.model_runner.lora_manager.prepare_lora_batch(forward_batch)
+                self.model_runner.lora_manager.prepare_lora_batch(
+                    forward_batch, use_decode_cuda_graph=True
+                )
 
             attn_backend.init_forward_metadata_out_graph(forward_batch, in_capture=True)
 
@@ -1799,7 +1816,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             and self.model_runner.lora_manager.attn_dp_enabled
         ):
             self.model_runner.lora_manager.prepare_lora_batch(
-                cast(ForwardBatch, fb_view)
+                cast(ForwardBatch, fb_view), use_decode_cuda_graph=True
             )
         if glue_key is not None:
             self._glue_draft_inputs(fb_view)

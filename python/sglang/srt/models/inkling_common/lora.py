@@ -382,7 +382,7 @@ class InklingBatchDenseMLPWithLoRAV2(InklingBatchDenseMLP):
         # Capture LoRA even without an active adapter, for later replay batches
         # (except the decode runner's LoRA-free "nolora" graph).
         if not self.set_lora or not (
-            getattr(self.lora_backend.batch_info, "has_active_lora", False)
+            getattr(self.lora_backend.get_batch_info(), "has_active_lora", False)
             or capturing_lora_graph()
         ):
             return super()._forward_bf16_linearized(
@@ -400,7 +400,7 @@ class InklingBatchDenseMLPWithLoRAV2(InklingBatchDenseMLP):
         return out_td
 
     def _lora_gemm(self, x: torch.Tensor, base_fn, *, kind, **site) -> torch.Tensor:
-        runner = self.lora_backend.runner
+        runner = self.lora_backend._runner_for(None)
         plan = runner.plan_for(
             kind,
             site["b"].shape[-1],

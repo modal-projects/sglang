@@ -29,6 +29,7 @@ from multiprocessing.connection import Connection
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 # The process runs this file in a clean interpreter: nothing from SGLang is imported.
+import numpy as np
 import torch
 
 logger = logging.getLogger(__name__)
@@ -61,6 +62,7 @@ def _get_io_pool() -> concurrent.futures.ThreadPoolExecutor:
                 _IO_POOL = concurrent.futures.ThreadPoolExecutor(
                     max_workers=_IO_WORKERS, thread_name_prefix="lora-io"
                 )
+                atexit.register(_IO_POOL.shutdown, wait=False)
     return _IO_POOL
 
 
@@ -72,6 +74,7 @@ def _get_prefetch_pool() -> concurrent.futures.ThreadPoolExecutor:
                 _PREFETCH_POOL = concurrent.futures.ThreadPoolExecutor(
                     max_workers=_PREFETCH_WORKERS, thread_name_prefix="lora-prefetch"
                 )
+                atexit.register(_PREFETCH_POOL.shutdown, wait=False)
     return _PREFETCH_POOL
 
 
@@ -83,6 +86,7 @@ def _get_compute_pool() -> concurrent.futures.ThreadPoolExecutor:
                 _COMPUTE_POOL = concurrent.futures.ThreadPoolExecutor(
                     max_workers=_COMPUTE_WORKERS, thread_name_prefix="lora-compute"
                 )
+                atexit.register(_COMPUTE_POOL.shutdown, wait=False)
     return _COMPUTE_POOL
 
 
@@ -94,6 +98,7 @@ def _get_serve_pool() -> concurrent.futures.ThreadPoolExecutor:
                 _SERVE_POOL = concurrent.futures.ThreadPoolExecutor(
                     max_workers=_SERVE_WORKERS, thread_name_prefix="lora-serve"
                 )
+                atexit.register(_SERVE_POOL.shutdown, wait=False)
     return _SERVE_POOL
 
 # (name, file, shape), sorted by name.
@@ -514,9 +519,163 @@ def _make_private_directory(directory: str) -> None:
         raise PermissionError(f"{directory} is not private to this user")
 
 
+_BPXZ_MAGIC_V1 = b"BPXZ0001"
+_BPXZ_MAGIC_V2 = b"BPXZ0002"
+_BPXZ_MAGICS = (_BPXZ_MAGIC_V1, _BPXZ_MAGIC_V2)
+_BPXZ_SUFFIX = ".bpxz"
+_BPXZ_MAX_CHAIN = 64
+_BPXZ_TLS = threading.local()
+# Tiny cache of BPXZ file metadata from _list_one_file so _resolve_bpxz_chain
+# avoids re-opening every leaf .bpxz shard on Modal Volume FUSE.
+_BPXZ_META_LOCK = threading.Lock()
+_BPXZ_META_CACHE: collections.OrderedDict[str, dict] = collections.OrderedDict()
+_BPXZ_META_CACHE_MAX = 512
+
+
+def _cache_bpxz_meta(file: str, meta: dict) -> None:
+    key = os.path.realpath(file)
+    with _BPXZ_META_LOCK:
+        _BPXZ_META_CACHE[key] = meta
+        _BPXZ_META_CACHE.move_to_end(key)
+        while len(_BPXZ_META_CACHE) > _BPXZ_META_CACHE_MAX:
+            _BPXZ_META_CACHE.popitem(last=False)
+
+
+def _get_cached_bpxz_meta(file: str) -> Optional[dict]:
+    key = os.path.realpath(file)
+    with _BPXZ_META_LOCK:
+        meta = _BPXZ_META_CACHE.get(key)
+        if meta is not None:
+            _BPXZ_META_CACHE.move_to_end(key)
+        return meta
+
+
+def _bpxz_decompressor():
+    dctx = getattr(_BPXZ_TLS, "dctx", None)
+    if dctx is None:
+        import zstandard as zstd
+
+        dctx = zstd.ZstdDecompressor()
+        _BPXZ_TLS.dctx = dctx
+    return dctx
+
+
+def _default_raw_cache_bytes() -> int:
+    override = os.environ.get("SGLANG_LORA_BPXZ_CACHE_GB")
+    if override is not None:
+        try:
+            return max(0, int(float(override) * (1 << 30)))
+        except ValueError:
+            pass
+    try:
+        total = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+        return min(64 << 30, max(1 << 30, total // 10))
+    except (AttributeError, OSError, ValueError):
+        return 4 << 30
+
+
+def _bpxz_scratch(half: int) -> Tuple[np.ndarray, np.ndarray]:
+    bufs = getattr(_BPXZ_TLS, "scratch", None)
+    if bufs is None or bufs[0].size < half:
+        bufs = (np.empty(half, dtype=np.uint16), np.empty(half, dtype=np.uint16))
+        _BPXZ_TLS.scratch = bufs
+    return bufs[0][:half], bufs[1][:half]
+
+
+class _ShardRawCache:
+    """Bounded per-node LRU of decoded raw shard data bytes for warm BPXZ delta hits."""
+
+    def __init__(self, max_bytes: Optional[int] = None, max_entries: int = 16384):
+        self._lock = threading.Lock()
+        self._max_bytes = _default_raw_cache_bytes() if max_bytes is None else max_bytes
+        self._max_entries = max_entries
+        self._entries: collections.OrderedDict[str, np.ndarray] = (
+            collections.OrderedDict()
+        )
+        self._total_bytes = 0
+
+    def get(self, key: str) -> Optional[np.ndarray]:
+        with self._lock:
+            val = self._entries.get(key)
+            if val is not None:
+                self._entries.move_to_end(key)
+            return val
+
+    def put(self, key: str, arr: np.ndarray) -> None:
+        nbytes = int(arr.nbytes)
+        if nbytes == 0 or nbytes > self._max_bytes:
+            return
+        with self._lock:
+            old = self._entries.pop(key, None)
+            if old is not None:
+                self._total_bytes -= int(old.nbytes)
+            while self._entries and (
+                self._total_bytes + nbytes > self._max_bytes
+                or len(self._entries) >= self._max_entries
+            ):
+                _, evicted = self._entries.popitem(last=False)
+                self._total_bytes -= int(evicted.nbytes)
+            self._entries[key] = arr
+            self._total_bytes += nbytes
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._total_bytes = 0
+
+
+_SHARD_RAW_CACHE = _ShardRawCache()
+
+
+def _parse_bpxz_file_header(file: str) -> Tuple[dict, dict, int, int]:
+    """Read BPXZ metadata and embedded safetensors header without decompressing chunks."""
+    with open(file, "rb") as f:
+        size = os.fstat(f.fileno()).st_size
+        preamble = f.read(12)
+        if len(preamble) < 12 or preamble[:8] not in _BPXZ_MAGICS:
+            raise ValueError(f"{file}: invalid BPXZ magic")
+        (meta_len,) = struct.unpack("<I", preamble[8:12])
+        if size < 12 + meta_len + 8:
+            raise ValueError(f"{file}: truncated BPXZ metadata")
+        meta = json.loads(f.read(meta_len))
+        st_prefix_len = int(meta["header_len"])
+        if size < 12 + meta_len + st_prefix_len:
+            raise ValueError(f"{file}: truncated BPXZ safetensors header")
+        st_prefix = f.read(st_prefix_len)
+        (st_hdr_len,) = struct.unpack("<Q", st_prefix[:8])
+        st_header = json.loads(st_prefix[8 : 8 + st_hdr_len])
+    _cache_bpxz_meta(file, meta)
+    chunks_off = 12 + meta_len + st_prefix_len
+    return meta, st_header, chunks_off, size
+
+
 def _list_one_file(
     file: str,
 ) -> Optional[List[Tuple[FileTensor, Tuple[torch.dtype, int]]]]:
+    if file.endswith(_BPXZ_SUFFIX):
+        meta, header, chunks_off, size = _parse_bpxz_file_header(file)
+        expected_size = chunks_off + sum(int(x) for x in meta["chunk_enc_bytes"])
+        if size < expected_size:
+            raise ValueError(
+                f"{file} is {size:,} bytes, shorter than expected {expected_size:,}"
+            )
+        data_bytes = int(meta["data_bytes"])
+        file_entries: List[Tuple[FileTensor, Tuple[torch.dtype, int]]] = []
+        for name, info in header.items():
+            if name == "__metadata__":
+                continue
+            dtype = _FLOAT_DTYPES.get(info["dtype"])
+            if dtype is None:
+                return None
+            if info["data_offsets"][1] > data_bytes:
+                raise ValueError(
+                    f"{file}: tensor {name!r} exceeds BPXZ data_bytes ({data_bytes:,})"
+                )
+            entry = (name, file, tuple(info["shape"]))
+            # BPXZ buffers hold decoded raw tensor bytes directly (0-based data offsets).
+            file_entries.append((entry, (dtype, int(info["data_offsets"][0]))))
+        return file_entries
+
     with open(file, "rb") as f:
         size = os.fstat(f.fileno()).st_size
         (header_len,) = struct.unpack("<Q", f.read(8)) if size >= 8 else (size,)
@@ -527,7 +686,7 @@ def _list_one_file(
             )
         header = json.loads(f.read(header_len))
     end = 8 + header_len
-    file_entries: List[Tuple[FileTensor, Tuple[torch.dtype, int]]] = []
+    file_entries = []
     for name, info in header.items():
         if name == "__metadata__":
             continue
@@ -1133,11 +1292,205 @@ def _pread_files(files: Sequence[str]) -> Dict[str, bytearray]:
     return buffers
 
 
+def _parse_bpxz_buf_header(buf: bytearray) -> Tuple[dict, int, bool]:
+    mv = memoryview(buf)
+    if len(mv) < 12 or bytes(mv[:8]) not in _BPXZ_MAGICS:
+        raise ValueError("invalid BPXZ magic")
+    is_v1_xor = bytes(mv[:8]) == _BPXZ_MAGIC_V1
+    (meta_len,) = struct.unpack("<I", mv[8:12])
+    meta_end = 12 + meta_len
+    meta = json.loads(bytes(mv[12:meta_end]))
+    chunks_off = meta_end + int(meta["header_len"])
+    return meta, chunks_off, is_v1_xor
+
+
+def _decode_bpxz_chunk_into(
+    enc_mv: memoryview,
+    raw_nbytes: int,
+    src_slice: np.ndarray,
+    dst_slice: np.ndarray,
+    is_v1_xor: bool,
+) -> None:
+    planes = np.frombuffer(_bpxz_decompressor().decompress(enc_mv), dtype=np.uint8)
+    if planes.nbytes != raw_nbytes:
+        raise ValueError(
+            f"BPXZ chunk size mismatch: got {planes.nbytes}, expected {raw_nbytes}"
+        )
+    even = raw_nbytes & ~1
+    if even:
+        half = even // 2
+        w, m = _bpxz_scratch(half)
+        if sys.byteorder == "little":
+            w_u8 = w.view(np.uint8)
+            w_u8[0::2] = planes[half:even]
+            w_u8[1::2] = planes[:half]
+        else:
+            np.left_shift(planes[:half].astype(np.uint16), np.uint16(8), out=w)
+            np.bitwise_or(w, planes[half:even].astype(np.uint16), out=w)
+        src_u16 = src_slice[:even].view(np.uint16)
+        dst_u16 = dst_slice[:even].view(np.uint16)
+        if is_v1_xor:
+            np.bitwise_xor(src_u16, w, out=dst_u16)
+        else:
+            # In-place un-zigzag mod 2^16: d = (w >> 1) ^ -(w & 1).
+            np.bitwise_and(w, np.uint16(1), out=m)
+            m_i16 = m.view(np.int16)
+            np.negative(m_i16, out=m_i16)
+            np.right_shift(w, np.uint16(1), out=w)
+            np.bitwise_xor(w, m, out=w)
+            np.add(src_u16, w, out=dst_u16)
+    if raw_nbytes > even:
+        if is_v1_xor:
+            dst_slice[even] = int(src_slice[even]) ^ int(planes[even])
+        else:
+            dst_slice[even] = (int(src_slice[even]) + int(planes[even])) & 0xFF
+
+
+def _read_bpxz_meta_fast(file: str) -> dict:
+    cached = _get_cached_bpxz_meta(file)
+    if cached is not None:
+        return cached
+    with open(file, "rb") as f:
+        preamble = f.read(12)
+        if len(preamble) < 12 or preamble[:8] not in _BPXZ_MAGICS:
+            raise ValueError(f"{file}: invalid BPXZ magic")
+        (meta_len,) = struct.unpack("<I", preamble[8:12])
+        meta = json.loads(f.read(meta_len))
+    _cache_bpxz_meta(file, meta)
+    return meta
+
+
+def _resolve_bpxz_chain(
+    bpxz_file: str,
+) -> Tuple[Optional[np.ndarray], Optional[str], List[str]]:
+    """Walk base_rel backward until hitting _SHARD_RAW_CACHE or a plain .safetensors keyframe."""
+    deltas_rev: List[str] = []
+    cur = bpxz_file
+    seen: Set[str] = set()
+    for _ in range(_BPXZ_MAX_CHAIN):
+        real_cur = os.path.realpath(cur)
+        if real_cur in seen:
+            raise ValueError(f"BPXZ base_rel cycle involving {cur}")
+        seen.add(real_cur)
+        deltas_rev.append(cur)
+        meta = _read_bpxz_meta_fast(cur)
+        base_path = os.path.join(os.path.dirname(cur), meta["base_rel"])
+        real_base = os.path.realpath(base_path)
+        cached = _SHARD_RAW_CACHE.get(real_base)
+        if cached is not None:
+            deltas_rev.reverse()
+            return cached, None, deltas_rev
+        if not base_path.endswith(_BPXZ_SUFFIX):
+            deltas_rev.reverse()
+            return None, base_path, deltas_rev
+        cur = base_path
+    raise ValueError(f"BPXZ chain exceeded {_BPXZ_MAX_CHAIN} hops starting at {bpxz_file}")
+
+
 def _pread_file_tensors(
     tensors: Sequence[FileTensor], locations: Sequence[Tuple[torch.dtype, int]]
 ) -> List[torch.Tensor]:
     unique_files = list(dict.fromkeys(file for _, file, _ in tensors))
-    buffers = _pread_files(unique_files)
+    plain_files = [f for f in unique_files if not f.endswith(_BPXZ_SUFFIX)]
+    bpxz_files = [f for f in unique_files if f.endswith(_BPXZ_SUFFIX)]
+
+    # Resolve BPXZ chains in parallel (0 disk opens on warm cache hits via _BPXZ_META_CACHE).
+    plans: Dict[str, Tuple[Optional[np.ndarray], Optional[str], List[str]]] = {}
+    if len(bpxz_files) == 1:
+        plans[bpxz_files[0]] = _resolve_bpxz_chain(bpxz_files[0])
+    elif bpxz_files:
+        io_pool = _get_io_pool()
+        futs = [(bf, io_pool.submit(_resolve_bpxz_chain, bf)) for bf in bpxz_files]
+        for bf, fut in futs:
+            plans[bf] = fut.result()
+
+    files_to_read: List[str] = list(plain_files)
+    seen_read: Set[str] = set(plain_files)
+    for bf in bpxz_files:
+        _, keyframe_path, delta_chain = plans[bf]
+        for path in ([keyframe_path] if keyframe_path is not None else []) + delta_chain:
+            if path not in seen_read:
+                seen_read.add(path)
+                files_to_read.append(path)
+
+    raw_file_bufs = _pread_files(files_to_read)
+    buffers: Dict[str, Any] = {}
+
+    for pf in plain_files:
+        buf = raw_file_bufs[pf]
+        buffers[pf] = buf
+        if len(buf) >= 8:
+            (hdr_len,) = struct.unpack("<Q", buf[:8])
+            data_off = 8 + hdr_len
+            if data_off <= len(buf):
+                _SHARD_RAW_CACHE.put(
+                    os.path.realpath(pf),
+                    np.frombuffer(buf, dtype=np.uint8, offset=data_off),
+                )
+
+    if bpxz_files:
+        compute_pool = _get_compute_pool()
+        shard_states: List[Tuple[str, np.ndarray, np.ndarray, List[str]]] = []
+        max_hops = 0
+        for bf in bpxz_files:
+            cached_base, keyframe_path, delta_chain = plans[bf]
+            if cached_base is not None:
+                base_u8 = cached_base
+            else:
+                assert keyframe_path is not None
+                kf_buf = raw_file_bufs[keyframe_path]
+                (kf_hdr_len,) = struct.unpack("<Q", kf_buf[:8])
+                base_u8 = np.frombuffer(kf_buf, dtype=np.uint8, offset=8 + kf_hdr_len)
+                _SHARD_RAW_CACHE.put(os.path.realpath(keyframe_path), base_u8)
+            acc = np.empty(base_u8.nbytes, dtype=np.uint8)
+            shard_states.append((bf, base_u8, acc, delta_chain))
+            max_hops = max(max_hops, len(delta_chain))
+
+        # Decode ALL shards concurrently per hop so multi-shard adapters saturate every CPU core.
+        for hop in range(max_hops):
+            wave_tasks = []
+            for _, base_u8, acc, delta_chain in shard_states:
+                if hop >= len(delta_chain):
+                    continue
+                delta_path = delta_chain[hop]
+                d_buf = raw_file_bufs[delta_path]
+                meta, chunks_off, is_v1_xor = _parse_bpxz_buf_header(d_buf)
+                data_bytes = int(meta["data_bytes"])
+                if acc.nbytes != data_bytes:
+                    raise ValueError(
+                        f"{delta_path}: BPXZ base size mismatch ({acc.nbytes} != {data_bytes})"
+                    )
+                src_u8 = base_u8 if hop == 0 else acc
+                mv = memoryview(d_buf)
+                raw_pos = 0
+                enc_pos = chunks_off
+                for rsz, esz in zip(meta["chunk_raw_bytes"], meta["chunk_enc_bytes"]):
+                    rsz_i, esz_i = int(rsz), int(esz)
+                    wave_tasks.append(
+                        (
+                            mv[enc_pos : enc_pos + esz_i],
+                            rsz_i,
+                            src_u8[raw_pos : raw_pos + rsz_i],
+                            acc[raw_pos : raw_pos + rsz_i],
+                            is_v1_xor,
+                        )
+                    )
+                    raw_pos += rsz_i
+                    enc_pos += esz_i
+            if len(wave_tasks) == 1:
+                _decode_bpxz_chunk_into(*wave_tasks[0])
+            elif wave_tasks:
+                futs = [
+                    compute_pool.submit(_decode_bpxz_chunk_into, *task)
+                    for task in wave_tasks
+                ]
+                for fut in futs:
+                    fut.result()
+
+        for bf, _, acc, _ in shard_states:
+            _SHARD_RAW_CACHE.put(os.path.realpath(bf), acc)
+            buffers[bf] = acc
+
     sources = []
     for (_, file, shape), (dtype, offset) in zip(tensors, locations):
         count = math.prod(shape)

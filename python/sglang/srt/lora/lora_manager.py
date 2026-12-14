@@ -17,6 +17,7 @@
 
 import hashlib
 import logging
+import os
 import re
 import weakref
 from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Union
@@ -711,6 +712,34 @@ class LoRAManager:
         )
 
     def _read_adapter_tensors(self, lora_path: str) -> Dict[str, torch.Tensor]:
+        if os.path.isdir(lora_path):
+            bpxz = [
+                os.path.join(lora_path, name)
+                for name in sorted(os.listdir(lora_path))
+                if name.endswith(".safetensors.bpxz")
+            ]
+            if bpxz:
+                from sglang.srt.lora.lora_prepare_process import (
+                    _pread_file_tensors,
+                    list_file_tensors,
+                )
+
+                plain = [
+                    os.path.join(lora_path, name)
+                    for name in sorted(os.listdir(lora_path))
+                    if name.endswith(".safetensors")
+                ]
+                listed = list_file_tensors(sorted(plain + bpxz))
+                if listed is None:
+                    raise ValueError(
+                        f"failed to list BPXZ adapter files in {lora_path}"
+                    )
+                tensors, locations = listed
+                sources = _pread_file_tensors(tensors, locations)
+                return {
+                    name: src.view(shape)
+                    for (name, _, shape), src in zip(tensors, sources)
+                }
         loader = DefaultModelLoader(self.load_config)
         source = DefaultModelLoader.Source(
             lora_path, revision=None, fall_back_to_pt=True

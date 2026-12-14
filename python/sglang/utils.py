@@ -118,6 +118,14 @@ def convert_json_schema_to_str(json_schema: Union[dict, str, Type[BaseModel]]) -
 
 def get_exception_traceback():
     etype, value, tb = sys.exc_info()
+    from sglang.srt.observability.log_redaction import (
+        exception_logs_redacted,
+        redacted_traceback,
+    )
+
+    if value is not None and exception_logs_redacted():
+        # The exception message can quote a request.
+        return redacted_traceback(value) + "\n"
     err_str = "".join(traceback.format_exception(etype, value, tb))
     return err_str
 

@@ -12,6 +12,7 @@ from enum import Enum
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, AsyncGenerator, Dict, List, Optional, Union
 
+from sglang.srt.observability.log_redaction import redact_effort, redact_exception
 from sglang.srt.runtime_context import get_model, get_serving
 
 
@@ -635,9 +636,9 @@ class OpenAIServingChat(OpenAIServingBase):
                 "max",
             ):
                 logger.warning(
-                    "Kimi K3 does not support reasoning_effort=%r; using the "
+                    "Kimi K3 does not support reasoning_effort=%s; using the "
                     "encoder default.",
-                    request.reasoning_effort,
+                    redact_effort(request.reasoning_effort),
                 )
 
             effective_tools = self._effective_tools(request)
@@ -742,10 +743,10 @@ class OpenAIServingChat(OpenAIServingBase):
             return effort
         if value is not None and value != "none":
             logger.warning(
-                "DeepSeek-V4.1 does not support reasoning_effort=%r; using the "
+                "DeepSeek-V4.1 does not support reasoning_effort=%s; using the "
                 "default %r (low/high/xhigh/max, a float in [0, 0.99], or an "
                 "integer budget in [1, 100] via chat_template_kwargs are accepted).",
-                value,
+                redact_effort(value),
                 self._dsv41_default_reasoning_effort,
             )
         return self._dsv41_default_reasoning_effort
@@ -2360,7 +2361,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     )
                     reasoning_text, text = parser.parse_non_stream(text)
                 except Exception as e:
-                    logger.error(f"Reasoning parsing error: {e}")
+                    logger.error(f"Reasoning parsing error: {redact_exception(e)}")
                     return self.create_error_response(
                         "Failed to parse reasoning content",
                         err_type="InternalServerError",
@@ -2612,7 +2613,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         finish_reason["matched"] = None
                     return ToolCallProcessingResult(tool_calls, text, finish_reason)
                 except Exception as e:
-                    logger.error(f"Tool call parsing error: {e}")
+                    logger.error(f"Tool call parsing error: {redact_exception(e)}")
                     return ToolCallProcessingResult(None, text, finish_reason)
 
             if is_required and detector_owns_format:
@@ -2670,7 +2671,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     )
                 return ToolCallProcessingResult(tool_calls, "", finish_reason)
             except Exception as e:
-                logger.error(f"Tool call parsing error: {e}")
+                logger.error(f"Tool call parsing error: {redact_exception(e)}")
                 logger.debug("Unparsed required tool call output: %r", text[:2000])
                 finish_reason["type"] = original_finish_type
                 return ToolCallProcessingResult(None, text, finish_reason)

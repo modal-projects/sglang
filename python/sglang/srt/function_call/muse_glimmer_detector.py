@@ -6,6 +6,7 @@ from typing import Dict, List, Optional, Set
 from sglang.srt.entrypoints.openai.protocol import Tool
 from sglang.srt.environ import envs
 from sglang.srt.function_call.base_format_detector import BaseFormatDetector
+from sglang.srt.observability.log_redaction import redact_text
 from sglang.srt.function_call.core_types import (
     StreamingParseResult,
     StructureInfo,
@@ -93,7 +94,9 @@ class MuseGlimmerDetector(BaseFormatDetector):
         """Build one ToolCallItem, honoring the unknown-tool policy."""
         name = _normalize_name(name, registered)
         if name not in registered:
-            logger.warning("Model attempted to call undefined function: %s", name)
+            logger.warning(
+                "Model attempted to call undefined function: %s", redact_text(name)
+            )
             if not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get():
                 return None
         self.current_tool_id += 1

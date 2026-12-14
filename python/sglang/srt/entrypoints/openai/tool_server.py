@@ -14,6 +14,7 @@ except ImportError as e:
 
 from openai_harmony import ToolDescription, ToolNamespaceConfig
 
+from sglang.srt.observability.log_redaction import redact_content
 logger = logging.getLogger(__name__)
 
 
@@ -137,7 +138,7 @@ class MCPToolServer(ToolServer):
                 await session.initialize()
                 yield session
         else:
-            logger.warning("Tool %s not found", tool_name)
+            logger.warning("Tool %s not found", redact_content(tool_name))
 
 
 class DemoToolServer(ToolServer):

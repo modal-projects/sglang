@@ -28,6 +28,7 @@ from functools import partial
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Deque, Dict, List, Optional, Set, Tuple, Union
 
+from sglang.srt.observability.log_redaction import redact_exception_logs
 from sglang.srt.runtime_context import (
     SpawnRanks,
     attention_backends,
@@ -6083,6 +6084,11 @@ def run_scheduler_process(
 
         # Send initialization info back to the parent process
         pipe_writer.send(scheduler.get_init_info())
+
+        # From here on exceptions come from request handling, and their messages
+        # can quote the request: a rejected token carries the schema and the
+        # output so far. Startup errors above keep their messages.
+        redact_exception_logs()
 
         # Run the event loop (blocks until a ShutdownReq sets gracefully_exit)
         scheduler.run_event_loop()

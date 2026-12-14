@@ -2107,7 +2107,7 @@ def sample_video_frames(video, *, desired_fps: int, max_frames: int) -> list[int
 
 def encode_video(video_path, frame_count_limit=None):
     if not os.path.exists(video_path):
-        logger.error(f"Video {video_path} does not exist")
+        logger.error("Video does not exist")
         return []
 
     if frame_count_limit == 0:
@@ -2206,6 +2206,8 @@ def suppress_noisy_warnings():
     # huggingface_hub uses httpx which logs every HTTP request at INFO level.
     for name in ("httpx", "httpcore"):
         logging.getLogger(name).setLevel(logging.WARNING)
+    # urllib3 warns with the full URL of a media fetch, query string included.
+    logging.getLogger("urllib3").setLevel(logging.ERROR)
 
 
 def suppress_other_loggers():
@@ -2477,6 +2479,8 @@ def configure_logger(server_args, prefix: str = ""):
     # don't inherit the parent's logger state, so this must run here too.
     for name in ("httpx", "httpcore"):
         logging.getLogger(name).setLevel(logging.WARNING)
+    # urllib3 warns with the full URL of a media fetch, query string included.
+    logging.getLogger("urllib3").setLevel(logging.ERROR)
 
     # Server-sent hub warnings (e.g. the unauthenticated-request / HF_TOKEN
     # hint) are deduplicated per process, so a TP-N launch repeats each one N

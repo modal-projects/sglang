@@ -84,6 +84,7 @@ from sglang.srt.entrypoints.openai.utils import to_openai_style_logprobs
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
 from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.observability.log_redaction import redact_exception
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.runtime_context import get_disagg, get_serving
 from sglang.srt.sampling.sampling_params import (
@@ -1098,7 +1099,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                         )
                     parsed_via_native = bool(call_info_list)
                 except Exception as e:
-                    logger.error("Tool call parsing error: %s", e)
+                    logger.error("Tool call parsing error: %s", redact_exception(e))
 
         if (
             content
@@ -1125,7 +1126,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                         )
                     content = ""
             except Exception as e:
-                logger.error("Required tool JSON parse error: %s", e)
+                logger.error("Required tool JSON parse error: %s", redact_exception(e))
 
         if content:
             output_text = ResponseOutputText(

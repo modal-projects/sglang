@@ -1,5 +1,6 @@
 import json
 import logging
+from sglang.srt.observability.log_redaction import redact_exception, redact_text
 import re
 from typing import Any, List, Optional
 
@@ -88,7 +89,9 @@ class Qwen3CoderDetector(BaseFormatDetector):
                     return params
                 else:
                     return {}
-        logger.warning(f"Tool '{func_name}' is not defined in the tools list.")
+        logger.warning(
+            f"Tool '{redact_text(func_name)}' is not defined in the tools list."
+        )
         return {}
 
     def _get_param_type(self, param_schema: Any) -> str:
@@ -109,8 +112,8 @@ class Qwen3CoderDetector(BaseFormatDetector):
         if param_name not in param_config:
             if param_config != {}:
                 logger.warning(
-                    f"Parsed parameter '{param_name}' is not defined in the tool "
-                    f"parameters for tool '{func_name}', directly returning the string value."
+                    f"Parsed parameter '{redact_text(param_name)}' is not defined in the tool "
+                    f"parameters for tool '{redact_text(func_name)}', directly returning the string value."
                 )
             return param_value
 
@@ -128,8 +131,8 @@ class Qwen3CoderDetector(BaseFormatDetector):
                 param_value = int(param_value)
             except Exception:
                 logger.warning(
-                    f"Parsed value '{param_value}' of parameter '{param_name}' is not an integer in tool "
-                    f"'{func_name}', degenerating to string."
+                    f"Parsed value '{redact_text(param_value)}' of parameter '{redact_text(param_name)}' is not an integer in tool "
+                    f"'{redact_text(func_name)}', degenerating to string."
                 )
             return param_value
         elif param_type.startswith("num") or param_type.startswith("float"):
@@ -142,15 +145,15 @@ class Qwen3CoderDetector(BaseFormatDetector):
                     param_value = int(param_value)
             except Exception:
                 logger.warning(
-                    f"Parsed value '{param_value}' of parameter '{param_name}' is not a float in tool "
-                    f"'{func_name}', degenerating to string."
+                    f"Parsed value '{redact_text(param_value)}' of parameter '{redact_text(param_name)}' is not a float in tool "
+                    f"'{redact_text(func_name)}', degenerating to string."
                 )
             return param_value
         elif param_type in ["boolean", "bool", "binary"]:
             param_value = param_value.lower()
             if param_value not in ["true", "false"]:
                 logger.warning(
-                    f"Parsed value '{param_value}' of parameter '{param_name}' is not a boolean (`true` of `false`) in tool '{func_name}', degenerating to false."
+                    f"Parsed value '{redact_text(param_value)}' of parameter '{redact_text(param_name)}' is not a boolean (`true` of `false`) in tool '{redact_text(func_name)}', degenerating to false."
                 )
             return param_value == "true"
         else:
@@ -164,14 +167,14 @@ class Qwen3CoderDetector(BaseFormatDetector):
                     return param_value
                 except Exception:
                     logger.warning(
-                        f"Parsed value '{param_value}' of parameter '{param_name}' cannot be parsed with json.loads in tool "
-                        f"'{func_name}', will try other methods to parse it."
+                        f"Parsed value '{redact_text(param_value)}' of parameter '{redact_text(param_name)}' cannot be parsed with json.loads in tool "
+                        f"'{redact_text(func_name)}', will try other methods to parse it."
                     )
             try:
                 param_value = safe_literal_eval(param_value)
             except Exception:
                 logger.warning(
-                    f"Parsed value '{param_value}' of parameter '{param_name}' cannot be converted via Python `ast.literal_eval()` in tool '{func_name}', degenerating to string."
+                    f"Parsed value '{redact_text(param_value)}' of parameter '{redact_text(param_name)}' cannot be converted via Python `ast.literal_eval()` in tool '{redact_text(func_name)}', degenerating to string."
                 )
             return param_value
 
@@ -240,7 +243,7 @@ class Qwen3CoderDetector(BaseFormatDetector):
             return StreamingParseResult(normal_text=normal_text, calls=calls)
 
         except Exception as e:
-            logger.error(f"Error in detect_and_parse: {e}")
+            logger.error(f"Error in detect_and_parse: {redact_exception(e)}")
             return StreamingParseResult(normal_text=text)
 
     def parse_streaming_increment(

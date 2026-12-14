@@ -25,6 +25,7 @@ import interegular
 from interegular import InvalidSyntax
 from outlines.caching import cache
 
+from sglang.srt.observability.log_redaction import redact_content, redact_exception
 from sglang.srt.utils import get_bool_env_var
 
 try:
@@ -63,7 +64,10 @@ def init_state_to_jump_forward(regex_string):
     try:
         regex_pattern = interegular.parse_pattern(regex_string)
     except InvalidSyntax as e:
-        logger.warning(f"skip invalid regex: {regex_string}, {e=}")
+        logger.warning(
+                f"skip invalid regex: {redact_content(regex_string)}, "
+                f"e={redact_exception(e)}"
+            )
         return
 
     byte_fsm = make_byte_level_fsm(regex_pattern.to_fsm().reduce(), keep_utf8=True)

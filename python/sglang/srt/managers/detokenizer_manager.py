@@ -26,6 +26,7 @@ import setproctitle
 import torch
 import zmq
 
+from sglang.srt.observability.log_redaction import redact_exception_logs
 from sglang.srt.beam_search.output import (
     decode_beam_search_output,
     is_beam_search_batch,
@@ -557,6 +558,8 @@ def run_detokenizer_process(
     manager = None
     try:
         manager = detokenizer_manager_class(server_args, port_args)
+        # Exceptions past this point come from request output.
+        redact_exception_logs()
         if get_serving().tokenizer_worker_num == 1:
             manager.event_loop()
         else:

@@ -5,6 +5,7 @@ from enum import Enum
 from functools import lru_cache
 from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
+from sglang.srt.observability.log_redaction import redact_exception
 from sglang.srt.entrypoints.openai.protocol import Tool, ToolChoice
 from sglang.srt.function_call.base_format_detector import (
     BaseFormatDetector,
@@ -405,7 +406,9 @@ class Glm47MoeDetector(BaseFormatDetector):
                 calls.extend(self.parse_base_json(match_result, tools))
             return StreamingParseResult(normal_text=normal_text, calls=calls)
         except Exception as e:
-            logger.error(f"Error in detect_and_parse: {e}", exc_info=True)
+            logger.error(
+                f"Error in detect_and_parse: {redact_exception(e)}", exc_info=True
+            )
             # return the normal text if parsing fails
             return StreamingParseResult(normal_text=text)
 
@@ -864,7 +867,10 @@ class Glm47MoeDetector(BaseFormatDetector):
                     return StreamingParseResult(normal_text=normal_text, calls=calls)
 
         except Exception as e:
-            logger.error(f"Error in parse_streaming_increment: {e}", exc_info=True)
+            logger.error(
+                f"Error in parse_streaming_increment: {redact_exception(e)}",
+                exc_info=True,
+            )
             return StreamingParseResult(normal_text=current_text)
 
         return StreamingParseResult(normal_text=normal_text, calls=calls)

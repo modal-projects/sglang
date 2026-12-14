@@ -5,6 +5,7 @@ import re
 from typing import List, Optional
 
 from sglang.srt.entrypoints.openai.protocol import Tool
+from sglang.srt.observability.log_redaction import redact_exception
 from sglang.srt.function_call.base_format_detector import BaseFormatDetector
 from sglang.srt.function_call.core_types import (
     StreamingParseResult,
@@ -330,7 +331,9 @@ class Gemma4Detector(BaseFormatDetector):
             return StreamingParseResult(normal_text=normal_text, calls=calls)
 
         except (ValueError, IndexError, TypeError, KeyError) as e:
-            logger.error(f"Error in detect_and_parse: {e}", exc_info=True)
+            logger.error(
+                f"Error in detect_and_parse: {redact_exception(e)}", exc_info=True
+            )
             return StreamingParseResult(normal_text=text)
 
     def parse_streaming_increment(
@@ -446,7 +449,10 @@ class Gemma4Detector(BaseFormatDetector):
                         self.current_func_name = None
 
         except (ValueError, IndexError, TypeError, KeyError) as e:
-            logger.error(f"Error in parse_streaming_increment: {e}", exc_info=True)
+            logger.error(
+                f"Error in parse_streaming_increment: {redact_exception(e)}",
+                exc_info=True,
+            )
             # Reset parser state to prevent corruption
             self.is_inside_tool_call = False
             self.current_func_name = None

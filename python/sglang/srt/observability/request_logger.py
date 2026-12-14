@@ -135,7 +135,13 @@ class RequestLogger:
         log_requests_format: str,
         log_requests_target: Optional[List[str]],
     ):
-        self.log_requests = log_requests
+        # Request logging is turned off in this build. --log-requests is still
+        # accepted so existing launch commands keep working, and has no effect.
+        if log_requests:
+            logger.warning(
+                "Request logging is disabled in this build; ignoring --log-requests."
+            )
+        self.log_requests = False
         self.log_requests_level = log_requests_level
         self.log_requests_format = log_requests_format
         self.log_requests_target = log_requests_target
@@ -159,8 +165,10 @@ class RequestLogger:
         log_requests_format: Optional[str] = None,
         log_requests_target: Optional[List[str]] = None,
     ) -> None:
-        if log_requests is not None:
-            self.log_requests = log_requests
+        if log_requests:
+            logger.warning(
+                "Request logging is disabled in this build; ignoring the request to enable it."
+            )
         if log_requests_level is not None:
             self.log_requests_level = log_requests_level
         if log_requests_format is not None:

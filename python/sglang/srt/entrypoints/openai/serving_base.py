@@ -10,6 +10,7 @@ import meteorjson
 from fastapi import HTTPException, Request
 from fastapi.responses import StreamingResponse
 
+from sglang.srt.observability.log_redaction import redact_exception
 from sglang.srt.constants import ROUTING_KEY_HEADER
 from sglang.srt.entrypoints.openai.encoding_dsv32 import DS32EncodingError
 from sglang.srt.entrypoints.openai.protocol import ErrorResponse, OpenAIServingRequest
@@ -157,14 +158,14 @@ class OpenAIServingBase(ABC):
                 status_code=400,
             )
         except DS32EncodingError as e:
-            logger.info(f"DS32EncodingError: {e}")
+            logger.info(f"DS32EncodingError: {redact_exception(e)}")
             return self.create_error_response(
                 message=str(e),
                 err_type="BadRequest",
                 status_code=400,
             )
         except Exception as e:
-            logger.exception(f"Error in request: {e}")
+            logger.exception(f"Error in request: {redact_exception(e)}")
             return self.create_error_response(
                 message=f"Internal server error: {str(e)}",
                 err_type="InternalServerError",
@@ -277,7 +278,7 @@ class OpenAIServingBase(ABC):
                 else None
             )
         except json.JSONDecodeError as e:
-            logger.exception(f"Error in request: {e}")
+            logger.exception(f"Error in request: {redact_exception(e)}")
             raw_labels = None
 
         if isinstance(raw_labels, dict):

@@ -1190,7 +1190,7 @@ def sample_video_frames(video, *, desired_fps: int, max_frames: int) -> list[int
 
 def encode_video(video_path, frame_count_limit=None):
     if not os.path.exists(video_path):
-        logger.error(f"Video {video_path} does not exist")
+        logger.error("Video does not exist")
         return []
 
     if frame_count_limit == 0:

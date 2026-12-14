@@ -39,6 +39,7 @@ from typing import (
     Union,
 )
 
+from sglang.srt.observability.log_redaction import redact_exception_logs
 from sglang.srt.runtime_context import (
     SpawnRanks,
     attention_backends,
@@ -8219,6 +8220,11 @@ def run_scheduler_process(
 
         # Send initialization info back to the parent process
         pipe_writer.send(scheduler.get_init_info())
+
+        # From here on exceptions come from request handling, and their messages
+        # can quote the request: a rejected token carries the schema and the
+        # output so far. Startup errors above keep their messages.
+        redact_exception_logs()
 
         # Ex-joiner: server_args is read-only, so override; the offset must stay.
         if scheduler.server_args.ep_join_mode in ("recover", "scale"):

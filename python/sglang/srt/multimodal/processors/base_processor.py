@@ -24,6 +24,7 @@ from PIL import Image
 from transformers import BaseImageProcessor
 
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
+from sglang.srt.observability.log_redaction import redact_exception
 from sglang.srt.multimodal.cache import (
     MultimodalPreprocessCache,
     PreprocessFingerprintProvider,
@@ -1579,7 +1580,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
                     )
                 except Exception as e:
                     logger.warning(
-                        f"Due to {e}, falling back to decode+retokenize, which may change prompt length (token drift)."
+                        f"Due to {redact_exception(e)}, falling back to decode+retokenize, which may change prompt length (token drift)."
                     )
         else:
             ret = None

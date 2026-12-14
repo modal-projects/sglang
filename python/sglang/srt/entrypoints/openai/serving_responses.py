@@ -112,6 +112,7 @@ from sglang.srt.function_call.core_types import ToolCallItem, ToolCallParseError
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
 from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.observability.log_redaction import redact_exception
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.parser.response_template import (
     ResponseTemplateReasoningDetector,
@@ -1486,7 +1487,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 except ToolCallParseError:
                     raise
                 except Exception as e:
-                    logger.error("Tool call parsing error: %s", e)
+                    logger.error("Tool call parsing error: %s", redact_exception(e))
 
         if (
             content
@@ -1587,7 +1588,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     )
                 content = ""
         except Exception as e:
-            logger.error("Required tool JSON parse error: %s", e)
+            logger.error("Required tool JSON parse error: %s", redact_exception(e))
         return content, calls
 
     def _make_response_output_items_with_harmony(

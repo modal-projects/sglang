@@ -75,6 +75,12 @@ from fastapi.routing import APIRoute
 from pydantic import ValidationError
 from uvicorn.supervisors.multiprocess import Multiprocess
 
+from sglang.srt.observability.log_redaction import (
+    exception_messages_kept,
+    log_loop_exception,
+    redact_exception,
+    redact_exception_logs,
+)
 from sglang.srt.configs.model_config import load_joint_head_config, load_pointer_head
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
@@ -458,6 +464,12 @@ async def lifespan(fast_api_app: FastAPI):
             kwargs=warmup_thread_kwargs,
         )
         warmup_thread.start()
+
+        # This process accepts requests once the lifespan yields, and from then
+        # on an exception message can quote a request. Startup errors above
+        # keep their messages, and so does the warmup thread.
+        asyncio.get_running_loop().set_exception_handler(log_loop_exception)
+        redact_exception_logs()
 
         # Start the HTTP server
         yield
@@ -995,7 +1007,9 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
                 # stop (the request was already aborted upstream) instead of
                 # emitting a 400.
                 if request is not None and await request.is_disconnected():
-                    logger.info(f"[http_server] Client disconnected: {e}")
+                    logger.info(
+                        f"[http_server] Client disconnected: {redact_exception(e)}"
+                    )
                     return
                 out = {
                     "error": {
@@ -1005,7 +1019,7 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
                         "retryable": False,
                     }
                 }
-                logger.error(f"[http_server] Error: {e}")
+                logger.error(f"[http_server] Error: {redact_exception(e)}")
                 yield b"data: " + dumps_json(out) + b"\n\n"
             yield b"data: [DONE]\n\n"
 
@@ -1021,7 +1035,7 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
             ).__anext__()
             return orjson_response(ret)
         except ValueError as e:
-            logger.error(f"[http_server] Error: {e}")
+            logger.error(f"[http_server] Error: {redact_exception(e)}")
             return _create_error_response(e)
 
 
@@ -2590,6 +2604,8 @@ def _freeze_gc_after_server_warmup(server_args: ServerArgs):
         logger.warning("post-warmup freeze_gc failed", exc_info=True)
 
 
+# Warmup never sees a client request, so its errors keep their messages.
+@exception_messages_kept()
 def _wait_and_warmup(
     server_args: ServerArgs,
     launch_callback: Optional[Callable[[], None]] = None,

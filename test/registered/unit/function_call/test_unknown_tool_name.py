@@ -45,7 +45,7 @@ def test_unknown_tool_name_dropped_default(caplog):
                 '{"name":"unknown_tool","parameters":{"city":"Paris"}}', tools
             )
         assert any(
-            "Model attempted to call undefined function: unknown_tool" in m
+            "Model attempted to call undefined function: <redacted len=12>" in m
             for m in caplog.messages
         )
         assert len(result.calls) == 0  # dropped in default mode
@@ -69,7 +69,7 @@ def test_unknown_tool_name_forwarded(caplog):
                 '{"name":"unknown_tool","parameters":{"city":"Paris"}}', tools
             )
         assert any(
-            "Model attempted to call undefined function: unknown_tool" in m
+            "Model attempted to call undefined function: <redacted len=12>" in m
             for m in caplog.messages
         )
         assert len(result.calls) == 1

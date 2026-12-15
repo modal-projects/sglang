@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass
 from typing import ClassVar
 
 import torch
 
 from sglang.kernels.ops.lora.dense.embedding_lora_a import embedding_lora_a_tokens_fwd
+from sglang.srt.layers.dp_attention import (
+    DpPaddingMode,
+    dp_gather_replicate,
+    dp_slot_in,
+)
 from sglang.srt.lora.backend.base_backend import (
     BaseLoRABackend,
     _compute_token_lora_mapping,
@@ -22,6 +28,7 @@ from sglang.srt.lora.utils import (
 )
 from sglang.srt.lora.workspace import LoraWorkspace
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.runtime_context import LoRABatchLayout, get_forward, get_parallel
 
 
 @dataclass
@@ -45,11 +52,13 @@ class _LmHeadBatchInfo:
     weight_indices: torch.Tensor
     expected_tokens: int
     max_len: int
+    token_slots: torch.Tensor | None = None
     use_cuda_graph: ClassVar[bool] = False
 
 
 class TritonV2LoRABackend(BaseLoRABackend):
     name = "triton_v2"
+    supports_dp_attention = True
     supports_prefill_cuda_graph = True
     skip_inactive_dense_lora = True
 
@@ -59,8 +68,17 @@ class TritonV2LoRABackend(BaseLoRABackend):
         self.runner = DenseLoraRunner(
             self.lora_workspace, max_loras=max_loras_per_batch, device=device
         )
+        self.global_runner = DenseLoraRunner(
+            LoraWorkspace(),
+            max_loras=max_loras_per_batch,
+            device=device,
+            architecture=self.runner.architecture,
+        )
         self.lm_head_runner: DenseLoraRunner | None = None
         self.decode_cuda_graph_batch_info: _BatchInfo | None = None
+        self.decode_cuda_graph_global_batch_info: _BatchInfo | None = None
+        self.global_batch_info: _BatchInfo | None = None
+        self.has_global_active_lora: bool = False
         self._sm100 = None
         if max_loras_per_batch <= 8:
             # Deferred so non-Blackwell hosts avoid loading CuTeDSL/blackwell helpers.
@@ -76,13 +94,27 @@ class TritonV2LoRABackend(BaseLoRABackend):
     def sm100_enabled(self) -> bool:
         return self._sm100 is not None
 
+    def is_decode_active_for(self, layout: LoRABatchLayout | None = None) -> bool:
+        active = self.get_batch_info(layout)
+        if active is None or active.is_prefill:
+            return False
+        runner = (
+            self.global_runner if active is self.global_batch_info else self.runner
+        )
+        return runner.phase is Phase.DECODE
+
     @property
     def is_decode_active(self) -> bool:
-        return (
-            self.batch_info is not None
-            and not self.batch_info.is_prefill
-            and self.runner.phase is Phase.DECODE
-        )
+        return self.is_decode_active_for()
+
+    def get_batch_info(
+        self, layout: LoRABatchLayout | None = None
+    ) -> _BatchInfo | None:
+        if layout is None:
+            layout = get_forward().lora_batch_layout
+        if layout is LoRABatchLayout.TP_GLOBAL and self.global_batch_info is not None:
+            return self.global_batch_info
+        return self.batch_info
 
     def validate_lora_targets(self, base_model, target_modules: set[str]) -> None:
         if "lm_head" in target_modules and self.lm_head_runner is None:
@@ -96,7 +128,10 @@ class TritonV2LoRABackend(BaseLoRABackend):
 
     def reset_batch_state(self):
         super().reset_batch_state()
+        self.global_batch_info = None
+        self.has_global_active_lora = False
         self.runner.reset()
+        self.global_runner.reset()
         if self.lm_head_runner is not None:
             self.lm_head_runner.reset()
         if self._sm100 is not None:
@@ -108,6 +143,7 @@ class TritonV2LoRABackend(BaseLoRABackend):
 
     def reset_routing_cache(self) -> None:
         self.runner.reset_routes()
+        self.global_runner.reset_routes()
         if self.lm_head_runner is not None:
             self.lm_head_runner.reset_routes()
 
@@ -154,6 +190,12 @@ class TritonV2LoRABackend(BaseLoRABackend):
         )
         self.decode_cuda_graph_batch_info = batch
 
+    def init_dp_attention_cuda_graph_batch_info(self, max_num_tokens: int) -> None:
+        max_global_tokens = max_num_tokens * get_parallel().num_dp_ranks
+        self.decode_cuda_graph_global_batch_info = self._new_batch(
+            0, max_global_tokens, graph=True
+        )
+
     def init_prefill_cuda_graph_batch_info(
         self, max_num_tokens: int, max_num_requests: int | None = None
     ):
@@ -185,12 +227,17 @@ class TritonV2LoRABackend(BaseLoRABackend):
             for length in lengths:
                 indptr.append(indptr[-1] + length)
         head = 2 * slots + requests
-        host = torch.empty(head + len(indptr), dtype=torch.int32, pin_memory=True)
+        host = torch.empty(
+            head + len(indptr),
+            dtype=torch.int32,
+            pin_memory=self.device.type == "cuda",
+        )
         host[:slots] = torch.as_tensor(lora_ranks, dtype=torch.int32)
         host[slots : 2 * slots].view(torch.float32).copy_(
             torch.as_tensor(scalings, dtype=torch.float32)
         )
-        host[2 * slots : head] = torch.as_tensor(weight_indices, dtype=torch.int32)
+        if requests:
+            host[2 * slots : head] = torch.as_tensor(weight_indices, dtype=torch.int32)
         batch.packed[:head].copy_(host[:head], non_blocking=True)
         if lengths is not None:
             host[head:] = torch.as_tensor(indptr, dtype=torch.int32)
@@ -205,6 +252,36 @@ class TritonV2LoRABackend(BaseLoRABackend):
         use_decode_cuda_graph: bool,
         use_prefill_cuda_graph: bool = False,
     ):
+        self.global_batch_info = None
+        self.has_global_active_lora = any(rank > 0 for rank in lora_ranks)
+
+        if forward_batch.forward_mode.is_idle():
+            if use_decode_cuda_graph:
+                raise RuntimeError(
+                    "IDLE forward mode should reach decode CUDA graph replay via "
+                    "the padded capture-mode view"
+                )
+            batch = self._new_batch(0, 0, graph=False)
+            self._fill_batch(batch, [], lora_ranks, scalings, [])
+            batch.num_tokens = 0
+            self.batch_info = batch
+            self.runner.begin_batch(
+                token_slots=batch.token_slots,
+                lora_ranks=batch.lora_ranks,
+                scalings=batch.scalings,
+                num_tokens=0,
+                phase=Phase.DECODE,
+                graph_mode=False,
+                is_prefill_graph=False,
+            )
+            if self.lm_head_runner is not None:
+                self.lm_head_batch_info = None
+                self.lm_head_pass_batch_infos = None
+                self._lm_head_pass_idx = None
+            if self._sm100 is not None:
+                self._sm100.reset_batch_state()
+            return
+
         requests = forward_batch.batch_size
         num_tokens, max_len = get_batch_token_counts(forward_batch)
         if use_decode_cuda_graph:
@@ -235,9 +312,10 @@ class TritonV2LoRABackend(BaseLoRABackend):
 
         request_indptr = batch.seg_indptr[: requests + 1]
         request_slots = batch.weight_indices[:requests]
-        # Only live requests map tokens; the kernel also clears the padded tail.
+        # Map only unpadded request tokens so DP MAX_LEN padding clears to -1.
+        live_tokens = sum(lengths) if lengths is not None else num_tokens
         _compute_token_lora_mapping(
-            num_tokens,
+            live_tokens,
             request_indptr,
             batch.lora_ranks,
             request_slots,
@@ -266,11 +344,148 @@ class TritonV2LoRABackend(BaseLoRABackend):
             )
             self._lm_head_pass_idx = None
         if self._sm100 is not None:
+            sm100_tokens = None
+            g_toks = forward_batch.global_num_tokens_cpu
+            if not use_prefill_cuda_graph and g_toks is not None and len(g_toks) > 1:
+                sm100_tokens = g_toks[dp_slot_in(g_toks)]
             self._sm100.on_prepare_batch(
                 weight_indices,
                 lora_ranks,
                 use_prefill_cuda_graph=use_prefill_cuda_graph,
+                override_num_tokens=sm100_tokens,
             )
+
+    def prepare_global_lora_batch(self, forward_batch: ForwardBatch) -> None:
+        global_num_tokens = forward_batch.global_num_tokens_cpu
+        if global_num_tokens is None or len(global_num_tokens) <= 1:
+            self.global_batch_info = None
+            return
+        local_batch = self.batch_info
+        assert local_batch is not None
+
+        local_num_tokens = global_num_tokens[dp_slot_in(global_num_tokens)]
+        num_global_tokens = sum(global_num_tokens)
+
+        valid_local = min(local_batch.num_tokens, local_num_tokens)
+        if local_batch.token_slots.numel() >= local_num_tokens and local_batch.use_cuda_graph:
+            # Padded tail past local_batch.num_tokens is already -1 in graph mode.
+            local_slots = local_batch.token_slots[:local_num_tokens].clone()
+        else:
+            local_slots = local_batch.token_slots[:valid_local]
+            if valid_local < local_num_tokens:
+                local_slots = torch.nn.functional.pad(
+                    local_slots, (0, local_num_tokens - valid_local), value=-1
+                )
+            else:
+                local_slots = local_slots.clone()
+            if not local_batch.use_cuda_graph and local_num_tokens != local_batch.num_tokens:
+                local_batch.token_slots = local_slots
+                local_batch.num_tokens = local_num_tokens
+                self.runner.begin_batch(
+                    token_slots=local_batch.token_slots,
+                    lora_ranks=local_batch.lora_ranks,
+                    scalings=local_batch.scalings,
+                    num_tokens=local_num_tokens,
+                    phase=self.runner.phase,
+                    graph_mode=False,
+                    is_prefill_graph=False,
+                )
+
+        if local_batch.use_cuda_graph:
+            global_batch = self.decode_cuda_graph_global_batch_info
+            if global_batch is None:
+                raise RuntimeError("DP-attention LoRA decode graph metadata is not initialized")
+            if num_global_tokens > global_batch.token_slots.numel():
+                raise ValueError(
+                    f"Global DP-attention tokens ({num_global_tokens}) exceed graph "
+                    f"capacity ({global_batch.token_slots.numel()})"
+                )
+        else:
+            global_batch = self._new_batch(0, num_global_tokens, graph=False)
+
+        global_batch.lora_ranks.copy_(local_batch.lora_ranks)
+        global_batch.scalings.copy_(local_batch.scalings)
+        dp_gather_replicate(
+            global_batch.token_slots[:num_global_tokens],
+            local_slots,
+            forward_batch,
+        )
+        if (
+            global_batch.use_cuda_graph
+            and num_global_tokens < global_batch.token_slots.numel()
+        ):
+            global_batch.token_slots[num_global_tokens:].fill_(-1)
+
+        global_is_extend = (
+            forward_batch.forward_mode.is_extend()
+            if global_batch.use_cuda_graph
+            else bool(getattr(forward_batch, "is_extend_in_batch", False))
+        )
+        global_batch.num_tokens = num_global_tokens
+        global_batch.has_active_lora = self.has_global_active_lora
+        global_batch.is_prefill = global_is_extend and not global_batch.use_cuda_graph
+        self.global_batch_info = global_batch
+        self.global_runner.begin_batch(
+            token_slots=global_batch.token_slots,
+            lora_ranks=global_batch.lora_ranks,
+            scalings=global_batch.scalings,
+            num_tokens=num_global_tokens,
+            phase=Phase.PREFILL if global_is_extend else Phase.DECODE,
+            graph_mode=global_batch.use_cuda_graph,
+            is_prefill_graph=False,
+        )
+
+        # TP-global LM head pruning for eager prefill/decode when DP LM head is off.
+        if (
+            self.lm_head_runner is None
+            or local_batch.use_cuda_graph
+            or get_parallel().enable_dp_lm_head
+        ):
+            return
+        lp_counts = forward_batch.global_num_tokens_for_logprob_cpu
+        if lp_counts is None or len(lp_counts) <= 1:
+            return
+        assert forward_batch.global_num_tokens_for_logprob_gpu is not None
+        routing_fb = dataclasses.replace(
+            forward_batch,
+            global_num_tokens_cpu=lp_counts,
+            global_num_tokens_gpu=forward_batch.global_num_tokens_for_logprob_gpu,
+            dp_padding_mode=DpPaddingMode.SUM_LEN,
+            dp_local_start_pos=None,
+            dp_local_num_tokens=None,
+        )
+        local_lp_tokens = lp_counts[dp_slot_in(lp_counts)]
+        if self.lm_head_batch_info is not None:
+            local_lp_slots = _compute_token_lora_mapping(
+                self.lm_head_batch_info.expected_tokens,
+                self.lm_head_batch_info.seg_indptr,
+                local_batch.lora_ranks,
+                self.lm_head_batch_info.weight_indices,
+                None,
+                max_len=self.lm_head_batch_info.max_len,
+            )[:local_lp_tokens]
+        else:
+            local_lp_slots = local_batch.token_slots[: min(local_batch.num_tokens, local_lp_tokens)]
+        if local_lp_slots.shape[0] < local_lp_tokens:
+            local_lp_slots = torch.nn.functional.pad(
+                local_lp_slots, (0, local_lp_tokens - local_lp_slots.shape[0]), value=-1
+            )
+        else:
+            local_lp_slots = local_lp_slots.clone()
+        total_lp_tokens = sum(lp_counts)
+        global_lp_slots = torch.empty(
+            total_lp_tokens, dtype=torch.int32, device=self.device
+        )
+        dp_gather_replicate(global_lp_slots, local_lp_slots, routing_fb)
+        empty_i32 = torch.empty(0, dtype=torch.int32, device=self.device)
+        self.lm_head_batch_info = _LmHeadBatchInfo(
+            seg_indptr=empty_i32,
+            weight_indices=empty_i32,
+            expected_tokens=total_lp_tokens,
+            max_len=1 if total_lp_tokens else 0,
+            token_slots=global_lp_slots,
+        )
+        self.lm_head_pass_batch_infos = None
 
     def _prepare_lm_head_batch_info(self, forward_batch, weight_indices):
         pruned_lens = get_lm_head_pruned_lens(forward_batch)
@@ -292,7 +507,11 @@ class TritonV2LoRABackend(BaseLoRABackend):
         indptr = [0]
         for length in lengths:
             indptr.append(indptr[-1] + length)
-        host = torch.tensor(indptr + weight_indices, dtype=torch.int32, pin_memory=True)
+        host = torch.tensor(
+            indptr + weight_indices,
+            dtype=torch.int32,
+            pin_memory=self.device.type == "cuda",
+        )
         device = host.to(self.device, non_blocking=True)
         return _LmHeadBatchInfo(
             seg_indptr=device[: len(indptr)],
@@ -301,39 +520,54 @@ class TritonV2LoRABackend(BaseLoRABackend):
             max_len=max(lengths, default=0),
         )
 
+    def _is_global_layout(self) -> bool:
+        return (
+            self.global_batch_info is not None
+            and get_forward().lora_batch_layout is LoRABatchLayout.TP_GLOBAL
+        )
+
     def _runner_for(
         self, pruned_batch_info: _LmHeadBatchInfo | None
     ) -> DenseLoraRunner:
         if pruned_batch_info is None:
-            return self.runner
+            return self.global_runner if self._is_global_layout() else self.runner
         if self.lm_head_runner is None:
             raise RuntimeError("lm_head LoRA was not enabled in the target modules")
-        batch = self.batch_info
-        token_slots = _compute_token_lora_mapping(
-            pruned_batch_info.expected_tokens,
-            pruned_batch_info.seg_indptr,
-            batch.lora_ranks,
-            pruned_batch_info.weight_indices,
-            None,
-            max_len=pruned_batch_info.max_len,
+        batch = self.get_batch_info()
+        assert batch is not None
+        if pruned_batch_info.token_slots is not None:
+            token_slots = pruned_batch_info.token_slots
+        else:
+            token_slots = _compute_token_lora_mapping(
+                pruned_batch_info.expected_tokens,
+                pruned_batch_info.seg_indptr,
+                batch.lora_ranks,
+                pruned_batch_info.weight_indices,
+                None,
+                max_len=pruned_batch_info.max_len,
+            )
+        phase = (
+            self.global_runner.phase
+            if batch is self.global_batch_info
+            else self.runner.phase
         )
         self.lm_head_runner.begin_batch(
             token_slots=token_slots,
             lora_ranks=batch.lora_ranks,
             scalings=batch.scalings,
             num_tokens=pruned_batch_info.expected_tokens,
-            phase=self.runner.phase,
+            phase=phase,
             graph_mode=False,
         )
         return self.lm_head_runner
 
     def forward_gate_up_swiglu(self, layer, x: torch.Tensor):
-        if self._sm100 is None:
+        if self._sm100 is None or self._is_global_layout():
             return None
         return self._sm100.forward_gate_up_swiglu(layer, x)
 
     def forward_attention_inputs(self, layer, x: torch.Tensor, spec):
-        if self._sm100 is None:
+        if self._sm100 is None or self._is_global_layout():
             return None
         return self._sm100.forward_attention_inputs(layer, x, spec)
 
@@ -351,9 +585,11 @@ class TritonV2LoRABackend(BaseLoRABackend):
         kind: DenseLoraKind = DenseLoraKind.LINEAR,
         pruned_batch_info: _LmHeadBatchInfo | None = None,
     ):
+        is_global = pruned_batch_info is None and self._is_global_layout()
         if (
             self._sm100 is not None
             and pruned_batch_info is None
+            and not is_global
             and self.runner.phase is Phase.DECODE
         ):
             y = self._sm100.forward_with_base(

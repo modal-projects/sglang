@@ -28,7 +28,7 @@ from sglang.srt.layers.layer_boundary.ops import attn_cp_interleave_reduce_scatt
 from sglang.srt.layers.layer_boundary.output import DeferredFinalize
 from sglang.srt.layers.layer_boundary.row_transport import ComputeTransport
 from sglang.srt.layers.moe import get_moe_a2a_backend, should_use_dp_reduce_scatterv
-from sglang.srt.runtime_context import get_forward, get_parallel
+from sglang.srt.runtime_context import LoRABatchLayout, get_forward, get_parallel
 from sglang.srt.utils import get_bool_env_var, is_hip
 
 _is_hip = is_hip()
@@ -279,11 +279,10 @@ class MoeRowTransport(ComputeTransport):
 
 
 def _tbo_gather_moe_input(moe, local, batch, sub, do_shared_local):
-    shared_local = (
-        moe._forward_shared_experts(local)
-        if do_shared_local and local.shape[0] > 0
-        else None
-    )
+    shared_local = None
+    if do_shared_local and local.shape[0] > 0:
+        with get_forward().scoped(lora_batch_layout=LoRABatchLayout.DP_LOCAL):
+            shared_local = moe._forward_shared_experts(local)
     global_hidden = get_tbo_persistent_buffer(
         ("gh", sub),
         get_global_dp_buffer_len(),
@@ -446,7 +445,9 @@ def _tbo_run_moe(layer, hidden, batch, do_shared_local):
         # micro-batch together and no kernel launches on zero rows.
         return hidden
     global_ids = batch._tbo_global_input_ids
-    with get_forward().scoped(mlp_reduce_scatter=True):
+    with get_forward().scoped(
+        mlp_reduce_scatter=True, lora_batch_layout=LoRABatchLayout.TP_GLOBAL
+    ):
         return layer.mlp(
             hidden,
             batch,

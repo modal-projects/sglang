@@ -148,6 +148,10 @@ class StageBoundary:
             validate_invocation(invocation, ordinary, overlapped)
             stream.transport = (self, invocation)
             hidden_states = invocation.input
+            if self.kind is StageKind.FFN and not invocation.is_overlapped:
+                publish_ffn_lora_rows(
+                    self.plan._publish_lora_layout, invocation.rows.compute
+                )
         return hidden_states, stream
 
     @property

@@ -19,16 +19,25 @@ from sglang.srt.layers.layer_boundary import (
 )
 from sglang.srt.layers.layer_boundary.contracts import BatchVariant, EntryPath
 from sglang.srt.layers.layer_boundary.prepare import _run_entry, _update_read
+from sglang.srt.layers.layer_boundary.row_transport import (
+    ComputeTransport,
+    RowTransport,
+    TransportRows,
+)
 from sglang.srt.lora.backend.base_backend import BaseLoRABackend
 from sglang.srt.lora.backend.triton_backend import (
     TritonLoRABackend,
     gather_dp_attention_lora_batch_info,
 )
+from sglang.srt.lora.backend.triton_v2_backend import TritonV2LoRABackend
 from sglang.srt.lora.lora_manager import LoRAManager
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.lora.mem_pool import LoRAMemoryPool
-from sglang.srt.lora.utils import LoRABatchInfo
+from sglang.srt.lora.utils import LoRABatchInfo, Phase
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
+from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+    DecodeCudaGraphRunner,
+)
 from sglang.srt.runtime_context import (
     LoRABatchLayout,
     get_context,
@@ -469,6 +478,304 @@ def test_prepare_global_routing_gathers_unpadded_decode_lm_head_routes(
     assert _routes(backend.global_batch_info) == [1, 2, 0, 2, 0, 0]
     assert backend.lm_head_batch_info is not None
     assert _routes(backend.lm_head_batch_info) == [1, 2, 2]
+
+
+@pytest.mark.parametrize("is_overlapped", [False, True])
+def test_stage_boundary_row_transport_publishes_compute_lora_layout(is_overlapped):
+    local = Layout(frozenset({TokenAxis.ATTN_DP}))
+    gathered = Layout(frozenset())
+    rows = TransportRows(source=local, compute=gathered, returned=local)
+    seen_inside_bind: list[LoRABatchLayout] = []
+
+    class _FakeTransport(ComputeTransport):
+        def __init__(self, hidden, transport_rows):
+            self.rows = transport_rows
+            self.input = hidden if is_overlapped else torch.cat([hidden, hidden], dim=0)
+            self.is_overlapped = is_overlapped
+
+    def _bind(hidden, forward_batch, context, ordinary, overlapped):
+        # Local work inside bind (e.g. local shared experts before gather) sees source rows.
+        seen_inside_bind.append(get_forward().lora_batch_layout)
+        return _FakeTransport(hidden, ordinary)
+
+    plan = stub_plan()
+    plan._publish_lora_layout = True
+    plan.enters_stack = False
+    plan.paths[BatchVariant.SEQUENCE_PARALLEL] = None
+    plan.variant_for = lambda forward_batch: BatchVariant.ORDINARY
+    ffn_entry = EntryPath(
+        prepare=lambda hidden_states, residual, *args, **kwargs: (
+            hidden_states,
+            residual,
+        ),
+        input_rows=local,
+        input_move=None,
+        attn_input_adapter=None,
+    )
+    plan.path_for = lambda forward_batch: SimpleNamespace(entry=ffn_entry)
+    stage = stub_stage(plan, StageKind.FFN)
+    stage.declaration = SimpleNamespace(
+        kind=StageKind.FFN,
+        row_transport=RowTransport(
+            rows={BatchVariant.ORDINARY: rows},
+            bind=_bind,
+            overlapped_rows={BatchVariant.ORDINARY: rows} if is_overlapped else None,
+        ),
+    )
+
+    hidden = torch.zeros(2, 4)
+    with get_forward().scoped(lora_batch_layout=LoRABatchLayout.TP_GLOBAL):
+        prepare_input(stage, hidden, hidden, None)
+        assert seen_inside_bind == [LoRABatchLayout.DP_LOCAL]
+        expected = LoRABatchLayout.DP_LOCAL if is_overlapped else LoRABatchLayout.TP_GLOBAL
+        assert get_forward().lora_batch_layout is expected
+
+
+@pytest.mark.parametrize("has_global_active_lora,expected", [(True, "lora"), (False, "nolora")])
+@pytest.mark.parametrize("local_lora_ids", [[None], [], ["a0"]])
+def test_dp_decode_graph_lora_variant_uses_global_activity(
+    has_global_active_lora, expected, local_lora_ids
+):
+    runner = DecodeCudaGraphRunner.__new__(DecodeCudaGraphRunner)
+    runner.record_nolora_graph = True
+    runner.model_runner = SimpleNamespace(
+        lora_manager=SimpleNamespace(
+            attn_dp_enabled=True,
+            lora_backend=SimpleNamespace(has_global_active_lora=has_global_active_lora),
+        )
+    )
+    fb = SimpleNamespace(lora_ids=local_lora_ids)
+    assert runner._resolve_lora_variant(fb) == expected
+
+
+def test_manager_dp_cuda_graph_batch_uses_global_max_batch_size():
+    manager = LoRAManager.__new__(LoRAManager)
+    manager.attn_dp_enabled = True
+    manager.max_bs_in_decode_cuda_graph = 32
+    # Local rank has bs=10 (<= 32), but rank 0 has 40 (> 32): all ranks must agree False.
+    fb = SimpleNamespace(
+        batch_size=10,
+        forward_mode=ForwardMode.DECODE,
+        can_run_decode_cuda_graph=True,
+        original_global_num_tokens_cpu=[40, 10, 0, 0],
+    )
+    assert manager._use_cuda_graph_batch(fb) is False
+
+
+@pytest.mark.parametrize(
+    "capture_mode,expected_phase,expected_decode",
+    [
+        (ForwardMode.DECODE, Phase.DECODE, True),
+        (ForwardMode.TARGET_VERIFY, Phase.PREFILL, False),
+    ],
+)
+def test_triton_v2_dp_decode_cuda_graph_replay_and_phase(
+    monkeypatch: pytest.MonkeyPatch,
+    capture_mode,
+    expected_phase,
+    expected_decode,
+):
+    monkeypatch.setattr(
+        "sglang.srt.lora.backend.triton_v2_backend.get_parallel",
+        lambda: SimpleNamespace(num_dp_ranks=2, enable_dp_lm_head=False),
+    )
+    monkeypatch.setattr(
+        "sglang.srt.lora.backend.triton_v2_backend.dp_slot_in", lambda per_rank: 0
+    )
+
+    backend = TritonV2LoRABackend(3, torch.device("cpu"))
+    sm100_calls: list[tuple[list[int], int | None]] = []
+    backend._sm100 = SimpleNamespace(
+        fill_decode_batch=lambda batch, wi, ranks, scales: (
+            batch.lora_ranks.copy_(torch.tensor(ranks, dtype=torch.int32)),
+            batch.scalings.copy_(torch.tensor(scales, dtype=torch.float32)),
+            batch.weight_indices[: len(wi)].copy_(torch.tensor(wi, dtype=torch.int32))
+            if wi
+            else None,
+        ),
+        on_prepare_batch=lambda wi, ranks, *, use_prefill_cuda_graph, override_num_tokens=None: sm100_calls.append(
+            (list(wi), override_num_tokens)
+        ),
+        reset_batch_state=lambda: None,
+        forward_gate_up_swiglu=lambda *args: "sm100_swiglu",
+        forward_attention_inputs=lambda *args: "sm100_attn",
+        forward_with_base=lambda *args, **kwargs: "sm100_linear",
+    )
+    backend.init_decode_cuda_graph_batch_info(max_bs_in_cuda_graph=4, num_tokens_per_req=1)
+    backend.init_dp_attention_cuda_graph_batch_info(max_num_tokens=4)
+
+    def gather(output, local, forward_batch):
+        output.copy_(torch.cat([local, torch.tensor([2, -1], dtype=torch.int32)]))
+
+    monkeypatch.setattr(
+        "sglang.srt.lora.backend.triton_v2_backend.dp_gather_replicate", gather
+    )
+    # Decode replay fb_view is a SimpleNamespace without is_extend_in_batch.
+    fb_view = SimpleNamespace(
+        forward_mode=capture_mode,
+        batch_size=2,
+        input_ids=torch.zeros(2, dtype=torch.int64),
+        spec_info=SimpleNamespace(draft_token_num=1) if capture_mode.is_extend() else None,
+        global_num_tokens_cpu=[2, 2],
+    )
+    backend.prepare_lora_batch(
+        fb_view, [1, 0], [0, 8, 4], [0.0, 2.0, 1.0], use_decode_cuda_graph=True
+    )
+    backend.prepare_global_lora_batch(fb_view)
+
+    assert sm100_calls[-1] == ([1, 0], 2)
+    assert backend.global_batch_info is backend.decode_cuda_graph_global_batch_info
+    assert backend.global_batch_info.token_slots.tolist() == [1, -1, 2, -1, -1, -1, -1, -1]
+    assert backend.global_runner.phase is expected_phase
+    assert backend.global_batch_info.is_prefill is False
+    assert backend.is_decode_active_for(LoRABatchLayout.TP_GLOBAL) is expected_decode
+
+    # DP_LOCAL hits SM100 hooks on DECODE; TP_GLOBAL always bypasses SM100 to global_runner.
+    with get_forward().scoped(lora_batch_layout=LoRABatchLayout.DP_LOCAL):
+        assert backend.get_batch_info() is backend.batch_info
+        assert backend._runner_for(None) is backend.runner
+        if expected_decode:
+            assert backend.forward_with_base(
+                None, torch.zeros(2, 2), None, None, None, 0, [2]
+            ) == "sm100_linear"
+        assert backend.forward_gate_up_swiglu(None, torch.zeros(2, 2)) == "sm100_swiglu"
+        assert backend.forward_attention_inputs(None, torch.zeros(2, 2), None) == "sm100_attn"
+    with get_forward().scoped(lora_batch_layout=LoRABatchLayout.TP_GLOBAL):
+        assert backend.get_batch_info() is backend.global_batch_info
+        assert backend._runner_for(None) is backend.global_runner
+        assert backend.forward_gate_up_swiglu(None, torch.zeros(4, 2)) is None
+        assert backend.forward_attention_inputs(None, torch.zeros(4, 2), None) is None
+
+    # Padded capture-mode view for an IDLE rank has lora_ids padded to base slot [0, 0].
+    idle_view = SimpleNamespace(
+        forward_mode=capture_mode,
+        actual_forward_mode=ForwardMode.IDLE,
+        batch_size=2,
+        input_ids=torch.zeros(2, dtype=torch.int64),
+        spec_info=SimpleNamespace(draft_token_num=1) if capture_mode.is_extend() else None,
+        global_num_tokens_cpu=[2, 2],
+    )
+    backend.prepare_lora_batch(
+        idle_view, [0, 0], [0, 8, 4], [0.0, 2.0, 1.0], use_decode_cuda_graph=True
+    )
+    backend.prepare_global_lora_batch(idle_view)
+    assert sm100_calls[-1] == ([0, 0], 2)
+    assert backend.global_batch_info.token_slots[:4].tolist() == [-1, -1, 2, -1]
+
+
+def test_triton_v2_dp_eager_max_len_extend_idle_and_lm_head(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(
+        "sglang.srt.lora.backend.triton_v2_backend.get_parallel",
+        lambda: SimpleNamespace(num_dp_ranks=2, enable_dp_lm_head=False),
+    )
+    monkeypatch.setattr(
+        "sglang.srt.lora.backend.triton_v2_backend.dp_slot_in", lambda per_rank: 0
+    )
+
+    backend = TritonV2LoRABackend(3, torch.device("cpu"))
+    backend.validate_lora_targets(None, {"lm_head"})
+
+    # MAX_LEN-padded EXTEND: extend_num_tokens=5 > sum(extend_seq_lens_cpu=[2, 1])=3.
+    extend_fb = ForwardBatch(
+        forward_mode=ForwardMode.EXTEND,
+        batch_size=2,
+        input_ids=torch.zeros(5, dtype=torch.int64),
+        req_pool_indices=torch.zeros(2, dtype=torch.int64),
+        seq_lens=torch.tensor([2, 1], dtype=torch.int64),
+        out_cache_loc=torch.zeros(5, dtype=torch.int64),
+        seq_lens_sum=3,
+        extend_num_tokens=5,
+        extend_seq_lens_cpu=[2, 1],
+        global_num_tokens_cpu=[5, 5],
+        global_num_tokens_gpu=torch.tensor([5, 5]),
+        global_num_tokens_for_logprob_cpu=[2, 3],
+        global_num_tokens_for_logprob_gpu=torch.tensor([2, 3]),
+        is_extend_in_batch=True,
+    )
+    gathered_inputs: list[list[int]] = []
+
+    def gather(output, local, fb):
+        gathered_inputs.append(local.tolist())
+        if len(gathered_inputs) == 1:
+            output.copy_(
+                torch.cat([local, torch.tensor([2, 2, -1, -1, -1], dtype=torch.int32)])
+            )
+        else:
+            assert fb.dp_padding_mode is DpPaddingMode.SUM_LEN
+            output.copy_(torch.tensor([1, 2, -1, 2, 1], dtype=torch.int32))
+
+    monkeypatch.setattr(
+        "sglang.srt.lora.backend.triton_v2_backend.dp_gather_replicate", gather
+    )
+    backend.prepare_lora_batch(
+        extend_fb, [1, 2], [0, 8, 4], [0.0, 2.0, 1.0], use_decode_cuda_graph=False
+    )
+    backend.prepare_global_lora_batch(extend_fb)
+
+    assert backend.batch_info.token_slots.tolist() == [1, 1, 2, -1, -1]
+    assert gathered_inputs[0] == [1, 1, 2, -1, -1]
+    assert backend.global_batch_info.is_prefill is True
+    assert backend.global_runner.phase is Phase.PREFILL
+    assert backend.is_decode_active_for(LoRABatchLayout.TP_GLOBAL) is False
+    assert backend.lm_head_batch_info is not None
+    assert backend.lm_head_batch_info.token_slots.tolist() == [1, 2, -1, 2, 1]
+    assert backend.lm_head_pass_batch_infos is None
+    with get_forward().scoped(lora_batch_layout=LoRABatchLayout.TP_GLOBAL):
+        runner = backend._runner_for(backend.lm_head_batch_info)
+        assert runner is backend.lm_head_runner
+        assert runner.token_slots.tolist() == [1, 2, -1, 2, 1]
+        assert runner.phase is Phase.PREFILL
+
+    # Eager IDLE rank joining an extend batch keeps global_batch_info.is_prefill True.
+    idle_fb = SimpleNamespace(
+        forward_mode=ForwardMode.IDLE,
+        batch_size=0,
+        global_num_tokens_cpu=[1, 2],
+        global_num_tokens_for_logprob_cpu=None,
+        is_extend_in_batch=True,
+    )
+    monkeypatch.setattr(
+        "sglang.srt.lora.backend.triton_v2_backend.dp_gather_replicate",
+        lambda out, local, fb: out.copy_(
+            torch.cat([local, torch.tensor([1, 2], dtype=torch.int32)])
+        ),
+    )
+    backend.prepare_lora_batch(
+        idle_fb, [], [0, 8, 4], [0.0, 2.0, 1.0], use_decode_cuda_graph=False
+    )
+    backend.prepare_global_lora_batch(idle_fb)
+    backend.batch_info = None
+    assert backend.get_batch_info(LoRABatchLayout.DP_LOCAL) is None
+    assert backend.get_batch_info(LoRABatchLayout.TP_GLOBAL) is backend.global_batch_info
+    assert backend.global_batch_info.token_slots.tolist() == [-1, 1, 2]
+    assert backend.global_batch_info.is_prefill is True
+    assert backend.is_decode_active_for(LoRABatchLayout.TP_GLOBAL) is False
+
+    # Eager DECODE rank joining a peer's EXTEND step: DP_LOCAL decodes, TP_GLOBAL prefills.
+    mixed_decode_fb = ForwardBatch(
+        forward_mode=ForwardMode.DECODE,
+        batch_size=2,
+        input_ids=torch.zeros(2, dtype=torch.int64),
+        req_pool_indices=torch.zeros(2, dtype=torch.int64),
+        seq_lens=torch.zeros(2, dtype=torch.int64),
+        out_cache_loc=torch.zeros(2, dtype=torch.int64),
+        seq_lens_sum=0,
+        global_num_tokens_cpu=[3, 2],
+        global_num_tokens_gpu=torch.tensor([3, 2]),
+        is_extend_in_batch=True,
+    )
+    backend.prepare_lora_batch(
+        mixed_decode_fb, [1, 2], [0, 8, 4], [0.0, 2.0, 1.0], use_decode_cuda_graph=False
+    )
+    backend.prepare_global_lora_batch(mixed_decode_fb)
+    assert backend.batch_info.num_tokens == 3
+    assert backend.batch_info.token_slots.tolist() == [1, 2, -1]
+    assert backend.global_batch_info.is_prefill is True
+    assert backend.global_runner.phase is Phase.PREFILL
+    assert backend.is_decode_active_for(LoRABatchLayout.DP_LOCAL) is True
+    assert backend.is_decode_active_for(LoRABatchLayout.TP_GLOBAL) is False
 
 
 if __name__ == "__main__":

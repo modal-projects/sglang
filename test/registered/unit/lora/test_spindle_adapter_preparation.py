@@ -27,6 +27,38 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
+def test_global_expert_loading_releases_file_mapping():
+    # FlashInfer MXFP4 and other global-ID MoE runners load without an expert range.
+    config = LoRAConfig(
+        config_dict={
+            "peft_type": "LORA",
+            "r": 2,
+            "lora_alpha": 2,
+            "target_modules": ["o_proj"],
+        }
+    )
+    weights = {
+        f"base_model.model.layers.0.self_attn.o_proj.lora_{matrix}.weight": torch.full(
+            (2, 4), float(i)
+        )
+        for i, matrix in enumerate("AB")
+    }
+    with tempfile.TemporaryDirectory() as root:
+        path = Path(root) / "adapter_model.safetensors"
+        save_file(weights, str(path))
+        config.path = root
+        adapter = LoRAAdapter(
+            "global", config, SimpleNamespace(num_hidden_layers=1), LoadConfig(), None
+        )
+        adapter.initialize_weights()
+        assert str(path) not in Path("/proc/self/maps").read_text()
+        assert adapter.layers[0].weights.keys() == weights.keys()
+        for key, tensor in weights.items():
+            torch.testing.assert_close(
+                adapter.layers[0].weights[key], tensor, rtol=0, atol=0
+            )
+
+
 def test_expert_local_loading_and_collective_async_install():
     config = LoRAConfig(
         config_dict={

@@ -148,7 +148,7 @@ class LoRAAdapter(nn.Module):
     def initialize_weights(self):
         model_path = self.config.path
         local_file = Path(model_path) / "adapter_model.safetensors"
-        if self.expert_range is not None and local_file.is_file():
+        if local_file.is_file():
             with safe_open(local_file, framework="pt", device="cpu") as weights:
                 for name in weights.keys():
                     if self._owns_expert(name):

@@ -53,9 +53,10 @@ def test_expert_local_loading_and_collective_async_install():
     with tempfile.TemporaryDirectory() as root:
         save_file(weights, str(Path(root) / "adapter_model.safetensors"))
         config.path = root
-        for start in range(0, 8, 2):
+        # None is how global-expert-ID MoE runners such as flashinfer_mxfp4 load.
+        for expert_range in (None, (0, 2), (2, 4), (4, 6), (6, 8)):
             local = LoRAAdapter(
-                "local", config, hf, LoadConfig(), None, expert_range=(start, start + 2)
+                "local", config, hf, LoadConfig(), None, expert_range=expert_range
             )
             local.initialize_weights()
             assert (
@@ -70,9 +71,10 @@ def test_expert_local_loading_and_collective_async_install():
                 torch.testing.assert_close(
                     local.layers[0].weights[key], tensor, rtol=0, atol=0
                 )
-            assert sum(t.numel() for t in local.layers[0].weights.values()) < sum(
-                t.numel() for t in full.layers[0].weights.values()
-            )
+            if expert_range is not None:
+                assert sum(
+                    t.numel() for t in local.layers[0].weights.values()
+                ) < sum(t.numel() for t in full.layers[0].weights.values())
     print(
         "PASS: cached adapters release file mappings and allow volume refresh",
         flush=True,

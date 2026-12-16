@@ -132,7 +132,7 @@ class LoRAPrepareClient:
         self._socket: Optional[socket.socket] = None
         self._layouts_sent: set = set()
         self._inflight: Dict[str, Tuple[dict, float]] = {}
-        self._pinning: Dict[str, Tuple[dict, List[_Segment]]] = {}
+        self._pinning: Dict[str, Tuple[dict, List[_Segment], float]] = {}
         self._ready: Dict[str, dict] = {}
         self._segments: Dict[Tuple[str, int], _Segment] = {}
         self._buffer_id: Optional[str] = None
@@ -200,7 +200,7 @@ class LoRAPrepareClient:
 
     def poll(self, prepare_id: Optional[str] = None) -> Optional[dict]:
         """The reply once done, else None; a read once its segments are pinned."""
-        for pid, (reply, pending) in list(self._pinning.items()):
+        for pid, (reply, pending, _started) in list(self._pinning.items()):
             if all(segment.pinned.is_set() for segment in pending):
                 del self._pinning[pid]
                 try:
@@ -214,18 +214,26 @@ class LoRAPrepareClient:
                     self._ready[pid] = reply
 
         if self._connection is not None and self._inflight:
+            current_pid: Optional[str] = None
             try:
                 while self._inflight and self._connection.poll(0):
                     reply = json.loads(self._connection.recv_bytes())
                     pid = reply.get("prepare_id")
                     if pid is None:
                         pid = next(iter(self._inflight))
-                    self._inflight.pop(pid, None)
+                    current_pid = pid
+                    inflight_entry = self._inflight.pop(pid, None)
+                    started = (
+                        inflight_entry[1]
+                        if inflight_entry is not None
+                        else time.monotonic()
+                    )
                     if "regions" in reply:
                         self._receive_segments(reply)
                         pending = self._pending_segments(reply)
                         if pending:
-                            self._pinning[pid] = (reply, pending)
+                            self._pinning[pid] = (reply, pending, started)
+                            current_pid = None
                             continue
                         try:
                             self._hold(pid, reply)
@@ -234,17 +242,26 @@ class LoRAPrepareClient:
                                 "prepare_id": pid,
                                 "error": f"LoRA prepare process: {error!r}",
                             }
+                            current_pid = None
                             continue
                     self._ready[pid] = reply
+                    current_pid = None
             except Exception as error:
-                self._fail_all_inflight(error)
+                self._fail_all_inflight(
+                    error, extra_ids=(current_pid,) if current_pid is not None else ()
+                )
 
-        if self._inflight:
+        if self._inflight or self._pinning:
             now = time.monotonic()
-            if any(
+            inflight_expired = any(
                 now - started > _PREPARE_TIMEOUT_S
                 for _, started in self._inflight.values()
-            ):
+            )
+            pinning_expired = any(
+                now - started > _PREPARE_TIMEOUT_S
+                for _, _, started in self._pinning.values()
+            )
+            if inflight_expired or pinning_expired:
                 self._fail_all_inflight(
                     TimeoutError(f"no reply in {_PREPARE_TIMEOUT_S} s")
                 )
@@ -256,8 +273,12 @@ class LoRAPrepareClient:
             return self._ready.pop(first_pid)
         return None
 
-    def _fail_all_inflight(self, error: Exception) -> None:
-        failed_ids = list(self._inflight.keys())
+    def _fail_all_inflight(
+        self, error: Exception, extra_ids: Sequence[str] = ()
+    ) -> None:
+        failed_ids = list(
+            dict.fromkeys([*self._inflight.keys(), *self._pinning.keys(), *extra_ids])
+        )
         self._disconnect()
         msg = f"LoRA prepare process: {error!r}"
         for pid in failed_ids:

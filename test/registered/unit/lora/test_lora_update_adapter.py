@@ -1690,6 +1690,142 @@ class TestUpdateRequestsOverIpc(CustomTestCase):
         with self.assertRaises(msgspec.ValidationError):
             msgpack_decode(msgpack_encode(_update("abort")))
 
+    def test_prepare_client_disconnect_fails_decoding_and_pinning_ids(self):
+        import json
+
+        from sglang.srt.lora.lora_prepare_process import LoRAPrepareClient
+
+        client = LoRAPrepareClient("unused-addr")
+        seg = SimpleNamespace(pinned=SimpleNamespace(is_set=lambda: False))
+        client._pinning["p-pin"] = ({"prepare_id": "p-pin"}, [seg], 0.0)
+        client._inflight["p-cur"] = ({"op": "read"}, 0.0)
+        client._inflight["p-other"] = ({"op": "read"}, 0.0)
+
+        class _BoomConn:
+            def poll(self, timeout):
+                return True
+
+            def recv_bytes(self):
+                return json.dumps(
+                    {"prepare_id": "p-cur", "regions": [], "segments": []}
+                ).encode()
+
+            def close(self):
+                pass
+
+        client._connection = _BoomConn()
+        client._socket = SimpleNamespace(close=lambda: None)
+        client._receive_segments = lambda reply: (_ for _ in ()).throw(
+            EOFError("worker died")
+        )
+
+        err_cur = client.poll("p-cur")
+        err_pin = client.poll("p-pin")
+        err_other = client.poll("p-other")
+        self.assertIn("error", err_cur)
+        self.assertIn("error", err_pin)
+        self.assertIn("error", err_other)
+
+    def test_cancelled_prepare_discards_when_shielded_task_completes(self):
+        async def scenario():
+            tm, _ = _tokenizer(LoRARegistry())
+            gate = asyncio.Event()
+            discarded = []
+            tm._discard_prepared_lora_adapter = discarded.append
+
+            async def slow_prepare(req):
+                await gate.wait()
+                return [
+                    PrepareLoRAAdapterReqOutput(
+                        prepared=True, prepare_id=req.prepare_id
+                    )
+                ]
+
+            tm.prepare_lora_adapter_communicator = slow_prepare
+            with _patched_tokenizer_context():
+                task = asyncio.create_task(
+                    TokenizerManager._update_lora_adapter(
+                        tm,
+                        UpdateLoRAAdapterReqInput(
+                            lora_name="m1",
+                            lora_path="/adapters/m1/v1",
+                            pause_mode="in_place",
+                            pinned=True,
+                        ),
+                    )
+                )
+                await asyncio.sleep(0.02)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                self.assertEqual(discarded, [])
+                gate.set()
+                await asyncio.sleep(0.02)
+                self.assertEqual(len(discarded), 1)
+
+        asyncio.run(scenario())
+
+    def test_explicit_unload_waits_for_concurrent_prepare_and_cannot_be_resurrected(
+        self,
+    ):
+        from sglang.srt.managers.io_struct import LoadLoRAAdapterReqOutput
+
+        async def scenario():
+            tm, _ = _tokenizer(LoRARegistry())
+            ref = LoRARef(lora_id="m1-id", lora_name="m1", lora_path="/adapters/m1/v1")
+            tm.lora_ref_cache["m1"] = ref
+            entered_prepare = asyncio.Event()
+            release_prepare = asyncio.Event()
+
+            async def slow_prepare(req):
+                entered_prepare.set()
+                await release_prepare.wait()
+                return [
+                    PrepareLoRAAdapterReqOutput(
+                        prepared=True, prepare_id=req.prepare_id
+                    )
+                ]
+
+            tm.prepare_lora_adapter_communicator = slow_prepare
+            tm._switch_lora_adapter_on_ranks = AsyncMock(
+                return_value=[
+                    LoadLoRAAdapterReqOutput(
+                        success=True, loaded_adapters={"m1": "/adapters/m1/v1"}
+                    )
+                ]
+            )
+            tm._unload_lora_adapter_locked = AsyncMock(
+                return_value=UnloadLoRAAdapterReqOutput(success=True)
+            )
+            with _patched_tokenizer_context():
+                load_task = asyncio.create_task(
+                    TokenizerManager._update_lora_adapter(
+                        tm,
+                        UpdateLoRAAdapterReqInput(
+                            lora_name="m1",
+                            lora_path="/adapters/m1/v1",
+                            pause_mode="in_place",
+                            pinned=True,
+                        ),
+                    )
+                )
+                await entered_prepare.wait()
+                unload_task = asyncio.create_task(
+                    TokenizerManager.unload_lora_adapter(
+                        tm, UnloadLoRAAdapterReqInput(lora_name="m1")
+                    )
+                )
+                await asyncio.sleep(0.02)
+                # Explicit unload MUST block on per-name lock until prepare+switch completes.
+                self.assertFalse(unload_task.done())
+                release_prepare.set()
+                await load_task
+                res = await unload_task
+                self.assertTrue(res.success, res.error_message)
+                self.assertNotIn("m1", tm.lora_ref_cache)
+
+        asyncio.run(scenario())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

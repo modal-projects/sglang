@@ -1079,11 +1079,25 @@ class TokenizerControlMixin:
                     # Shielded: a cancelled caller still takes its own replies, which would
                     # otherwise reach the next caller.
                     t_prepare0 = time.perf_counter()
-                    replies = await asyncio.shield(
+                    prepare_task = asyncio.create_task(
                         self.prepare_lora_adapter_communicator(
                             PrepareLoRAAdapterReqInput(load=load, prepare_id=prepare_id)
                         )
                     )
+                    try:
+                        replies = await asyncio.shield(prepare_task)
+                    except BaseException:
+
+                        def _discard_on_done(
+                            task: asyncio.Task, _pid: str = prepare_id
+                        ) -> None:
+                            if task.cancelled() or task.exception() is not None:
+                                return
+                            if any(r.prepared for r in task.result()):
+                                self._discard_prepared_lora_adapter(_pid)
+
+                        prepare_task.add_done_callback(_discard_on_done)
+                        raise
                     prepare_s = time.perf_counter() - t_prepare0
                 not_prepared = [r for r in replies if not r.prepared]
                 if not_prepared:
@@ -1435,24 +1449,26 @@ class TokenizerControlMixin:
                     "abort its weight-update session instead of unloading it."
                 )
 
-            async with self._acquire_lora_update_lock(obj.lora_name):
-                loaded = (
-                    obj.lora_name in self.pending_lora_unloads
-                    or await self.lora_registry.get_lora_id(obj.lora_name) is not None
-                )
-                if loaded or obj.lora_name not in self.lora_ref_cache:
-                    result = await self._unload_lora_adapter_locked(obj)
-                else:
-                    result = UnloadLoRAAdapterReqOutput(success=True)
-                # Explicit unload is a DELETE: drop the reload-catalog entry too.
-                # The max_loaded_loras LRU loop calls _unload_lora_adapter_locked
-                # directly — an EVICT — and must keep the entry so disk-backed
-                # adapters can be implicitly reloaded later.
-                if result.success:
-                    defined = self.lora_ref_cache.pop(obj.lora_name, None)
-                    if defined is not None:
-                        self.lora_weight_versions.pop(defined.lora_id, None)
-                return result
+            async with self._acquire_lora_name_lock(obj.lora_name):
+                async with self._acquire_lora_update_lock(obj.lora_name):
+                    loaded = (
+                        obj.lora_name in self.pending_lora_unloads
+                        or await self.lora_registry.get_lora_id(obj.lora_name)
+                        is not None
+                    )
+                    if loaded or obj.lora_name not in self.lora_ref_cache:
+                        result = await self._unload_lora_adapter_locked(obj)
+                    else:
+                        result = UnloadLoRAAdapterReqOutput(success=True)
+                    # Explicit unload is a DELETE: drop the reload-catalog entry too.
+                    # The max_loaded_loras LRU loop calls _unload_lora_adapter_locked
+                    # directly — an EVICT — and must keep the entry so disk-backed
+                    # adapters can be implicitly reloaded later.
+                    if result.success:
+                        defined = self.lora_ref_cache.pop(obj.lora_name, None)
+                        if defined is not None:
+                            self.lora_weight_versions.pop(defined.lora_id, None)
+                    return result
         except ValueError as e:
             return UnloadLoRAAdapterReqOutput(success=False, error_message=str(e))
 

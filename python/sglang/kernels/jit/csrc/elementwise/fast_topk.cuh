@@ -1,6 +1,6 @@
-// Radix-select fast top-k with the AOT fast_topk_v2 semantics: for each row b,
-// select the kTopK largest scores in [row_starts[b], row_starts[b] + lengths[b])
-// and write their indices relative to row_starts[b]; order within a row is unspecified.
+// Radix-select fast top-k: for each row b, select the kTopK largest scores in
+// [row_starts[b], row_starts[b] + lengths[b]) and write their indices relative to
+// row_starts[b] in ascending order. Equal scores keep the smaller index.
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
@@ -13,8 +13,8 @@ namespace sglang {
 namespace fast_topk_detail {
 
 constexpr uint32_t kThreadsPerBlock = 1024;
-// Each radix pass needs at most ~kTopK candidates in the threshold bin, so
-// 4K entries per round (2 rounds = 8K entries = 32KB) is sufficient.
+// A radix pass buffers the candidates of its threshold bin: 4K entries per round
+// (2 rounds = 8K entries = 32KB). A bin with more candidates is scanned from the row.
 constexpr size_t kSmemBytes = 8 * 1024 * sizeof(uint32_t);  // 32KB
 
 struct FastTopKParams {
@@ -25,16 +25,32 @@ struct FastTopKParams {
   int64_t input_stride;
 };
 
+// -0.0 equals +0.0, so both get the key of +0.0.
+SGL_DEVICE auto fold_zero(float x) -> float {
+  return __float_as_uint(x) == 0x80000000u ? 0.0f : x;
+}
+
 SGL_DEVICE auto convert_to_uint8(float x) -> uint8_t {
-  const __half h = __float2half_rn(x);
+  const __half h = __float2half_rn(fold_zero(x));
   const uint16_t bits = __half_as_ushort(h);
   const uint16_t key = (bits & 0x8000) ? static_cast<uint16_t>(~bits) : static_cast<uint16_t>(bits | 0x8000);
   return static_cast<uint8_t>(key >> 8);
 }
 
 SGL_DEVICE auto convert_to_uint32(float x) -> uint32_t {
-  const uint32_t bits = __float_as_uint(x);
+  const uint32_t bits = __float_as_uint(fold_zero(x));
   return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+}
+
+constexpr int kRefineRounds = 8;
+
+// Score bits, then the inverted index, so equal scores keep the smaller index.
+SGL_DEVICE auto refine_key(float x, int idx) -> uint64_t {
+  return (static_cast<uint64_t>(convert_to_uint32(x)) << 32) | ~static_cast<uint32_t>(idx);
+}
+
+SGL_DEVICE auto refine_bin(uint64_t key, int round) -> int {
+  return static_cast<int>((key << (8 * round)) >> 56);
 }
 
 // When length <= kTopK, write the indices directly.
@@ -100,13 +116,24 @@ SGL_DEVICE void radix_select_topk(const float* __restrict__ input, int* __restri
   }
   __syncthreads();
 
-  const auto threshold_bin = s_threshold_bin_id;
-  topk -= s_histogram[threshold_bin + 1];
+  const auto coarse_bin = s_threshold_bin_id;
+  topk -= s_histogram[coarse_bin + 1];
+  const auto fits_buffer = [&](int bin) { return s_histogram[bin] - s_histogram[bin + 1] <= int(SMEM_INPUT_SIZE); };
+  bool buffered = fits_buffer(coarse_bin);
+
+  const auto keep_for_round = [&](int idx, uint64_t key, int round) {
+    if (buffered) {
+      const auto pos = ::atomicAdd(&s_num_input[round % 2], 1);
+      s_input_idx[round % 2][pos] = idx;
+    }
+    // fuse the histogram computation here
+    ::atomicAdd(&s_histogram[refine_bin(key, round)], 1);
+  };
 
   if (topk == 0) {
     for (int idx = tx; idx < length; idx += BLOCK_SIZE) {
       const auto bin = static_cast<int>(convert_to_uint8(input[idx + row_start]));
-      if (bin > threshold_bin) {
+      if (bin > coarse_bin) {
         const auto pos = ::atomicAdd(&s_counter, 1);
         index[pos] = idx;
       }
@@ -123,90 +150,105 @@ SGL_DEVICE void radix_select_topk(const float* __restrict__ input, int* __restri
     for (int idx = tx; idx < length; idx += BLOCK_SIZE) {
       const auto raw_input = input[idx + row_start];
       const auto bin = static_cast<int>(convert_to_uint8(raw_input));
-      if (bin > threshold_bin) {
+      if (bin > coarse_bin) {
         const auto pos = ::atomicAdd(&s_counter, 1);
         index[pos] = idx;
-      } else if (bin == threshold_bin) {
-        const auto pos = ::atomicAdd(&s_num_input[0], 1);
-        // fuse the histogram computation here
-        if (pos < int(SMEM_INPUT_SIZE)) {
-          s_input_idx[0][pos] = idx;
-          const auto bin = convert_to_uint32(raw_input);
-          const auto sub_bin = (bin >> 24) & 0xFF;
-          ::atomicAdd(&s_histogram[sub_bin], 1);
-        }
+      } else if (bin == coarse_bin) {
+        keep_for_round(idx, refine_key(raw_input, idx), 0);
       }
     }
     __syncthreads();
   }
 
   // stage 2: refine with 8bit radix passes
+  uint64_t prefix = 0;
 #pragma unroll 4
-  for (int round = 0; round < 4; ++round) {
-    __shared__ int s_last_remain;
-    const auto r_idx = round % 2;
-
-    // clip here to prevent overflow
-    const auto _raw_num_input = s_num_input[r_idx];
-    const auto num_input = (_raw_num_input < int(SMEM_INPUT_SIZE)) ? _raw_num_input : int(SMEM_INPUT_SIZE);
+  for (int round = 0; round < kRefineRounds; ++round) {
+    const bool from_buffer = buffered;
 
     run_cumsum();
     if (tx < RADIX && s_histogram[tx] > topk && s_histogram[tx + 1] <= topk) {
       s_threshold_bin_id = tx;
-      s_num_input[r_idx ^ 1] = 0;
-      s_last_remain = topk - s_histogram[tx + 1];
+      s_num_input[(round + 1) % 2] = 0;
     }
     __syncthreads();
 
     const auto threshold_bin = s_threshold_bin_id;
     topk -= s_histogram[threshold_bin + 1];
+    buffered = fits_buffer(threshold_bin);
+    // Keys are unique, so the last round always reaches topk == 0; the round test
+    // keeps refine_bin's shift below 64.
+    const bool done = topk == 0 || round == kRefineRounds - 1;
 
-    if (topk == 0) {
-      for (int i = tx; i < num_input; i += BLOCK_SIZE) {
-        const auto idx = s_input_idx[r_idx][i];
-        const auto offset = 24 - round * 8;
-        const auto bin = (convert_to_uint32(input[idx + row_start]) >> offset) & 0xFF;
-        if (bin > threshold_bin) {
-          const auto pos = ::atomicAdd(&s_counter, 1);
-          index[pos] = idx;
-        }
-      }
-      __syncthreads();
-      break;
-    } else {
+    if (!done) {
       __syncthreads();
       if (tx < RADIX + 1) {
         s_histogram[tx] = 0;
       }
       __syncthreads();
+    }
+    const auto visit = [&](int idx, uint64_t key) {
+      const auto bin = refine_bin(key, round);
+      if (bin > threshold_bin) {
+        const auto pos = ::atomicAdd(&s_counter, 1);
+        index[pos] = idx;
+      } else if (bin == threshold_bin && !done) {
+        keep_for_round(idx, key, round + 1);
+      }
+    };
+    if (from_buffer) {
+      const auto num_input = s_num_input[round % 2];
       for (int i = tx; i < num_input; i += BLOCK_SIZE) {
-        const auto idx = s_input_idx[r_idx][i];
+        const auto idx = s_input_idx[round % 2][i];
+        visit(idx, refine_key(input[idx + row_start], idx));
+      }
+    } else {
+      for (int idx = tx; idx < length; idx += BLOCK_SIZE) {
         const auto raw_input = input[idx + row_start];
-        const auto offset = 24 - round * 8;
-        const auto bin = (convert_to_uint32(raw_input) >> offset) & 0xFF;
-        if (bin > threshold_bin) {
-          const auto pos = ::atomicAdd(&s_counter, 1);
-          index[pos] = idx;
-        } else if (bin == threshold_bin) {
-          if (round == 3) {
-            const auto pos = ::atomicAdd(&s_last_remain, -1);
-            if (pos > 0) {
-              index[kTopK - pos] = idx;
-            }
-          } else {
-            const auto pos = ::atomicAdd(&s_num_input[r_idx ^ 1], 1);
-            if (pos < int(SMEM_INPUT_SIZE)) {
-              // fuse the histogram computation here
-              s_input_idx[r_idx ^ 1][pos] = idx;
-              const auto bin = convert_to_uint32(raw_input);
-              const auto sub_bin = (bin >> (offset - 8)) & 0xFF;
-              ::atomicAdd(&s_histogram[sub_bin], 1);
-            }
-          }
+        const auto key = refine_key(raw_input, idx);
+        const bool in_prefix = round == 0 || (key >> (64 - 8 * round)) == prefix;
+        if (static_cast<int>(convert_to_uint8(raw_input)) == coarse_bin && in_prefix) {
+          visit(idx, key);
+        }
+      }
+    }
+    __syncthreads();
+    if (done) {
+      break;
+    }
+    prefix = (prefix << 8) | static_cast<uint64_t>(threshold_bin);
+  }
+}
+
+// Bitonic sort in the dynamic shared memory radix_select_topk used for candidates.
+template <int kTopK>
+SGL_DEVICE void sort_ascending(int32_t* __restrict__ index) {
+  static_assert((kTopK & (kTopK - 1)) == 0 && kTopK * sizeof(int32_t) <= kSmemBytes);
+  extern __shared__ int32_t s_sorted[];
+  const int tx = threadIdx.x;
+
+  for (int i = tx; i < kTopK; i += kThreadsPerBlock) {
+    s_sorted[i] = index[i];
+  }
+  __syncthreads();
+  for (int run = 2; run <= kTopK; run <<= 1) {
+    for (int gap = run >> 1; gap > 0; gap >>= 1) {
+      for (int pair = tx; pair < kTopK / 2; pair += kThreadsPerBlock) {
+        const int low = ((pair & ~(gap - 1)) << 1) | (pair & (gap - 1));
+        const int high = low | gap;
+        const auto a = s_sorted[low];
+        const auto b = s_sorted[high];
+        const bool ascending = (low & run) == 0;
+        if ((a > b) == ascending) {
+          s_sorted[low] = b;
+          s_sorted[high] = a;
         }
       }
       __syncthreads();
     }
+  }
+  for (int i = tx; i < kTopK; i += kThreadsPerBlock) {
+    index[i] = s_sorted[i];
   }
 }
 
@@ -225,6 +267,7 @@ __global__ __launch_bounds__(fast_topk_detail::kThreadsPerBlock) void fast_topk_
     naive_topk<kTopK>(indice, length);
   } else {
     radix_select_topk<kTopK>(score, indice, row_start, length);
+    sort_ascending<kTopK>(indice);
   }
 
   device::PDLTriggerSecondary<kUsePDL>();

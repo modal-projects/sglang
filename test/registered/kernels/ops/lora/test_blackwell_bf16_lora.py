@@ -7,6 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import triton
+import triton.language as tl
 
 from sglang.kernels.ops.lora.common.routing import build_route
 from sglang.kernels.ops.lora.moe.activation_delta import act_delta
@@ -495,6 +497,42 @@ def test_mega_bf16_moe_decode_and_refresh(E, I, H, K, S, T, all_base):
         torch.testing.assert_close(g_out.float(), ref_fn(), atol=0.005, rtol=0.03)
         assert torch.equal(before[slots != 2], g_out[slots != 2])
         assert not torch.equal(before[slots == 2], g_out[slots == 2])
+
+
+@triton.jit
+def _store_ids_after_launching_dependents(src, dst, spins, K: tl.constexpr):
+    tl.extra.cuda.gdc_wait()
+    tl.extra.cuda.gdc_launch_dependents()
+    k = tl.arange(0, K)
+    ids = tl.load(src + k)
+    for _ in range(spins):
+        ids = tl.maximum(ids, tl.load(src + k, volatile=True))
+    tl.store(dst + k, ids)
+
+
+def test_mega_route_waits_for_ids_stored_after_the_router_launches_dependents():
+    E, K = 512, 8
+    prep = mega_bf16.PrepBF16(2, K, E, 2048, 512, 1, 32, DEVICE, nt=8)
+    src = torch.zeros(K, device=DEVICE, dtype=torch.int32)
+    ids = torch.zeros(1, K, device=DEVICE, dtype=torch.int32)
+    slots = torch.full((1,), -1, device=DEVICE, dtype=torch.int32)
+
+    def route():
+        _store_ids_after_launching_dependents[(1,)](
+            src, ids, 100_000, K=K, num_warps=1, launch_pdl=True
+        )
+        prep.route(ids, slots)
+
+    route()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        route()
+    for first in (3, 200, 40):
+        src.copy_(torch.arange(first, first + K, device=DEVICE, dtype=torch.int32))
+        graph.replay()
+        torch.cuda.synchronize()
+        assert prep.blk_expert[:K].tolist() == src.tolist()
 
 
 @pytest.mark.parametrize(

@@ -50,6 +50,7 @@ class Qwen3_5ForCausalLM(nn.Module):
 
     packed_modules_mapping = qwen3_5.Qwen3_5ForCausalLM.packed_modules_mapping
     supported_lora_modules = qwen3_5.Qwen3_5ForCausalLM.supported_lora_modules
+    lora_target_module_aliases = qwen3_5.Qwen3_5ForCausalLM.lora_target_module_aliases
 
     @classmethod
     def shared_experts_fusion_disable_reason(cls, hf_config, quant_config):
@@ -126,6 +127,12 @@ class Qwen3_5ForCausalLM(nn.Module):
 
     def get_input_embeddings(self) -> nn.Embedding:
         return self.model.embed_tokens
+
+    def get_hidden_dim(self, module_name: str, layer_idx: int):
+        return self.model.get_hidden_dim(module_name, layer_idx)
+
+    def should_apply_lora(self, module_name: str) -> bool:
+        return module_name.startswith("model.layers.")
 
     def prepare_before_cuda_graph_capture(self, model_runner) -> None:
         """Forward model-owned warmup to the text backbone."""

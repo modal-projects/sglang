@@ -346,6 +346,7 @@ class CuteDslBf16ContiguousProvider(_CuteDslBf16Mixin, ContiguousRowDomainProvid
         max_expert_rows = max(int(hidden_states.size(0)), 1)
         expected_m = expected_rows_per_expert(topk_ids.numel(), num_experts)
         token_width = self._token_width_for(max_expert_rows, expected_m)
+        cfg = self._tile_configs[token_width]
         geometry = dict(
             m_pad_ceiling=base.m_pad_ceiling,
             max_expert_rows=max_expert_rows,
@@ -353,9 +354,9 @@ class CuteDslBf16ContiguousProvider(_CuteDslBf16Mixin, ContiguousRowDomainProvid
             token_width=token_width,
             n_gemm1=self.gate_up_slices * self.quant_info.intermediate_size,
             n_gemm2=self.quant_info.hidden_size,
-            output_width=self.OUTPUT_WIDTH,
-            cluster_shape_mn=self.CLUSTER_SHAPE_MN,
-            use_2cta_instrs=self.USE_2CTA_INSTRS,
+            output_width=cfg.mma_tiler_mn[0],
+            cluster_shape_mn=cfg.cluster_shape_mn,
+            use_2cta_instrs=cfg.use_2cta_instrs,
         )
         schedule_outputs = {}
         if workspace is not None:

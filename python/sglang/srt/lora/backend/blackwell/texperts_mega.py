@@ -53,9 +53,14 @@ class MegaTExperts:
         grid_cap=116,
         nt=16,
         stages=None,
+        shared_outer=False,
+        split_k_gu=1,
     ):
         assert inter % 128 == 0 and hidden % 256 == 0
         assert nt in (8, 16, 32)
+        self.shared_outer = bool(shared_outer)
+        self.KS = int(split_k_gu)
+        assert self.KS >= 1 and (hidden // 64) % self.KS == 0
         self.E = n_experts
         self.I = inter
         self.H = hidden
@@ -64,6 +69,7 @@ class MegaTExperts:
         self.m_gu = inter // 128
         self.m_dn = hidden // 256
         self.k_gu = hidden // 64
+        self.k_gu_chunk = self.k_gu // self.KS
         self.k_dn = inter // 64
         self.max_blocks = max_blocks
         self.rows_max = max_blocks * self.NT
@@ -98,7 +104,7 @@ class MegaTExperts:
         self.tmem_cols = 128 if (2 * self.NA * self.NT > 64) else 64
         self.tiler16 = (128, self.NT, self.kb)
         self.tilerL = (128, self.NT, self.kl)
-        self.grid = min(grid_cap or sms, max_blocks * (self.m_gu + self.m_dn))
+        self.grid = min(grid_cap or sms, max_blocks * (self.m_gu * self.KS + self.m_dn))
         self.ah_bytes = 64 * 64 * 2  # 8,192 B (A_gu half: 1 slot = 64 rows)
         self.aq_bytes = 32 * 64 * 2  # 4,096 B (A_dn quarter: 1 slot = 32 rows)
 
@@ -106,6 +112,8 @@ class MegaTExperts:
         return (
             f"MegaTExperts_v2_E{self.E}_I{self.I}_H{self.H}_B{self.max_blocks}"
             f"_NT{self.NT}_st{self.stages}_tm{self.tmem_cols}_g{self.grid}"
+            + ("_so" if self.shared_outer else "")
+            + (f"_ks{self.KS}" if self.KS > 1 else "")
         )
 
     @cute.jit
@@ -138,6 +146,8 @@ class MegaTExperts:
         n_ad: cute.Tensor,  # [1] int32
         nquads: cute.Tensor,  # [MB] int32
         zdcnt: cute.Tensor,  # [MB] int32
+        gu_part: cute.Tensor,  # [MB*m_gu*KS, 2, NT, 128] fp32 (used when KS>1)
+        skcnt: cute.Tensor,  # [MB*m_gu] int32 (self-zeroing, used when KS>1)
         stream,
     ):
         bf = cutlass.BFloat16
@@ -268,6 +278,7 @@ class MegaTExperts:
             uq: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, QD], 16]
             uq_full: cute.struct.MemRange[cutlass.Int64, QD]
             uq_empty: cute.struct.MemRange[cutlass.Int64, QD]
+            sk_last: cute.struct.MemRange[cutlass.Int32, 1]
 
         self.storage = Storage
         self.kernel(
@@ -309,6 +320,8 @@ class MegaTExperts:
             n_ad,
             nquads,
             zdcnt,
+            gu_part,
+            skcnt,
             sA16_l,
             sB16_l,
             sAL_l,
@@ -363,6 +376,8 @@ class MegaTExperts:
         n_ad: cute.Tensor,
         nquads: cute.Tensor,
         zdcnt: cute.Tensor,
+        gu_part: cute.Tensor,
+        skcnt: cute.Tensor,
         sA16_l: cute.ComposedLayout,
         sB16_l: cute.ComposedLayout,
         sAL_l: cute.ComposedLayout,
@@ -429,9 +444,9 @@ class MegaTExperts:
         cute.arch.griddepcontrol_wait()
 
         nb = nblk[0]
-        na = n_a[0]
+        na = cutlass.Int32(0) if cutlass.const_expr(self.shared_outer) else n_a[0]
         nad = n_ad[0]
-        u_ad0 = na + nb * self.m_gu
+        u_ad0 = na + nb * self.m_gu * self.KS
         u_dn0 = u_ad0 + nad
         n_units = u_dn0 + nb * self.m_dn
 
@@ -485,15 +500,18 @@ class MegaTExperts:
                     c = c + self.a_ktiles
                 elif uu < u_ad0:
                     gi = uu - na
-                    blk = gi // self.m_gu
-                    m_tile = gi - blk * self.m_gu
+                    gm = gi // self.KS if cutlass.const_expr(self.KS > 1) else gi
+                    ks = gi - gm * self.KS if cutlass.const_expr(self.KS > 1) else cutlass.Int32(0)
+                    blk = gm // self.m_gu
+                    m_tile = gm - blk * self.m_gu
+                    k0 = ks * self.k_gu_chunk
                     expert = blk_expert[blk]
-                    mask = blk_mask[blk]
+                    mask = blk_mask[blk] if ks == 0 else cutlass.Int32(0)
                     tokl = rtok[blk * self.NT + lane // (32 // self.NT)]
                     row_tile = expert * self.m_gu * 2 + m_tile
                     row_tile1 = row_tile + self.m_gu
                     nlt = 2 * self.popc(mask)
-                    total = self.k_gu + (nlt + LI - 1) // LI
+                    total = self.k_gu_chunk + (nlt + LI - 1) // LI
                     gA = cute.local_tile(
                         ta_gu,
                         cute.slice_(self.tiler16, (None, 0, None)),
@@ -549,27 +567,28 @@ class MegaTExperts:
                         s = c % S
                         if c >= S:
                             cute.arch.mbarrier_wait(empty + s, (c // S - 1) % 2)
-                        if i < self.k_gu:
+                        if i < self.k_gu_chunk:
+                            ki = k0 + i
                             with cute.arch.elect_one():
                                 cute.arch.mbarrier_arrive_and_expect_tx(
                                     full + s, 2 * self.w_bytes
                                 )
                             cute.copy(
                                 tma_a_gu,
-                                tAgA[(None, i)],
+                                tAgA[(None, ki)],
                                 tAsA[(None, s * 2)],
                                 tma_bar_ptr=full + s,
                             )
                             cute.copy(
                                 tma_a_gu,
-                                tAgA1[(None, i)],
+                                tAgA1[(None, ki)],
                                 tAsA[(None, s * 2 + 1)],
                                 tma_bar_ptr=full + s,
                             )
-                            self.gather_x(x_src, tokl, lane, sb_u32, s * self.AP, i)
+                            self.gather_x(x_src, tokl, lane, sb_u32, s * self.AP, ki)
                             cp_async_arrive_noinc(cutlass.Int32((full + s).toint()))
                         else:
-                            t0 = (i - self.k_gu) * LI
+                            t0 = (i - self.k_gu_chunk) * LI
                             nin = cutlass.min(nlt - t0, LI)
                             with cute.arch.elect_one():
                                 cute.arch.mbarrier_arrive_and_expect_tx(
@@ -622,11 +641,11 @@ class MegaTExperts:
                     blk = di // self.m_dn
                     m_tile = di - blk * self.m_dn
                     expert = blk_expert[blk]
-                    mask = blk_mask[blk]
+                    mask = cutlass.Int32(0) if cutlass.const_expr(self.shared_outer) else blk_mask[blk]
                     row_tile = expert * self.m_dn * 2 + 2 * m_tile
                     row_tile1 = row_tile + 1
-                    nlt = 2 * self.popc(mask)
-                    total = self.k_dn + (nlt + LI - 1) // LI
+                    nlt = cutlass.Int32(0) if cutlass.const_expr(self.shared_outer) else 2 * self.popc(mask)
+                    total = cutlass.Int32(self.k_dn) if cutlass.const_expr(self.shared_outer) else self.k_dn + (nlt + LI - 1) // LI
                     gA = cute.local_tile(
                         ta_dn,
                         cute.slice_(self.tiler16, (None, 0, None)),
@@ -784,6 +803,7 @@ class MegaTExperts:
                     z_gu,
                     zd_f32,
                     rslot,
+                    rtok,
                     tslot,
                     uu,
                     zfree,
@@ -820,6 +840,7 @@ class MegaTExperts:
                             z_gu,
                             zd_f32,
                             rslot,
+                            rtok,
                             tslot,
                             un,
                             zfree,
@@ -838,14 +859,17 @@ class MegaTExperts:
                         )
                 elif uu < u_ad0:
                     gi = uu - na
-                    blk = gi // self.m_gu
-                    m_tile = gi - blk * self.m_gu
+                    gm = gi // self.KS if cutlass.const_expr(self.KS > 1) else gi
+                    ks = gi - gm * self.KS if cutlass.const_expr(self.KS > 1) else cutlass.Int32(0)
+                    blk = gm // self.m_gu
+                    m_tile = gm - blk * self.m_gu
                     if un < u_ad0:
                         cblk0, cblk1 = self.stage_z(
                             st,
                             z_gu,
                             zd_f32,
                             rslot,
+                            rtok,
                             tslot,
                             un,
                             zfree,
@@ -873,6 +897,10 @@ class MegaTExperts:
                         rtok,
                         blk,
                         m_tile,
+                        gm,
+                        ks,
+                        gu_part,
+                        skcnt,
                         et,
                         acc_empty + zb,
                         gucnt,
@@ -883,6 +911,7 @@ class MegaTExperts:
                             z_gu,
                             zd_f32,
                             rslot,
+                            rtok,
                             tslot,
                             un,
                             zfree,
@@ -921,6 +950,7 @@ class MegaTExperts:
                             z_gu,
                             zd_f32,
                             rslot,
+                            rtok,
                             tslot,
                             un,
                             zfree,
@@ -947,6 +977,7 @@ class MegaTExperts:
                             z_gu,
                             zd_f32,
                             rslot,
+                            rtok,
                             tslot,
                             un,
                             zfree,
@@ -1278,16 +1309,19 @@ class MegaTExperts:
             is_gu = cutlass.Int32(0)
             if uu >= na:
                 if uu < u_ad0:
-                    blk = (uu - na) // self.m_gu
-                    mask = blk_mask[blk]
-                    nbase = cutlass.Int32(self.k_gu)
+                    gi = uu - na
+                    gm = gi // self.KS if cutlass.const_expr(self.KS > 1) else gi
+                    ks = gi - gm * self.KS if cutlass.const_expr(self.KS > 1) else cutlass.Int32(0)
+                    blk = gm // self.m_gu
+                    mask = blk_mask[blk] if ks == 0 else cutlass.Int32(0)
+                    nbase = cutlass.Int32(self.k_gu_chunk)
                     is_a = cutlass.Int32(0)
                     is_gu = cutlass.Int32(1)
                 elif uu < u_dn0:
                     nbase = cutlass.Int32(self.ad_ktiles)
                 else:
                     blk = (uu - u_dn0) // self.m_dn
-                    mask = blk_mask[blk]
+                    mask = cutlass.Int32(0) if cutlass.const_expr(self.shared_outer) else blk_mask[blk]
                     nbase = cutlass.Int32(self.k_dn)
                     is_a = cutlass.Int32(0)
             nlt = 2 * self.popc(mask)
@@ -1382,6 +1416,7 @@ class MegaTExperts:
         z_gu,
         zd_f32,
         rslot,
+        rtok,
         tslot,
         uu,
         zfree,
@@ -1402,35 +1437,41 @@ class MegaTExperts:
         if it >= 2:
             cute.arch.mbarrier_wait(zfree + zb, (it // 2 - 1) % 2)
         if (uu >= na) & (uu < u_ad0):
-            blk = (uu - na) // self.m_gu
-            if et == 0:
-                wait_count(zcnt.iterator + blk, npairs[blk])
-            named_barrier(2, 128)
-            self.build_zblk_gu(st, z_gu, rslot, tslot, blk, zb, et)
-            if zb == 0:
-                cblk0 = cutlass.Int32(-1)
-            else:
-                cblk1 = cutlass.Int32(-1)
-        elif uu >= u_dn0:
-            blk = (uu - u_dn0) // self.m_dn
-            cur_c = cblk0 if zb == 0 else cblk1
-            if cur_c != blk:
-                if et == 0:
-                    wait_count(zdcnt.iterator + blk, nquads[blk])
+            gi = uu - na
+            gm = gi // self.KS if cutlass.const_expr(self.KS > 1) else gi
+            ks = gi - gm * self.KS if cutlass.const_expr(self.KS > 1) else cutlass.Int32(0)
+            if ks == 0:
+                blk = gm // self.m_gu
+                if cutlass.const_expr(not self.shared_outer):
+                    if et == 0:
+                        wait_count(zcnt.iterator + blk, npairs[blk])
                 named_barrier(2, 128)
-                self.build_zblk_dn(st, zd_f32, rslot, tslot, blk, zb, et)
+                self.build_zblk_gu(st, z_gu, rslot, rtok, tslot, blk, zb, et)
                 if zb == 0:
-                    cblk0 = blk
+                    cblk0 = cutlass.Int32(-1)
                 else:
-                    cblk1 = blk
-            else:
-                named_barrier(2, 128)
+                    cblk1 = cutlass.Int32(-1)
+        elif uu >= u_dn0:
+            if cutlass.const_expr(not self.shared_outer):
+                blk = (uu - u_dn0) // self.m_dn
+                cur_c = cblk0 if zb == 0 else cblk1
+                if cur_c != blk:
+                    if et == 0:
+                        wait_count(zdcnt.iterator + blk, nquads[blk])
+                    named_barrier(2, 128)
+                    self.build_zblk_dn(st, zd_f32, rslot, tslot, blk, zb, et)
+                    if zb == 0:
+                        cblk0 = blk
+                    else:
+                        cblk1 = blk
+                else:
+                    named_barrier(2, 128)
         if et == 0:
             cute.arch.mbarrier_arrive(zready + zb)
         return cblk0, cblk1
 
     @cute.jit
-    def build_zblk_gu(self, st, z_gu, rslot, tslot, blk, zb, et):
+    def build_zblk_gu(self, st, z_gu, rslot, rtok, tslot, blk, zb, et):
         base = cutlass.Int32(st.sZd.data_ptr().toint()) + zb * self.zbuf
         zero = cutlass.Int32(0)
         words16 = self.zbytes_gu // 16
@@ -1453,7 +1494,7 @@ class MegaTExperts:
                 g = et % G
                 sl = tslot[n]
                 if sl >= 0:
-                    row = blk * self.NT + n
+                    row = rtok[blk * self.NT + n] if cutlass.const_expr(self.shared_outer) else blk * self.NT + n
                     ptr = z_gu.iterator + cute.crd2idx(
                         (row, 0, hz * 32 + g * 8), z_gu.layout
                     )
@@ -1597,8 +1638,10 @@ class MegaTExperts:
             atomic_add_acq_rel(zdcnt.iterator + blk, cutlass.Int32(1))
 
     @cute.jit
-    def epilogue_gu(self, st, tAcc0, aq, rtok, blk, m_tile, et, acc_empty, gucnt):
-        """Vectorized SwiGLU -> BF16 aq."""
+    def epilogue_gu(
+        self, st, tAcc0, aq, rtok, blk, m_tile, gm, ks, gu_part, skcnt, et, acc_empty, gucnt
+    ):
+        """Vectorized SwiGLU -> BF16 aq (with optional Split-K reduction when KS > 1)."""
         f32 = cutlass.Float32
         bf = cutlass.BFloat16
         epi = (128, self.NT)
@@ -1631,6 +1674,46 @@ class MegaTExperts:
         if et == 0:
             cute.arch.mbarrier_arrive(acc_empty)
 
+        do_swiglu = cutlass.Int32(1)
+        if cutlass.const_expr(self.KS > 1):
+            p_idx = gm * self.KS + ks
+            for i in cutlass.range_constexpr(cute.size(r0)):
+                mm, t = cd[i]
+                if rtok[blk * self.NT + t] >= 0:
+                    gu_part[p_idx, 0, t, mm] = r0[i]
+                    gu_part[p_idx, 1, t, mm] = r1[i]
+            named_barrier(3, 128)
+            _asm(None, [], "fence.acq_rel.gpu;", "~{memory}")
+            sk_last = st.sk_last.get_tensor(cute.make_layout(1))
+            if et == 0:
+                old = atomic_add_acq_rel(skcnt.iterator + gm, cutlass.Int32(1))
+                if old == self.KS - 1:
+                    skcnt[gm] = cutlass.Int32(0)
+                    sk_last[0] = cutlass.Int32(1)
+                else:
+                    sk_last[0] = cutlass.Int32(0)
+            named_barrier(3, 128)
+            do_swiglu = sk_last[0]
+            if do_swiglu != 0:
+                _asm(None, [], "fence.acq_rel.gpu;", "~{memory}")
+                for i in cutlass.range_constexpr(cute.size(r0)):
+                    mm, t = cd[i]
+                    if rtok[blk * self.NT + t] >= 0:
+                        gv = f32(0.0)
+                        uv = f32(0.0)
+                        for k_s in cutlass.range_constexpr(self.KS):
+                            gv = gv + gu_part[gm * self.KS + k_s, 0, t, mm]
+                            uv = uv + gu_part[gm * self.KS + k_s, 1, t, mm]
+                        r0[i] = gv
+                        r1[i] = uv
+
+        if do_swiglu != 0:
+            self._swiglu_write_aq(st, r0, r1, cd, aq, rtok, blk, m_tile, et, gucnt)
+
+    @cute.jit
+    def _swiglu_write_aq(self, st, r0, r1, cd, aq, rtok, blk, m_tile, et, gucnt):
+        f32 = cutlass.Float32
+        bf = cutlass.BFloat16
         sbase_u32 = cutlass.Int32(st.sEpi.data_ptr().toint())
         sout = cute.make_tensor(
             cute.recast_ptr(st.sEpi.data_ptr(), dtype=bf),

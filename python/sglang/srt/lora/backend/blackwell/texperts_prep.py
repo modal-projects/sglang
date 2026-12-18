@@ -216,6 +216,7 @@ def _route_bf16_kernel(
     SLOT_SORT: tl.constexpr,
     BLK_NT: tl.constexpr = 16,
     BUILD_AD: tl.constexpr = False,
+    BUILD_A: tl.constexpr = True,
 ):
     """Lean 1-CTA BF16 MoE router after _prezero_bf16_kernel (EB=pow2(E), no rw/mask_d).
     With SLOT_SORT=True, rows within each expert are ordered by adapter slot so multi-block
@@ -277,15 +278,16 @@ def _route_bf16_kernel(
     bit = (bm[:, None] >> sr[None, :]) & 1
     rk = tl.cumsum(bit, 1) - bit
     scnt = tl.sum(bit, 1)
-    npr = (scnt + 1) // 2
-    aoff = tl.cumsum(npr, 0) - npr
-    tl.store(npairs + b, npr, mask=b < MB)
-    tl.store(zcnt + b, 0, mask=b < MB)
-    tl.store(n_a, tl.sum(npr, 0))
-    aid = aoff[:, None] + rk // 2
     on = (bit != 0) & (b[:, None] < MB)
-    tl.store(a_s + aid * 2 + rk % 2, sr[None, :] + 0 * aid, mask=on)
-    tl.store(a_blk + aid, b[:, None] + 0 * aid, mask=on)
+    if BUILD_A:
+        npr = (scnt + 1) // 2
+        aoff = tl.cumsum(npr, 0) - npr
+        tl.store(npairs + b, npr, mask=b < MB)
+        tl.store(zcnt + b, 0, mask=b < MB)
+        tl.store(n_a, tl.sum(npr, 0))
+        aid = aoff[:, None] + rk // 2
+        tl.store(a_s + aid * 2 + rk % 2, sr[None, :] + 0 * aid, mask=on)
+        tl.store(a_blk + aid, b[:, None] + 0 * aid, mask=on)
     if BUILD_AD:
         nq = (scnt + 3) // 4
         adoff = tl.cumsum(nq, 0) - nq
@@ -295,6 +297,122 @@ def _route_bf16_kernel(
         adid = adoff[:, None] + rk // 4
         tl.store(ad_s + adid * 4 + rk % 4, sr[None, :] + 0 * adid, mask=on)
         tl.store(ad_blk + adid, b[:, None] + 0 * adid, mask=on)
+
+
+@triton.jit
+def _route_t1_kernel(
+    topk_ids,
+    slots,
+    row_of,
+    rtok,
+    rslot,
+    blk_expert,
+    blk_mask_gu,
+    nblk,
+    gucnt,
+    ad_blk,
+    ad_s,
+    n_ad,
+    local_off,
+    K: tl.constexpr,
+    NT: tl.constexpr,
+):
+    """Zero-prezero 1-warp router for T=1 (K distinct routed experts, 1 row per block)."""
+    k = tl.arange(0, K)
+    loc = tl.load(topk_ids + k).to(tl.int32) - local_off
+    sl = tl.load(slots).to(tl.int32)
+    mask_val = tl.where(sl >= 0, 1 << sl, 0)
+    tl.store(blk_expert + k, loc)
+    tl.store(blk_mask_gu + k, mask_val)
+    tl.store(gucnt + k, 0)
+    tl.store(row_of + k, k * NT)
+    tl.store(ad_blk + k, k)
+    r = tl.arange(0, K * NT)
+    tl.store(rtok + r, tl.where((r % NT) == 0, 0, -1))
+    tl.store(rslot + r, tl.where((r % NT) == 0, sl, -1))
+    j = tl.arange(0, K * 4)
+    tl.store(ad_s + j, tl.where((j % 4) == 0, sl, -1))
+    tl.store(nblk, K)
+    tl.store(n_ad, tl.where(sl >= 0, K, 0))
+
+
+@triton.jit(do_not_specialize=["n_routes", "T"])
+def _route_megablock_kernel(
+    topk_ids,
+    slots,
+    scratch,
+    row_of,
+    rtok,
+    rslot,
+    blk_expert,
+    blk_mask_gu,
+    nblk,
+    gucnt,
+    topk_w_ptr,
+    rw_ptr,
+    z_acc,
+    n_routes,
+    T,
+    top_k,
+    local_off,
+    E: tl.constexpr,
+    MB: tl.constexpr,
+    BLOCK: tl.constexpr,
+    EB: tl.constexpr,
+    MBB: tl.constexpr,
+    BLK_NT: tl.constexpr = 8,
+    STORE_RW: tl.constexpr = False,
+    ZERO_ZACC: tl.constexpr = False,
+):
+    """Single-kernel router for MegaBlockExperts: replaces _prezero + _route (zero dead buffers)."""
+    e = tl.arange(0, EB)
+    b = tl.arange(0, MBB)
+    tl.store(scratch + e, 0, mask=e < E)
+    tl.store(blk_mask_gu + b, 0, mask=b < MB)
+    tl.store(gucnt, 0)
+    if ZERO_ZACC:
+        za_n = T * 32
+        for z0 in range(0, za_n, 1024):
+            zo = z0 + tl.arange(0, 1024)
+            tl.store(z_acc + zo, 0.0, mask=zo < za_n)
+    tl.debug_barrier()
+
+    i = tl.arange(0, BLOCK)
+    vi = i < n_routes
+    loc = tl.load(topk_ids + i, mask=vi, other=-1).to(tl.int32) - local_off
+    own = vi & (loc >= 0) & (loc < E)
+    tok = i // top_k
+    sl = tl.load(slots + tok, mask=own, other=-1)
+
+    rank = tl.atomic_add(scratch + loc, 1, mask=own, sem="relaxed")
+    tl.debug_barrier()
+    cnt = tl.load(scratch + e, mask=e < E, other=0, volatile=True)
+    nbe = (cnt + BLK_NT - 1) // BLK_NT
+    bstart = tl.cumsum(nbe, 0) - nbe
+    nb = tl.sum(nbe, 0)
+    tl.store(nblk, nb)
+    tl.store(scratch + EB + e, bstart, mask=e < E)
+    # Initialize only active rows [0, nb * BLK_NT) to -1 (no separate _prezero launch!)
+    act_rows = nb * BLK_NT
+    for r0 in range(0, act_rows, 1024):
+        ro = r0 + tl.arange(0, 1024)
+        rm = ro < act_rows
+        tl.store(rtok + ro, -1, mask=rm)
+        tl.store(rslot + ro, -1, mask=rm)
+    tl.debug_barrier()
+
+    bs = tl.load(scratch + EB + loc, mask=own, other=0, volatile=True)
+    row = tl.where(own, bs * BLK_NT + rank, -1)
+    tl.store(row_of + i, row, mask=vi)
+    tl.store(rtok + row, tok, mask=own)
+    tl.store(rslot + row, sl, mask=own)
+    if STORE_RW:
+        w = tl.load(topk_w_ptr + i, mask=own, other=0.0).to(tl.float32)
+        tl.store(rw_ptr + row, w, mask=own)
+    tl.store(blk_expert + row // BLK_NT, loc, mask=own)
+    tl.atomic_or(
+        blk_mask_gu + row // BLK_NT, 1 << sl, mask=own & (sl >= 0), sem="relaxed"
+    )
 
 
 @triton.jit
@@ -492,6 +610,20 @@ class Prep:
         self.n_ad = torch.zeros(1, **i32)
         self.nquads = torch.zeros(self.MB, **i32)
         self.zdcnt = torch.zeros(self.MB, **i32)
+        self.skcnt = torch.zeros(self.MB * max(1, I // 128), **i32)
+        ks_alloc = 4 if (not mx and tokens <= 16) else 1
+        self.gu_part = torch.empty(
+            (self.MB * max(1, I // 128) * ks_alloc, 2, self.NT, 128) if ks_alloc > 1 else (1, 2, self.NT, 128),
+            dtype=torch.float32,
+            device=dev,
+        )
+        if not mx and tokens <= 128:
+            self.y2 = torch.empty(2 * self.rows, H, dtype=torch.bfloat16, device=dev)
+            self.zd2 = torch.empty(2 * self.rows, 1, rank, dtype=torch.float32, device=dev)
+        else:
+            self.y2 = self.y
+            self.zd2 = self.zd_f32
+        self.z_acc = torch.zeros(tokens, 1, rank, dtype=torch.float32, device=dev)
         self.scratch_bf = torch.zeros(triton.next_power_of_2(n_local) * 16, **i32)
         self._route_bf16_compiled = set()
         self._fin_compiled = False
@@ -583,13 +715,84 @@ class Prep:
             num_warps=self.route_warps,
         )
 
+    def route_t1_bf16(self, topk_ids, slots):
+        """Zero-prezero 1-warp router for T=1 (Mega2p KS=4)."""
+        assert topk_ids.shape[0] == 1 and self.K == 8 and self.NT == 8
+        _route_t1_kernel[(1,)](
+            topk_ids.reshape(-1),
+            slots,
+            self.row_of,
+            self.rtok,
+            self.rslot,
+            self.blk_expert,
+            self.mask_gu,
+            self.nblk,
+            self.gucnt,
+            self.ad_blk,
+            self.ad_s,
+            self.n_ad,
+            self.off,
+            K=self.K,
+            NT=self.NT,
+            num_warps=2,
+        )
+
+    def route_megablock_bf16(
+        self,
+        topk_ids,
+        slots,
+        *,
+        topk_w=None,
+        z_acc=None,
+    ):
+        """Single-kernel router for MegaBlockExperts (replaces _prezero + _route)."""
+        T = topk_ids.shape[0]
+        n = topk_ids.numel()
+        eb = triton.next_power_of_2(self.E)
+        mbb = triton.next_power_of_2(self.MB)
+        block = self.route_block(n)
+        _route_megablock_kernel[(1,)](
+            topk_ids.reshape(-1),
+            slots,
+            self.scratch_bf,
+            self.row_of,
+            self.rtok,
+            self.rslot,
+            self.blk_expert,
+            self.mask_gu,
+            self.nblk,
+            self.gucnt,
+            topk_w.reshape(-1) if topk_w is not None else self.rw,
+            self.rw,
+            z_acc if z_acc is not None else self.zd_f32,
+            n,
+            T,
+            self.K,
+            self.off,
+            E=self.E,
+            MB=self.MB,
+            BLOCK=block,
+            EB=eb,
+            MBB=mbb,
+            BLK_NT=self.NT,
+            STORE_RW=topk_w is not None,
+            ZERO_ZACC=z_acc is not None,
+            num_warps=8,
+        )
+
     def route_bf16(
-        self, topk_ids, slots, slot_sort=False, build_ad=False, zero_zd=True
+        self,
+        topk_ids,
+        slots,
+        slot_sort=False,
+        build_ad=False,
+        zero_zd=True,
+        build_a=True,
     ):
         """Parallel-prezero lean BF16 routing + fold_a pairs (+ optional 4-slot A_dn quads)."""
         n = topk_ids.numel()
         assert n <= self.T * self.K and not self.shared
-        ckey = (bool(slot_sort), bool(build_ad), bool(zero_zd))
+        ckey = (bool(slot_sort), bool(build_ad), bool(zero_zd), bool(build_a))
         if (
             ckey not in self._route_bf16_compiled
             and not torch.cuda.is_current_stream_capturing()
@@ -610,7 +813,15 @@ class Prep:
         self._launch_route_bf16(topk_ids, slots, n, self.route_block(n), *ckey)
 
     def _launch_route_bf16(
-        self, topk_ids, slots, n, BLOCK, slot_sort, build_ad=False, zero_zd=True
+        self,
+        topk_ids,
+        slots,
+        n,
+        BLOCK,
+        slot_sort,
+        build_ad=False,
+        zero_zd=True,
+        build_a=True,
     ):
         eb = triton.next_power_of_2(self.E)
         scr_n = eb * (16 if slot_sort else 2)
@@ -672,6 +883,7 @@ class Prep:
             SLOT_SORT=slot_sort,
             BLK_NT=self.NT,
             BUILD_AD=build_ad,
+            BUILD_A=build_a,
             num_warps=self.route_warps,
         )
 

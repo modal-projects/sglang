@@ -530,11 +530,69 @@ def _routed_scale(base):
     return 1.0 if f is None else float(f)
 
 
-def _kernels_bf(E, I, H, MB, SL, EA, device, clamp=0.0, *, nt=16, mega=False):
+def _kernels_bf(
+    E,
+    I,
+    H,
+    MB,
+    SL,
+    EA,
+    device,
+    clamp=0.0,
+    *,
+    nt=16,
+    mega=False,
+    shared_outer=False,
+    use_block=False,
+    split_i=1,
+    dynamic=False,
+    tma_reduce=False,
+    split_k_gu=1,
+):
     """clamp: the experts' swiglu limit (gate <= L, |up| <= L before SiLU(gate) * up), 0 = none."""
-    key = ("bf_mega" if mega else "bf", E, I, H, MB, SL, EA, clamp, BF16_GRID, nt)
+    grid_cap = 148 if (mega and shared_outer) else BF16_GRID
+    mode = (
+        ("bf_block" if use_block else ("bf_mega_so" if shared_outer else "bf_mega"))
+        if mega
+        else "bf"
+    )
+    key = (
+        mode,
+        E,
+        I,
+        H,
+        MB,
+        SL,
+        EA,
+        clamp,
+        grid_cap,
+        nt,
+        split_i,
+        dynamic,
+        tma_reduce,
+        split_k_gu,
+    )
     if key not in _KERNELS:
         sms = torch.cuda.get_device_properties(device).multi_processor_count
+        if mega and use_block:
+            from . import texperts_block
+
+            blk = texperts_block.MegaBlockExperts(
+                E,
+                I,
+                H,
+                MB,
+                n_slots=SL,
+                clamp=clamp,
+                sms=sms,
+                grid_cap=grid_cap,
+                nt=nt,
+                split_i=split_i,
+                dynamic=dynamic,
+                tma_reduce=tma_reduce,
+            )
+            _KERNELS[key] = dict(mega=blk, mega_fn=None)
+            return _KERNELS[key]
         if mega:
             from . import texperts_mega
 
@@ -547,8 +605,10 @@ def _kernels_bf(E, I, H, MB, SL, EA, device, clamp=0.0, *, nt=16, mega=False):
                 clamp=clamp,
                 sms=sms,
                 a_experts=EA,
-                grid_cap=BF16_GRID,
+                grid_cap=grid_cap,
                 nt=nt,
+                shared_outer=shared_outer,
+                split_k_gu=split_k_gu,
             )
             _KERNELS[key] = dict(mega=mg, mega_fn=None)
             return _KERNELS[key]
@@ -644,9 +704,19 @@ def forward_bf16(dispatch_output, lora_layer, token_slots):
         _MIRRORED.append(st)
     K = topk.topk_ids.shape[1]
     use_mega = (H % 256 == 0) and (I % 128 == 0) and (SL <= 8)
-    nt = 8 if T <= 64 else 16
-    prep = _prep(_t_max(T, bf16=True), K, E, 0, H, I, SL, R, dev, mx=False, nt=nt)
     EA = a_gu.shape[1]
+    ED = lora_layer.down_lora_b_weights.shape[1]
+    use_shared_outer = use_mega and (EA == 1) and (ED == 1)
+    use_block = use_shared_outer and (T >= 5) and (I <= 512)
+    use_tma_reduce = use_block
+    split_i = 2 if (use_block and (T <= 12 or (49 <= T <= 96))) else 1
+    dynamic = use_block and (T >= 49)
+    split_k_gu = 4 if (use_shared_outer and not use_block and T <= 2) else 1
+    if use_block:
+        nt = 8 if T <= 128 else 16
+    else:
+        nt = 8 if T <= 64 else (32 if use_shared_outer and T >= 128 else 16)
+    prep = _prep(_t_max(T, bf16=True), K, E, 0, H, I, SL, R, dev, mx=False, nt=nt)
     rc = getattr(base, "moe_runner_config", None)
     if rc is not None and (
         getattr(rc, "activation", "silu") != "silu"
@@ -658,7 +728,22 @@ def forward_bf16(dispatch_output, lora_layer, token_slots):
     if isinstance(lim, torch.Tensor):
         lim = float(lim.flatten()[0])
     k = _kernels_bf(
-        E, I, H, prep.MB, SL, EA, dev, float(lim or 0.0), nt=nt, mega=use_mega
+        E,
+        I,
+        H,
+        prep.MB,
+        SL,
+        EA,
+        dev,
+        float(lim or 0.0),
+        nt=nt,
+        mega=use_mega,
+        shared_outer=use_shared_outer,
+        use_block=use_block,
+        split_i=split_i,
+        dynamic=dynamic,
+        tma_reduce=use_tma_reduce,
+        split_k_gu=split_k_gu,
     )
     if use_mega:
         if k["mega_fn"] is None and torch.cuda.is_current_stream_capturing():
@@ -680,44 +765,121 @@ def forward_bf16(dispatch_output, lora_layer, token_slots):
     f32d = torch.zeros(16, device=dev) if not hasattr(st, "dummy") else st.dummy
     st.dummy = f32d
     w13a, w2a = base.w13_weight, base.w2_weight
+    out = torch.empty_like(x)
     if use_mega:
-        prep.route_bf16(
-            topk.topk_ids, slots, slot_sort=False, build_ad=True, zero_zd=False
-        )
-        _launch(
-            k,
-            "mega_fn",
-            k["mega"],
-            [
-                w13a.reshape(-1, H).unsqueeze(-1),
-                w2a.reshape(-1, I).unsqueeze(-1),
-                st.bm_pair.unsqueeze(-1),
-                st.bm_d.unsqueeze(-1),
-                x,
-                a_gu.reshape(-1, H),
-                a_d,
-                prep.z_f32,
-                prep.aq,
-                prep.zd_f32,
-                prep.y,
-                prep.rslot,
-                prep.rtok,
-                prep.blk_expert,
-                prep.mask_gu,
-                prep.nblk,
-                prep.a_blk,
-                prep.a_s,
-                prep.n_a,
-                prep.npairs,
-                prep.zcnt,
-                prep.gucnt,
-                prep.ad_blk,
-                prep.ad_s,
-                prep.n_ad,
-                prep.nquads,
-                prep.zdcnt,
-            ],
-        )
+        if use_shared_outer:
+            from . import texperts_shared_outer
+
+            if use_block:
+                z_acc_t = prep.z_acc[:T]
+
+                def _prep_block():
+                    if use_tma_reduce:
+                        out.zero_()
+                        prep.route_megablock_bf16(
+                            topk.topk_ids,
+                            slots,
+                            topk_w=topk.topk_weights,
+                            z_acc=z_acc_t,
+                        )
+                    else:
+                        prep.route_megablock_bf16(topk.topk_ids, slots)
+
+                z_gu_in = texperts_shared_outer.launch_shared_a_gu_overlapped(
+                    x, a_gu.squeeze(1), slots, _prep_block
+                )
+            elif T == 1 and K == 8 and nt == 8 and prep.off == 0:
+                z_gu_in = texperts_shared_outer.launch_shared_a_gu_overlapped(
+                    x,
+                    a_gu.squeeze(1),
+                    slots,
+                    lambda: prep.route_t1_bf16(topk.topk_ids, slots),
+                )
+            else:
+                z_gu_in = texperts_shared_outer.launch_shared_a_gu_overlapped(
+                    x,
+                    a_gu.squeeze(1),
+                    slots,
+                    lambda: prep.route_bf16(
+                        topk.topk_ids,
+                        slots,
+                        slot_sort=False,
+                        build_ad=True,
+                        zero_zd=False,
+                        build_a=False,
+                    ),
+                )
+        else:
+            prep.route_bf16(
+                topk.topk_ids, slots, slot_sort=False, build_ad=True, zero_zd=False
+            )
+            z_gu_in = prep.z_f32
+        if use_block:
+            y_buf = out if use_tma_reduce else (prep.y2 if split_i == 2 else prep.y)
+            zd_buf = (
+                prep.z_acc[:T]
+                if use_tma_reduce
+                else (prep.zd2 if split_i == 2 else prep.zd_f32)
+            )
+            _launch(
+                k,
+                "mega_fn",
+                k["mega"],
+                [
+                    w13a.reshape(-1, H).unsqueeze(-1),
+                    w2a.reshape(-1, I).unsqueeze(-1),
+                    st.bm_pair.unsqueeze(-1),
+                    x,
+                    a_d,
+                    z_gu_in,
+                    zd_buf,
+                    y_buf,
+                    prep.rslot,
+                    prep.rtok,
+                    prep.blk_expert,
+                    prep.mask_gu,
+                    prep.nblk,
+                    prep.gucnt,
+                    prep.rw,
+                ],
+            )
+        else:
+            _launch(
+                k,
+                "mega_fn",
+                k["mega"],
+                [
+                    w13a.reshape(-1, H).unsqueeze(-1),
+                    w2a.reshape(-1, I).unsqueeze(-1),
+                    st.bm_pair.unsqueeze(-1),
+                    st.bm_d.unsqueeze(-1),
+                    x,
+                    a_gu.reshape(-1, H),
+                    a_d,
+                    z_gu_in,
+                    prep.aq,
+                    prep.zd_f32,
+                    prep.y,
+                    prep.rslot,
+                    prep.rtok,
+                    prep.blk_expert,
+                    prep.mask_gu,
+                    prep.nblk,
+                    prep.a_blk,
+                    prep.a_s,
+                    prep.n_a,
+                    prep.npairs,
+                    prep.zcnt,
+                    prep.gucnt,
+                    prep.ad_blk,
+                    prep.ad_s,
+                    prep.n_ad,
+                    prep.nquads,
+                    prep.zdcnt,
+                    prep.gu_part,
+                    prep.skcnt,
+                ],
+            )
     else:
         prep.route_bf16(topk.topk_ids, slots, slot_sort=False)
         _launch(
@@ -781,7 +943,6 @@ def forward_bf16(dispatch_output, lora_layer, token_slots):
             + k["dn_fold"]
             + [prep.rtok],
         )
-    out = torch.empty_like(x)
     add_buf = None
     pending = PENDING_SHARED_ADD[0]
     if pending is not None:
@@ -791,9 +952,38 @@ def forward_bf16(dispatch_output, lora_layer, token_slots):
                 torch.cuda.current_stream().wait_event(s_ev)
             add_buf = s_buf
             PENDING_SHARED_ADD[0] = None
-    prep.finalize(
-        T, topk.topk_weights, out, rscale=_routed_scale(base), add_buf=add_buf
-    )
+    if use_shared_outer:
+        from . import texperts_shared_outer
+
+        if use_tma_reduce:
+            texperts_shared_outer.apply_shared_bdn(
+                out,
+                prep.z_acc[:T].squeeze(1),
+                lora_layer.down_lora_b_weights.squeeze(1),
+                slots,
+                rscale=_routed_scale(base),
+                add_buf=add_buf,
+            )
+        else:
+            y_fin = prep.y2 if (use_block and split_i == 2) else prep.y
+            zd_fin = prep.zd2 if (use_block and split_i == 2) else prep.zd_f32
+            texperts_shared_outer.finalize_shared_bdn(
+                y_fin,
+                zd_fin,
+                prep.row_of,
+                topk.topk_weights,
+                lora_layer.down_lora_b_weights.squeeze(1),
+                slots,
+                out,
+                rscale=_routed_scale(base),
+                add_buf=add_buf,
+                split_i=split_i if use_block else 1,
+                rows_stride=prep.rows,
+            )
+    else:
+        prep.finalize(
+            T, topk.topk_weights, out, rscale=_routed_scale(base), add_buf=add_buf
+        )
     return out
 
 

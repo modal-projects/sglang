@@ -28,6 +28,33 @@ def atomic_add_acq_rel(ptr, value):
     )
 
 
+def red_add_f32(ptr, value):
+    _asm(
+        None,
+        [ptr.toint().ir_value(), value.ir_value()],
+        "red.relaxed.gpu.global.add.f32 [$0],$1;",
+        "l,f,~{memory}",
+    )
+
+
+def cp_reduce_async_bulk_bf16(dst_ptr, smem_u32, nbytes):
+    """Blackwell TMA hardware bulk reduce-add BF16: global[dst] += smem[smem_u32..+nbytes]."""
+    _asm(
+        None,
+        [dst_ptr.toint().ir_value(), smem_u32.ir_value(), nbytes.ir_value()],
+        "cp.reduce.async.bulk.global.shared::cta.bulk_group.add.noftz.bf16 [$0], [$1], $2;",
+        "l,r,r,~{memory}",
+    )
+
+
+def cp_async_bulk_commit_group():
+    _asm(None, [], "cp.async.bulk.commit_group;", "~{memory}")
+
+
+def cp_async_bulk_wait_group_read_0():
+    _asm(None, [], "cp.async.bulk.wait_group.read 0;", "~{memory}")
+
+
 def dsmem_load1(smem_ptr, rank):
     i32, f32 = ir.IntegerType.get_signless(32), ir.F32Type.get()
     remote = _asm(

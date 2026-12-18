@@ -122,14 +122,14 @@ class CuteDslTileMixin:
         )
         # Use one persistent cluster per SM on 152-SM Blackwell devices.
         xwide_clusters = self.PERSISTENT_CLUSTERS
-        if (
-            torch.cuda.get_device_capability(device) >= (10, 0)
-            and torch.cuda.get_device_properties(device).multi_processor_count == 152
-        ):
-            xwide_clusters = 152
+        sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+        wide_clusters = self.PERSISTENT_CLUSTERS
+        if torch.cuda.get_device_capability(device) >= (10, 0) and sm_count in (148, 152):
+            wide_clusters = sm_count
+            xwide_clusters = sm_count
         tile_set = (
             (self.NARROW_TOKEN_WIDTH, self.PERSISTENT_CLUSTERS),
-            (self.WIDE_TOKEN_WIDTH, self.PERSISTENT_CLUSTERS),
+            (self.WIDE_TOKEN_WIDTH, wide_clusters),
             (self.XWIDE_TOKEN_WIDTH, xwide_clusters),
         )
         if drop_narrow_tile:
@@ -151,11 +151,26 @@ class CuteDslTileMixin:
         for token_width, persistent_clusters in tile_set:
             if self._ROW_MODE == "contiguous":
                 validate_tile_geometry_contiguous(token_width, self.M_ALIGNMENT)
-            # The packed schedule takes the default 1x1 clusters and 1-CTA MMA.
-            config = GroupedGemmConfig(
-                mma_tiler_mn=(self.OUTPUT_WIDTH, token_width),
-                persistent_clusters=persistent_clusters,
+            use_2cta = (
+                self._ROW_MODE == "contiguous"
+                and self._DTYPE_TAG == "bf16"
+                and token_width == self.XWIDE_TOKEN_WIDTH
+                and torch.cuda.get_device_capability(device) >= (10, 0)
+                and (self._gate_up_slices * quant_info.intermediate_size) % 256 == 0
+                and quant_info.hidden_size % 256 == 0
             )
+            if use_2cta:
+                config = GroupedGemmConfig(
+                    mma_tiler_mn=(256, token_width),
+                    cluster_shape_mn=(2, 1),
+                    use_2cta_instrs=True,
+                    persistent_clusters=persistent_clusters // 2,
+                )
+            else:
+                config = GroupedGemmConfig(
+                    mma_tiler_mn=(self.OUTPUT_WIDTH, token_width),
+                    persistent_clusters=persistent_clusters,
+                )
             self._tile_configs[token_width] = config
             self._compiled[token_width] = {}
             self._compile_stage(token_width, "gemm1", config)
@@ -259,11 +274,12 @@ class CuteDslTileMixin:
         )
 
     def _stage_geometry(self, token_width: int, **rows) -> dict:
+        cfg = self._tile_configs[token_width]
         return dict(
             token_width=token_width,
             n_gemm1=self.gate_up_slices * self.quant_info.intermediate_size,
             n_gemm2=self.quant_info.hidden_size,
-            output_width=self.OUTPUT_WIDTH,
+            output_width=cfg.mma_tiler_mn[0],
             **rows,
         )
 

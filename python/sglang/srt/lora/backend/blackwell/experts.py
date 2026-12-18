@@ -37,6 +37,8 @@ FORCE_DECOMPOSED = [False]
 # The MoE block's shared expert while the block hands it to the fused path (one forward; GLM's
 # FP8 path), else None.
 SHARED_BLOCK = [None]
+# Pre-gated shared expert (tensor, ready_event) staged by Qwen2Moe to fuse into finalize (Gen 5).
+PENDING_SHARED_ADD = [None]
 
 
 def _fold_shared():
@@ -297,22 +299,28 @@ def _kernels(E, I, H, MB, SL, clamp, device, EA):
 _LEGACY_SCHED = os.environ.get("SGLANG_BLACKWELL_MOE_SCHED") == "legacy"
 
 
-def _t_max(T):
+def _t_max(T, *, bf16: bool = False):
     """Capacity bucket of the routing buffers (and of the kernels compiled against their block
-    count) for a T-token batch: the power of two >= T, at least 256, at most MAX_TOKENS. One
-    capacity for every T would make small batches pay for the largest."""
+    count) for a T-token batch."""
+    if bf16:
+        for cap in (2, 16, 64, 128, 256, 512, 1024):
+            if T <= cap:
+                return min(cap, MAX_TOKENS)
+        return MAX_TOKENS
     t = 256
     while t < T:
         t *= 2
     return min(t, MAX_TOKENS)
 
 
-def _prep(T_max, K, E, off, H, I, SL, R, device, mx=True, shared=False):
-    key = (T_max, K, E, off, H, I, SL, R, mx, shared)
+def _prep(T_max, K, E, off, H, I, SL, R, device, mx=True, shared=False, nt=16):
+    key = (T_max, K, E, off, H, I, SL, R, mx, shared, nt)
     if key not in _PREPS:
         from .texperts_prep import Prep
 
-        _PREPS[key] = Prep(T_max, K, E, off, H, I, SL, R, device, mx=mx, shared=shared)
+        _PREPS[key] = Prep(
+            T_max, K, E, off, H, I, SL, R, device, mx=mx, shared=shared, nt=nt
+        )
     return _PREPS[key]
 
 
@@ -510,8 +518,8 @@ class _LayerStateBF:
             dmir[e0:e1] = b_d[:, e0:e1].permute(1, 2, 0, 3)
 
 
-# persistent CTAs of the BF16 expert kernels (B300, 148 SMs: 104-128 all beat 148)
-BF16_GRID = 116
+# persistent CTAs of the BF16 expert kernels (B300, 148 SMs: 104-128 leave SMs for shared_expert)
+BF16_GRID = int(os.environ.get("SGLANG_BLACKWELL_BF16_MOE_GRID", "116"))
 
 
 def _routed_scale(base):
@@ -522,13 +530,91 @@ def _routed_scale(base):
     return 1.0 if f is None else float(f)
 
 
-def _kernels_bf(E, I, H, MB, SL, EA, device, clamp=0.0):
+def _kernels_bf(
+    E,
+    I,
+    H,
+    MB,
+    SL,
+    EA,
+    device,
+    clamp=0.0,
+    *,
+    nt=16,
+    mega=False,
+    shared_outer=False,
+    use_block=False,
+    split_i=1,
+    dynamic=False,
+    tma_reduce=False,
+    split_k_gu=1,
+):
     """clamp: the experts' swiglu limit (gate <= L, |up| <= L before SiLU(gate) * up), 0 = none."""
-    key = ("bf", E, I, H, MB, SL, EA, clamp)
+    grid_cap = 148 if (mega and shared_outer) else BF16_GRID
+    mode = (
+        ("bf_block" if use_block else ("bf_mega_so" if shared_outer else "bf_mega"))
+        if mega
+        else "bf"
+    )
+    key = (
+        mode,
+        E,
+        I,
+        H,
+        MB,
+        SL,
+        EA,
+        clamp,
+        grid_cap,
+        nt,
+        split_i,
+        dynamic,
+        tma_reduce,
+        split_k_gu,
+    )
     if key not in _KERNELS:
+        sms = torch.cuda.get_device_properties(device).multi_processor_count
+        if mega and use_block:
+            from . import texperts_block
+
+            blk = texperts_block.MegaBlockExperts(
+                E,
+                I,
+                H,
+                MB,
+                n_slots=SL,
+                clamp=clamp,
+                sms=sms,
+                grid_cap=grid_cap,
+                nt=nt,
+                split_i=split_i,
+                dynamic=dynamic,
+                tma_reduce=tma_reduce,
+            )
+            _KERNELS[key] = dict(mega=blk, mega_fn=None)
+            return _KERNELS[key]
+        if mega:
+            from . import texperts_mega
+
+            mg = texperts_mega.MegaTExperts(
+                E,
+                I,
+                H,
+                MB,
+                n_slots=SL,
+                clamp=clamp,
+                sms=sms,
+                a_experts=EA,
+                grid_cap=grid_cap,
+                nt=nt,
+                shared_outer=shared_outer,
+                split_k_gu=split_k_gu,
+            )
+            _KERNELS[key] = dict(mega=mg, mega_fn=None)
+            return _KERNELS[key]
         from . import texperts
 
-        sms = torch.cuda.get_device_properties(device).multi_processor_count
+        dn_kb = 128 if I % 128 == 0 else 64
         gu = texperts.TExperts(
             E,
             2 * I,
@@ -539,7 +625,7 @@ def _kernels_bf(E, I, H, MB, SL, EA, device, clamp=0.0):
             w_slice=32,
             epi="swiglu_bf",
             clamp=clamp,
-            zfix=True,
+            zfix=False,
             fold_a=True,
             a_experts=EA,
             zd_fix=True,
@@ -549,6 +635,8 @@ def _kernels_bf(E, I, H, MB, SL, EA, device, clamp=0.0):
             a_ks=1,
             order="e",
             grid_cap=BF16_GRID,
+            nt=nt,
+            vec_epi=True,
         )
         assert gu.xg  # gate/up gathers its rows from x by token index
         dn = texperts.TExperts(
@@ -565,6 +653,10 @@ def _kernels_bf(E, I, H, MB, SL, EA, device, clamp=0.0):
             lora32=True,
             order="e",
             grid_cap=BF16_GRID,
+            kb=dn_kb,
+            nt=nt,
+            vec_epi=True,
+            a_ks=1,
         )
         _KERNELS[key] = dict(
             gu=gu, dn=dn, gu_fn=None, dn_fn=None, dn_fold=None, gu_fold=None
@@ -575,6 +667,12 @@ def _kernels_bf(E, I, H, MB, SL, EA, device, clamp=0.0):
 def forward_bf16(dispatch_output, lora_layer, token_slots):
     """Fused routed-expert LoRA for a BF16 [gate; up] MoE (FusedMoEWithLoRA, TP1/EP1): the
     routed [T, H] output, or None to fall back."""
+    backend = getattr(lora_layer, "lora_backend", None)
+    if getattr(backend, "_v2_live", False):
+        return None
+    bi = getattr(backend, "batch_info", None)
+    if bi is not None and getattr(bi, "is_prefill", False):
+        return None
     base = lora_layer.base_layer
     x = dispatch_output.hidden_states
     topk = dispatch_output.topk_output
@@ -605,8 +703,20 @@ def forward_bf16(dispatch_output, lora_layer, token_slots):
         lora_layer._blackwell_moe_lora = st
         _MIRRORED.append(st)
     K = topk.topk_ids.shape[1]
-    prep = _prep(_t_max(T), K, E, 0, H, I, SL, R, dev, mx=False)
+    use_mega = (H % 256 == 0) and (I % 128 == 0) and (SL <= 8)
     EA = a_gu.shape[1]
+    ED = lora_layer.down_lora_b_weights.shape[1]
+    use_shared_outer = use_mega and (EA == 1) and (ED == 1)
+    use_block = use_shared_outer and (T >= 5) and (I <= 512)
+    use_tma_reduce = use_block
+    split_i = 2 if (use_block and (T <= 12 or (49 <= T <= 96))) else 1
+    dynamic = use_block and (T >= 49)
+    split_k_gu = 4 if (use_shared_outer and not use_block and T <= 2) else 1
+    if use_block:
+        nt = 8 if T <= 128 else 16
+    else:
+        nt = 8 if T <= 64 else (32 if use_shared_outer and T >= 128 else 16)
+    prep = _prep(_t_max(T, bf16=True), K, E, 0, H, I, SL, R, dev, mx=False, nt=nt)
     rc = getattr(base, "moe_runner_config", None)
     if rc is not None and (
         getattr(rc, "activation", "silu") != "silu"
@@ -617,8 +727,28 @@ def forward_bf16(dispatch_output, lora_layer, token_slots):
     lim = getattr(rc, "swiglu_limit", None) or getattr(rc, "gemm1_clamp_limit", None)
     if isinstance(lim, torch.Tensor):
         lim = float(lim.flatten()[0])
-    k = _kernels_bf(E, I, H, prep.MB, SL, EA, dev, float(lim or 0.0))
-    if k["dn_fold"] is None:
+    k = _kernels_bf(
+        E,
+        I,
+        H,
+        prep.MB,
+        SL,
+        EA,
+        dev,
+        float(lim or 0.0),
+        nt=nt,
+        mega=use_mega,
+        shared_outer=use_shared_outer,
+        use_block=use_block,
+        split_i=split_i,
+        dynamic=dynamic,
+        tma_reduce=use_tma_reduce,
+        split_k_gu=split_k_gu,
+    )
+    if use_mega:
+        if k["mega_fn"] is None and torch.cuda.is_current_stream_capturing():
+            return _reject("first use during graph capture")
+    elif k["dn_fold"] is None:
         if torch.cuda.is_current_stream_capturing():
             return _reject("first use during graph capture")
         from .texperts import fold_refs
@@ -631,74 +761,229 @@ def forward_bf16(dispatch_output, lora_layer, token_slots):
         not x.is_contiguous()
     ):  # gate/up gathers its rows from x itself (no permuted copy)
         x = x.contiguous()
-    prep.route(topk.topk_ids, topk.topk_weights, slots, fold=True, zero_zd=True)
     a_d = lora_layer.down_lora_a_weights.reshape(SL * E * R, I)
     f32d = torch.zeros(16, device=dev) if not hasattr(st, "dummy") else st.dummy
     st.dummy = f32d
     w13a, w2a = base.w13_weight, base.w2_weight
-    _launch(
-        k,
-        "gu_fn",
-        k["gu"],
-        [
-            w13a.reshape(-1, H).unsqueeze(-1),
-            prep.x_sf,
-            x.reshape(-1),
-            prep.x_sf,
-            st.bm_pair.unsqueeze(-1),
-            prep.z,
-            prep.rslot,
-            prep.blk_expert,
-            prep.mask_gu,
-            ranks,
-            scales,
-            f32d,
-            st.lut,
-            a_d,
-            prep.aq,
-            prep.a_sf,
-            prep.zd,
-            prep.nblk,
-            x,
-            a_gu.reshape(-1, H),
-            prep.a_blk,
-            prep.a_s,
-            prep.n_a,
-            prep.npairs,
-            prep.zcnt,
-        ]
-        + k["gu_fold"][7:]
-        + [prep.rtok],
-    )
-    _launch(
-        k,
-        "dn_fn",
-        k["dn"],
-        [
-            w2a.reshape(-1, I).unsqueeze(-1),
-            prep.x_sf,
-            prep.aq.reshape(-1),
-            prep.x_sf,
-            st.bm_d.unsqueeze(-1),
-            prep.zd,
-            prep.rslot,
-            prep.blk_expert,
-            prep.mask_gu,
-            ranks,
-            scales,
-            prep.y,
-            st.lut,
-            a_d,
-            prep.aq,
-            prep.a_sf,
-            prep.zd,
-            prep.nblk,
-        ]
-        + k["dn_fold"]
-        + [prep.rtok],
-    )
     out = torch.empty_like(x)
-    prep.finalize(T, topk.topk_weights, out, rscale=_routed_scale(base))
+    if use_mega:
+        if use_shared_outer:
+            from . import texperts_shared_outer
+
+            if use_block:
+                z_acc_t = prep.z_acc[:T]
+
+                def _prep_block():
+                    if use_tma_reduce:
+                        out.zero_()
+                        prep.route_megablock_bf16(
+                            topk.topk_ids,
+                            slots,
+                            topk_w=topk.topk_weights,
+                            z_acc=z_acc_t,
+                        )
+                    else:
+                        prep.route_megablock_bf16(topk.topk_ids, slots)
+
+                z_gu_in = texperts_shared_outer.launch_shared_a_gu_overlapped(
+                    x, a_gu.squeeze(1), slots, _prep_block
+                )
+            elif T == 1 and K == 8 and nt == 8 and prep.off == 0:
+                z_gu_in = texperts_shared_outer.launch_shared_a_gu_overlapped(
+                    x,
+                    a_gu.squeeze(1),
+                    slots,
+                    lambda: prep.route_t1_bf16(topk.topk_ids, slots),
+                )
+            else:
+                z_gu_in = texperts_shared_outer.launch_shared_a_gu_overlapped(
+                    x,
+                    a_gu.squeeze(1),
+                    slots,
+                    lambda: prep.route_bf16(
+                        topk.topk_ids,
+                        slots,
+                        slot_sort=False,
+                        build_ad=True,
+                        zero_zd=False,
+                        build_a=False,
+                    ),
+                )
+        else:
+            prep.route_bf16(
+                topk.topk_ids, slots, slot_sort=False, build_ad=True, zero_zd=False
+            )
+            z_gu_in = prep.z_f32
+        if use_block:
+            y_buf = out if use_tma_reduce else (prep.y2 if split_i == 2 else prep.y)
+            zd_buf = (
+                prep.z_acc[:T]
+                if use_tma_reduce
+                else (prep.zd2 if split_i == 2 else prep.zd_f32)
+            )
+            _launch(
+                k,
+                "mega_fn",
+                k["mega"],
+                [
+                    w13a.reshape(-1, H).unsqueeze(-1),
+                    w2a.reshape(-1, I).unsqueeze(-1),
+                    st.bm_pair.unsqueeze(-1),
+                    x,
+                    a_d,
+                    z_gu_in,
+                    zd_buf,
+                    y_buf,
+                    prep.rslot,
+                    prep.rtok,
+                    prep.blk_expert,
+                    prep.mask_gu,
+                    prep.nblk,
+                    prep.gucnt,
+                    prep.rw,
+                ],
+            )
+        else:
+            _launch(
+                k,
+                "mega_fn",
+                k["mega"],
+                [
+                    w13a.reshape(-1, H).unsqueeze(-1),
+                    w2a.reshape(-1, I).unsqueeze(-1),
+                    st.bm_pair.unsqueeze(-1),
+                    st.bm_d.unsqueeze(-1),
+                    x,
+                    a_gu.reshape(-1, H),
+                    a_d,
+                    z_gu_in,
+                    prep.aq,
+                    prep.zd_f32,
+                    prep.y,
+                    prep.rslot,
+                    prep.rtok,
+                    prep.blk_expert,
+                    prep.mask_gu,
+                    prep.nblk,
+                    prep.a_blk,
+                    prep.a_s,
+                    prep.n_a,
+                    prep.npairs,
+                    prep.zcnt,
+                    prep.gucnt,
+                    prep.ad_blk,
+                    prep.ad_s,
+                    prep.n_ad,
+                    prep.nquads,
+                    prep.zdcnt,
+                    prep.gu_part,
+                    prep.skcnt,
+                ],
+            )
+    else:
+        prep.route_bf16(topk.topk_ids, slots, slot_sort=False)
+        _launch(
+            k,
+            "gu_fn",
+            k["gu"],
+            [
+                w13a.reshape(-1, H).unsqueeze(-1),
+                prep.x_sf,
+                x.reshape(-1),
+                prep.x_sf,
+                st.bm_pair.unsqueeze(-1),
+                prep.z_f32,
+                prep.rslot,
+                prep.blk_expert,
+                prep.mask_gu,
+                ranks,
+                scales,
+                f32d,
+                st.lut,
+                a_d,
+                prep.aq,
+                prep.a_sf,
+                prep.zd,
+                prep.nblk,
+                x,
+                a_gu.reshape(-1, H),
+                prep.a_blk,
+                prep.a_s,
+                prep.n_a,
+                prep.npairs,
+                prep.zcnt,
+            ]
+            + k["gu_fold"][7:]
+            + [prep.rtok],
+        )
+        _launch(
+            k,
+            "dn_fn",
+            k["dn"],
+            [
+                w2a.reshape(-1, I).unsqueeze(-1),
+                prep.x_sf,
+                prep.aq.reshape(-1),
+                prep.x_sf,
+                st.bm_d.unsqueeze(-1),
+                prep.zd,
+                prep.rslot,
+                prep.blk_expert,
+                prep.mask_gu,
+                ranks,
+                scales,
+                prep.y,
+                st.lut,
+                a_d,
+                prep.aq,
+                prep.a_sf,
+                prep.zd,
+                prep.nblk,
+            ]
+            + k["dn_fold"]
+            + [prep.rtok],
+        )
+    add_buf = None
+    pending = PENDING_SHARED_ADD[0]
+    if pending is not None:
+        s_buf, s_ev = pending
+        if s_buf.shape == out.shape and s_buf.dtype == out.dtype:
+            if s_ev is not None:
+                torch.cuda.current_stream().wait_event(s_ev)
+            add_buf = s_buf
+            PENDING_SHARED_ADD[0] = None
+    if use_shared_outer:
+        from . import texperts_shared_outer
+
+        if use_tma_reduce:
+            texperts_shared_outer.apply_shared_bdn(
+                out,
+                prep.z_acc[:T].squeeze(1),
+                lora_layer.down_lora_b_weights.squeeze(1),
+                slots,
+                rscale=_routed_scale(base),
+                add_buf=add_buf,
+            )
+        else:
+            y_fin = prep.y2 if (use_block and split_i == 2) else prep.y
+            zd_fin = prep.zd2 if (use_block and split_i == 2) else prep.zd_f32
+            texperts_shared_outer.finalize_shared_bdn(
+                y_fin,
+                zd_fin,
+                prep.row_of,
+                topk.topk_weights,
+                lora_layer.down_lora_b_weights.squeeze(1),
+                slots,
+                out,
+                rscale=_routed_scale(base),
+                add_buf=add_buf,
+                split_i=split_i if use_block else 1,
+                rows_stride=prep.rows,
+            )
+    else:
+        prep.finalize(
+            T, topk.topk_weights, out, rscale=_routed_scale(base), add_buf=add_buf
+        )
     return out
 
 
@@ -1043,3 +1328,119 @@ def forward_fp8b(dispatch_output, lora_layer, token_slots):
         T, topk.topk_weights, out, shared=sh is not None, rscale=_routed_scale(base)
     )
     return out
+
+
+# ------------------------------------------------------------------ extend / prefill batches
+# Batches the fused kernels decline (extend / prefill, more than MAX_TOKENS tokens) run on
+# upstream's lora_cutedsl MoE-LoRA runner (CuTe DSL base GEMMs with per-phase plans) instead
+# of the legacy Triton fused-MoE LoRA path, when the layer admits it: BF16 or 128-block FP8
+# experts, no SwiGLU clamp. SGLANG_BLACKWELL_MOE_PREFILL=legacy keeps the legacy path.
+PREFILL = os.environ.get("SGLANG_BLACKWELL_MOE_PREFILL", "cutedsl")
+_PREFILL_RUNNERS = {}
+
+
+def prefill_runner(lora_layer, workspace):
+    """lora_cutedsl's MoeLoraRunner for this layer (built once; None when not admitted)."""
+    key = id(lora_layer)
+    if key in _PREFILL_RUNNERS:
+        return _PREFILL_RUNNERS[key]
+    runner = None
+    if PREFILL == "cutedsl":
+        try:
+            runner = _cutedsl_runner(lora_layer, workspace)
+        except (NotImplementedError, ValueError, KeyError) as e:
+            _reject(f"extend / prefill on the legacy MoE LoRA path: {e}")
+    _PREFILL_RUNNERS[key] = runner
+    return runner
+
+
+def _cutedsl_runner(lora_layer, workspace):
+    """MoeLoraRunner.from_layer with the cutedsl vendor (from_layer takes the vendor from the
+    global --moe-runner-backend, which stays triton for the base and decode paths)."""
+    from sglang.kernels.ops.lora.moe.activation import ActivationFn
+    from sglang.srt.lora.moe.base_gemm_provider import select_provider_cls
+    from sglang.srt.lora.moe.plan import resolve_plans
+    from sglang.srt.lora.moe.runner import MoeLoraRunner, _epilogue_down_b
+    from sglang.srt.lora.utils import architecture_for_capability
+
+    base = lora_layer.base_layer
+    family = MoeLoraRunner._admit(base)
+    if family not in ("bf16", "fp8"):
+        raise NotImplementedError(f"{family} experts")
+    # FP8: the Triton runner keeps FP32 128x128 block scales (no DeepGEMM requant); the fused
+    # path's in-place UE8M0 requant (_ue8m0_requant_) keeps them FP32, so both read one copy.
+    config = base.moe_runner_config
+    activation = ActivationFn.parse(config.activation)
+    major, _ = torch.cuda.get_device_capability(base.w2_weight.device)
+    rank = int(lora_layer.down_lora_a_weights.shape[2])
+    plans = resolve_plans(
+        architecture=architecture_for_capability(major),
+        is_shared_outer=lora_layer.experts_shared_outer_loras,
+        physical_rank=rank,
+        activation=activation,
+        hidden_size=int(base.hidden_size),
+        num_local_experts=int(base.num_local_experts),
+        quant_family=family,
+        vendor="cutedsl",
+        act_scale="static",
+    )
+    quant_infos = {}
+    bound_providers = {}
+    providers = {}
+    for rows in dict.fromkeys(s.base_gemm_rows for s in plans.values()):
+        provider_cls = select_provider_cls(rows, family, "cutedsl")
+        if provider_cls not in bound_providers:
+            qi_cls = provider_cls.contract.quant_info_cls
+            if qi_cls not in quant_infos:
+                quant_infos[qi_cls] = qi_cls.from_layer(base)
+            bound_providers[provider_cls] = provider_cls(quant_infos[qi_cls])
+        providers[rows] = bound_providers[provider_cls]
+    runner = MoeLoraRunner(
+        providers=providers,
+        top_k=int(config.top_k),
+        routed_scaling_factor=config.routed_scaling_factor,
+        activation=activation,
+        is_gated=bool(config.is_gated),
+        workspace=workspace,
+    )
+    for sel in plans.values():
+        runner.validate_plan(sel.plan, base_gemm_rows=sel.base_gemm_rows)
+        if _epilogue_down_b(sel.plan):
+            runner.providers[sel.base_gemm_rows].enable_epilogue_down_lora(rank)
+    runner.plans = dict(plans)
+    trace_once("prefill runner", family, rank, tuple(sorted(str(p) for p in plans)))
+    return runner
+
+
+def forward_prefill(dispatch_output, lora_layer):
+    """Extend / prefill MoE LoRA on lora_cutedsl's runner with triton_v2's per-token slots
+    (the blackwell backend's prefill metadata), or None for the legacy path."""
+    backend = lora_layer.lora_backend
+    v2 = getattr(backend, "_v2", None)
+    if (
+        v2 is None
+        or not getattr(backend, "_v2_live", False)
+        or backend.__dict__.get("_bw_global_info") is not None
+    ):
+        return None
+    info = v2.batch_info
+    T = dispatch_output.hidden_states.shape[0]
+    if info is None or info.token_slots.shape[0] < T:
+        return None
+    runner = prefill_runner(lora_layer, v2.lora_workspace)
+    if runner is None:
+        return None
+    from sglang.srt.lora.moe.runner import MoeLoraBatch
+
+    return runner.run(
+        dispatch_output,
+        MoeLoraBatch(
+            gate_up_lora_a=lora_layer.gate_up_lora_a_weights,
+            gate_up_lora_b=lora_layer.gate_up_lora_b_weights,
+            down_lora_a=lora_layer.down_lora_a_weights,
+            down_lora_b=lora_layer.down_lora_b_weights,
+            token_lora_mapping=info.token_slots[:T],
+            use_cuda_graph=info.use_cuda_graph,
+            is_prefill=True,
+        ),
+    )

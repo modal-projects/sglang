@@ -23,13 +23,17 @@ Two fused layer entry points extend the same kernel's epilogue (BF16 bases):
 
 LoRA-B is read from a per-layer [N, slots*32] copy of the pool buffer, refreshed when the
 memory pool reports new weights (``sync_lora_weights``).
+
+Extend / prefill batches the fused kernels do not take run on upstream's ``triton_v2`` dense
+runner (tuned per-phase plans, the LoRA overlapped with the base GEMM on a side stream), built
+on the same pool buffers. Under DP attention, and with ``SGLANG_BLACKWELL_LORA_PREFILL=csgmv``,
+they run on the inherited ChunkedSGMV path instead.
 """
 
 import logging
 import os
 
 import torch
-
 from sglang.srt.lora.backend.chunked_backend import ChunkedSgmvLoRABackend
 from sglang.srt.lora.dense.plan import DenseLoraKind
 from sglang.srt.lora.utils import (
@@ -44,6 +48,12 @@ logger = logging.getLogger(__name__)
 
 MAX_TOKENS = int(os.environ.get("SGLANG_BLACKWELL_LORA_MAX_TOKENS", "256"))
 RANK = 32
+# "v2": unfused extend / prefill batches on triton_v2's dense runner; "csgmv": the inherited path
+PREFILL = os.environ.get("SGLANG_BLACKWELL_LORA_PREFILL", "v2")
+SMALL_M_MAX = int(os.environ.get("SGLANG_BLACKWELL_SMALL_M_MAX", "8"))
+SMALL_M_B_BYTES_MAX = int(
+    os.environ.get("SGLANG_BLACKWELL_SMALL_M_B_BYTES", str(6 * 1024 * 1024))
+)
 
 
 def _is_blackwell() -> bool:
@@ -236,6 +246,15 @@ class _SplitState:
 
 class BlackwellLoRABackend(ChunkedSgmvLoRABackend):
     name = "blackwell"
+    _v2 = None
+    _v2_live = False
+    _used_csgmv = False
+    _small_m = None
+    _midhigh_tc = None
+    _tc_valid = False
+    _tc_bs = 0
+    _bw_global_info = None
+    _pad_slots = None
 
     def __init__(self, max_loras_per_batch, device, server_args):
         super().__init__(max_loras_per_batch, device, server_args)
@@ -249,6 +268,39 @@ class BlackwellLoRABackend(ChunkedSgmvLoRABackend):
         self._bw_global_info = None
         self._bw_graph_global = None
         self._bw_req = None
+        self._v2 = None
+        self._v2_live = False
+        self._used_csgmv = False
+        self._pin_ready = False
+        self._pad_slots = torch.full((2,), -1, dtype=torch.int32, device=device)
+        from sglang.srt.lora.backend.blackwell.small_m_bf16 import (
+            MidHighTCLoRARunner,
+            SmallMLoRARunner,
+        )
+
+        self._small_m = SmallMLoRARunner(device, max_t=SMALL_M_MAX)
+        n_slots = max_loras_per_batch
+        self._midhigh_tc = MidHighTCLoRARunner(device, max_t=MAX_TOKENS)
+        self._tc_valid = False
+        self._tc_bs = 0
+        self._tc_n_segs = n_slots + 1
+        self._tc_seg_indptr = torch.zeros(n_slots + 2, dtype=torch.int32, device=device)
+        self._tc_seg_wi = torch.tensor(
+            list(range(n_slots)) + [-1], dtype=torch.int32, device=device
+        )
+        self._tc_perm = torch.arange(MAX_TOKENS, dtype=torch.int32, device=device)
+        self._tc_pin_ring = [
+            (
+                torch.zeros(n_slots + 2, dtype=torch.int32, pin_memory=True),
+                torch.zeros(MAX_TOKENS, dtype=torch.int32, pin_memory=True),
+            )
+            for _ in range(4)
+        ]
+        self._tc_pin_idx = 0
+        if PREFILL == "v2":
+            from sglang.srt.lora.backend.triton_v2_backend import TritonV2LoRABackend
+
+            self._v2 = TritonV2LoRABackend(max_loras_per_batch, device)
 
     # ------------------------------------------------------------------ DP attention
     # Under DP attention (attention TP1; LoRAManager enforces it) each rank's attention runs
@@ -280,9 +332,103 @@ class BlackwellLoRABackend(ChunkedSgmvLoRABackend):
             return g
         return self.__dict__.get("_bw_local_info")
 
+    def validate_lora_targets(self, base_model, target_modules: set[str]) -> None:
+        super().validate_lora_targets(base_model, target_modules)
+        if self._v2 is not None:
+            self._v2.validate_lora_targets(base_model, target_modules)
+
     def reset_batch_state(self):
         super().reset_batch_state()
         self._bw_global_info = None
+        self._v2_live = False
+        self._tc_valid = False
+        if self._v2 is not None:
+            self._v2.reset_batch_state()
+
+    def reset_routing_cache(self) -> None:
+        if self._v2 is not None:
+            self._v2.reset_routing_cache()
+        if self._v2 is not None:
+            self._v2.reset_batch_state()
+
+    def reset_routing_cache(self) -> None:
+        super().reset_routing_cache()
+        if self._v2 is not None:
+            self._v2.reset_routing_cache()
+
+    def init_prefill_cuda_graph_batch_info(self, max_num_tokens, max_num_requests=None):
+        super().init_prefill_cuda_graph_batch_info(max_num_tokens, max_num_requests)
+        if self._v2 is not None:
+            self._v2.init_prefill_cuda_graph_batch_info(
+                max_num_tokens, max_num_requests
+            )
+
+    def _init_pin_buffers(self, max_bs: int) -> None:
+        n_slots = self.max_loras_per_batch
+        cap = max(max_bs, 2)
+        # 4-slot ring so overlap scheduling never mutates a pinned buffer mid-H2D DMA.
+        self._pin_ring = [
+            (
+                torch.zeros(n_slots, dtype=torch.int32, pin_memory=True),
+                torch.zeros(n_slots, dtype=torch.float32, pin_memory=True),
+                torch.zeros(cap, dtype=torch.int32, pin_memory=True),
+                torch.full((cap,), -1, dtype=torch.int32, pin_memory=True),
+                torch.zeros(n_slots, dtype=torch.int32, pin_memory=True),
+            )
+            for _ in range(4)
+        ]
+        self._pin_idx = 0
+        self._pin_cap = cap
+        self._pin_ready = True
+
+    def _prepare_tc_segments(self, weight_indices, bs: int) -> None:
+        """O(bs) zero-alloc counting sort by adapter slot into static GPU segment buffers."""
+        if self._midhigh_tc is None or bs <= 0 or bs > MAX_TOKENS:
+            self._tc_valid = False
+            return
+        n_slots = self.max_loras_per_batch
+        n_segs = n_slots + 1
+        counts = [0] * n_segs
+        n_wi = len(weight_indices)
+        for i in range(bs):
+            w_i = weight_indices[i] if i < n_wi else -1
+            b = w_i if 0 <= w_i < n_slots else n_slots
+            counts[b] += 1
+        pin_indptr, pin_perm = self._tc_pin_ring[self._tc_pin_idx]
+        self._tc_pin_idx = (self._tc_pin_idx + 1) & 3
+        offs = [0] * n_segs
+        acc = 0
+        pin_indptr[0] = 0
+        for s in range(n_segs):
+            offs[s] = acc
+            acc += counts[s]
+            pin_indptr[s + 1] = acc
+        for i in range(bs):
+            w_i = weight_indices[i] if i < n_wi else -1
+            b = w_i if 0 <= w_i < n_slots else n_slots
+            pos = offs[b]
+            pin_perm[pos] = i
+            offs[b] = pos + 1
+        self._tc_seg_indptr.copy_(pin_indptr, non_blocking=True)
+        self._tc_perm[:bs].copy_(pin_perm[:bs], non_blocking=True)
+        self._tc_bs = bs
+        self._tc_valid = True
+
+    def _use_midhigh_tc(self, T: int, N: int, K: int, slices: int) -> bool:
+        return (
+            self._midhigh_tc is not None
+            and self._tc_valid
+            and self._tc_bs == T
+            and self._bw_global_info is None
+            and T <= MAX_TOKENS
+            and slices <= 2
+            and K >= 2 * N
+            and (
+                (N <= 512 and T >= 32)
+                or (N <= 2048 and T >= 64)
+                or (N <= 4096 and T >= 128)
+            )
+        )
 
     def prepare_lora_batch(
         self,
@@ -294,6 +440,128 @@ class BlackwellLoRABackend(ChunkedSgmvLoRABackend):
         use_prefill_cuda_graph=False,
     ):
         self._bw_global_info = None
+        self._tc_valid = False
+        self._bw_req = (list(weight_indices), list(lora_ranks))
+        is_dp = len(forward_batch.global_num_tokens_cpu or ()) > 1
+        # extend / prefill: triton_v2's dense runner on its own metadata (not under DP
+        # attention, whose gathered FFN rows only the csgmv batches describe)
+        self._v2_live = False
+        want_v2 = (
+            self._v2 is not None
+            and not use_cuda_graph
+            and forward_batch.forward_mode.is_extend()
+            and not forward_batch.forward_mode.is_target_verify()
+            and not is_dp
+        )
+        if want_v2:
+            self._v2.prepare_lora_batch(
+                forward_batch,
+                weight_indices,
+                lora_ranks,
+                scalings,
+                False,
+                use_prefill_cuda_graph=use_prefill_cuda_graph,
+            )
+            self._v2_live = True
+            if not self._used_csgmv:
+                # Avoid duplicate ChunkedSgmv argsort + pinned host allocs on prefill.
+                v2bi = self._v2.batch_info
+                bs = forward_batch.batch_size
+                info = LoRABatchInfo(
+                    bs=bs,
+                    use_cuda_graph=use_prefill_cuda_graph,
+                    num_segments=bs,
+                    max_len=1,
+                    seg_lens=None,
+                    seg_indptr=v2bi.seg_indptr,
+                    weight_indices=v2bi.weight_indices,
+                    permutation=None,
+                    lora_ranks=v2bi.lora_ranks,
+                    scalings=v2bi.scalings,
+                    req_seg_indptr=v2bi.seg_indptr,
+                    req_weight_indices=v2bi.weight_indices,
+                    expected_tokens=v2bi.num_tokens,
+                    is_prefill=True,
+                )
+                if self.is_moe_lora:
+                    ae = (v2bi.lora_ranks > 0).to(torch.int32)
+                    if use_prefill_cuda_graph and self.moe_cg_buffers:
+                        self.moe_cg_buffers["adapter_enabled"][: ae.shape[0]].copy_(ae)
+                        ae = self.moe_cg_buffers["adapter_enabled"]
+                    info.moe_lora_info = MoELoRABatchInfo(
+                        seg_indptr=v2bi.seg_indptr,
+                        req_to_lora=v2bi.weight_indices,
+                        adapter_enabled=ae,
+                        token_lora_mapping=v2bi.token_slots,
+                    )
+                self.batch_info = info
+                if self._v2.lm_head_runner is not None:
+                    self.lm_head_batch_info = self._v2.lm_head_batch_info
+                    self.lm_head_pass_batch_infos = self._v2.lm_head_pass_batch_infos
+                    self._lm_head_pass_idx = None
+                else:
+                    self.lm_head_batch_info, self.lm_head_pass_batch_infos = (
+                        self._prepare_lm_head_batch_info(
+                            forward_batch, weight_indices, info
+                        )
+                    )
+                return
+
+        bs = forward_batch.batch_size
+        # Zero-alloc pinned fast path for pure-decode CUDA graphs (avoids 6x cudaHostAlloc
+        # + CPU argsort + segment construction per decode step).
+        if (
+            use_cuda_graph
+            and not use_prefill_cuda_graph
+            and forward_batch.forward_mode.is_decode()
+            and not self._used_csgmv
+            and not is_dp
+            and bs <= MAX_TOKENS
+            and getattr(self, "cuda_graph_batch_info", None) is not None
+        ):
+            batch_info = self.cuda_graph_batch_info
+            max_bs = batch_info.req_weight_indices.shape[0]
+            if not self._pin_ready or self._pin_cap < max_bs:
+                self._init_pin_buffers(max_bs)
+            pin_ranks, pin_scales, pin_wi, pin_tmap, pin_enabled = self._pin_ring[
+                self._pin_idx
+            ]
+            self._pin_idx = (self._pin_idx + 1) & 3
+            n_slots = self.max_loras_per_batch
+            for i in range(n_slots):
+                r_i = lora_ranks[i]
+                pin_ranks[i] = r_i
+                pin_scales[i] = scalings[i]
+                pin_enabled[i] = 1 if r_i > 0 else 0
+            for i in range(bs):
+                w_i = weight_indices[i]
+                pin_wi[i] = w_i
+                pin_tmap[i] = (
+                    w_i if (0 <= w_i < n_slots and lora_ranks[w_i] > 0) else -1
+                )
+            wi_n = bs
+            if bs == 1 and max_bs >= 2:
+                pin_wi[1] = -1
+                wi_n = 2
+            batch_info.bs = bs
+            batch_info.lora_ranks[:n_slots].copy_(pin_ranks, non_blocking=True)
+            batch_info.scalings[:n_slots].copy_(pin_scales, non_blocking=True)
+            batch_info.req_weight_indices[:wi_n].copy_(pin_wi[:wi_n], non_blocking=True)
+            if self.is_moe_lora:
+                bufs = self.moe_cg_buffers
+                bufs["token_lora_mapping"][:bs].copy_(pin_tmap[:bs], non_blocking=True)
+                bufs["adapter_enabled"][:n_slots].copy_(pin_enabled, non_blocking=True)
+                batch_info.moe_lora_info = MoELoRABatchInfo(
+                    seg_indptr=batch_info.req_seg_indptr[: bs + 1],
+                    req_to_lora=batch_info.req_weight_indices[:bs],
+                    adapter_enabled=bufs["adapter_enabled"],
+                    token_lora_mapping=bufs["token_lora_mapping"][:bs],
+                )
+            self.batch_info = batch_info
+            self.lm_head_batch_info, self.lm_head_pass_batch_infos = (None, None)
+            self._prepare_tc_segments(weight_indices, bs)
+            return
+
         super().prepare_lora_batch(
             forward_batch,
             weight_indices,
@@ -302,7 +570,13 @@ class BlackwellLoRABackend(ChunkedSgmvLoRABackend):
             use_cuda_graph,
             use_prefill_cuda_graph=use_prefill_cuda_graph,
         )
-        self._bw_req = (list(weight_indices), list(lora_ranks))
+        if (
+            not use_prefill_cuda_graph
+            and forward_batch.forward_mode.is_decode()
+            and not is_dp
+            and bs <= MAX_TOKENS
+        ):
+            self._prepare_tc_segments(weight_indices, bs)
 
     def init_dp_attention_cuda_graph_batch_info(self, max_num_tokens: int) -> None:
         """Static TP_GLOBAL batch for decode graphs: one segment per gathered token."""
@@ -485,6 +759,60 @@ class BlackwellLoRABackend(ChunkedSgmvLoRABackend):
         return m
 
     # ------------------------------------------------------------------ dispatch
+    def _fused_lm_head(self, x, base_fn, lora_a, lora_b, offsets):
+        T = self._decode_tokens(x)
+        if T is None or base_fn is None:
+            return None
+        if (
+            lora_b.shape[-1] != RANK
+            or lora_a.shape[0] > 8
+            or lora_a.shape[1] != RANK
+            or not lora_a.is_contiguous()
+            or not lora_b.is_contiguous()
+        ):
+            return None
+        rows = tuple(int(o) for o in offsets[1:])
+        if len(rows) != 1 or rows[0] != lora_b.shape[1]:
+            return None
+        info = self.batch_info
+        x_c = x.contiguous()
+        if self._small_m is not None and 1 <= T <= SMALL_M_MAX:
+            slots_t = info.req_weight_indices[:T]
+            if slots_t.dtype != torch.int32:
+                slots_t = slots_t.to(torch.int32)
+            return self._small_m.forward(
+                x_c,
+                base_fn,
+                lora_a,
+                lora_b,
+                slots_t,
+                info.lora_ranks.to(torch.int32),
+                info.scalings.float(),
+                rows,
+                silu_mul=False,
+            )
+        if (
+            self._midhigh_tc is not None
+            and self._tc_valid
+            and self._tc_bs == T
+            and self._bw_global_info is None
+        ):
+            return self._midhigh_tc.forward(
+                x_c,
+                base_fn,
+                lora_a,
+                lora_b,
+                self._tc_seg_indptr,
+                self._tc_seg_wi,
+                self._tc_perm,
+                info.lora_ranks.to(torch.int32),
+                info.scalings.float(),
+                self._tc_n_segs,
+                rows,
+                silu_mul=False,
+            )
+        return None
+
     def forward_with_base(
         self,
         layer,
@@ -500,9 +828,44 @@ class BlackwellLoRABackend(ChunkedSgmvLoRABackend):
         pruned_batch_info=None,
     ):
         if kind == DenseLoraKind.LINEAR and pruned_batch_info is None:
-            y = self._fused(layer, x, lora_a, lora_b, offsets)
+            y = self._fused(layer, x, lora_a, lora_b, offsets, base_fn=base_fn)
             if y is not None:
                 return all_reduce(y) if all_reduce is not None else y
+            if self._v2_live and self.__dict__.get("_bw_global_info") is None:
+                return self._v2.forward_with_base(
+                    layer,
+                    x,
+                    base_fn,
+                    lora_a,
+                    lora_b,
+                    output_offset,
+                    offsets,
+                    all_reduce=all_reduce,
+                    kind=kind,
+                )
+        elif kind == DenseLoraKind.LM_HEAD:
+            if pruned_batch_info is None:
+                y = self._fused_lm_head(x, base_fn, lora_a, lora_b, offsets)
+                if y is not None:
+                    return all_reduce(y) if all_reduce is not None else y
+            if (
+                self._v2_live
+                and self._v2.lm_head_runner is not None
+                and self.__dict__.get("_bw_global_info") is None
+            ):
+                return self._v2.forward_with_base(
+                    layer,
+                    x,
+                    base_fn,
+                    lora_a,
+                    lora_b,
+                    output_offset,
+                    offsets,
+                    all_reduce=all_reduce,
+                    kind=kind,
+                    pruned_batch_info=pruned_batch_info,
+                )
+        self._used_csgmv = True
         return super().forward_with_base(
             layer,
             x,
@@ -517,6 +880,7 @@ class BlackwellLoRABackend(ChunkedSgmvLoRABackend):
         )
 
     def _reject(self, layer, reason):
+        self._used_csgmv = True
         key = (type(layer).__name__, reason)
         if key not in self._rejected:
             self._rejected.add(key)
@@ -527,6 +891,8 @@ class BlackwellLoRABackend(ChunkedSgmvLoRABackend):
 
     def _decode_tokens(self, x):
         """T when ``x`` is a decode-shaped batch this backend fuses, else None."""
+        if self._v2_live:
+            return None
         info = self.batch_info
         if info is None or getattr(info, "is_prefill", False):
             return None
@@ -544,16 +910,37 @@ class BlackwellLoRABackend(ChunkedSgmvLoRABackend):
     def _slots(self, T):
         """Per-token adapter slots (int32), padded to two rows for a single token: a one-row
         TMA tensor is degenerate."""
-        slots = self.batch_info.req_weight_indices[:T].to(torch.int32)
+        wi = self.batch_info.req_weight_indices
         if T == 1:
-            slots = torch.cat([slots, torch.full_like(slots, -1)])
-        return slots
+            if getattr(self.batch_info, "use_cuda_graph", False) and wi.shape[0] >= 2:
+                # prepare_lora_batch already placed -1 at wi[1]; zero extra kernels.
+                return wi[:2] if wi.dtype == torch.int32 else wi[:2].to(torch.int32)
+            if self._pad_slots is None:
+                self._pad_slots = torch.full(
+                    (2,), -1, dtype=torch.int32, device=wi.device
+                )
+            self._pad_slots[0].copy_(wi[0])
+            return self._pad_slots
+        slots = wi[:T]
+        return slots if slots.dtype == torch.int32 else slots.to(torch.int32)
 
-    @staticmethod
-    def _pad(x, T):
-        return torch.cat([x, torch.zeros_like(x)]) if T == 1 else x
+    def _pad(self, x, T, layer=None):
+        if T != 1:
+            return x
+        if layer is not None:
+            # Per-layer [2, K] buffer prevents PDL early_trigger races between adjacent layers.
+            buf = getattr(layer, "_bw_pad_x", None)
+            if buf is None or buf.shape[1] != x.shape[1]:
+                if not torch.cuda.is_current_stream_capturing():
+                    buf = torch.zeros((2, x.shape[1]), dtype=x.dtype, device=x.device)
+                    layer._bw_pad_x = buf
+                else:
+                    return torch.cat([x, torch.zeros_like(x)])
+            buf[0].copy_(x[0])
+            return buf
+        return torch.cat([x, torch.zeros_like(x)])
 
-    def _fused(self, layer, x, lora_a, lora_b, offsets):
+    def _fused(self, layer, x, lora_a, lora_b, offsets, base_fn=None):
         info = self.batch_info
         T = self._decode_tokens(x)
         if T is None:
@@ -572,6 +959,56 @@ class BlackwellLoRABackend(ChunkedSgmvLoRABackend):
         if len(rows) != slices or rows[-1] != N:
             return self._reject(layer, f"slices {rows} N={N}")
         mx = w.dtype == torch.float8_e4m3fn
+        # Gen 2/3 Small-M BF16 hybrid: FlashInfer DirectDenseGemm + overlapped active-slot LoRA.
+        if (
+            self._small_m is not None
+            and not mx
+            and base_fn is not None
+            and w.dtype == torch.bfloat16
+            and w.is_contiguous()
+            and 1 <= T <= SMALL_M_MAX
+            and T * N * 64 <= SMALL_M_B_BYTES_MAX
+            and slices <= 3
+            and lora_a.is_contiguous()
+            and lora_b.is_contiguous()
+        ):
+            slots_t = info.req_weight_indices[:T]
+            if slots_t.dtype != torch.int32:
+                slots_t = slots_t.to(torch.int32)
+            return self._small_m.forward(
+                x.contiguous(),
+                base_fn,
+                lora_a,
+                lora_b,
+                slots_t,
+                info.lora_ranks.to(torch.int32),
+                info.scalings.float(),
+                rows,
+                silu_mul=False,
+            )
+        if (
+            not mx
+            and base_fn is not None
+            and w.dtype == torch.bfloat16
+            and w.is_contiguous()
+            and self._use_midhigh_tc(T, N, K, slices)
+            and lora_a.is_contiguous()
+            and lora_b.is_contiguous()
+        ):
+            return self._midhigh_tc.forward(
+                x.contiguous(),
+                base_fn,
+                lora_a,
+                lora_b,
+                self._tc_seg_indptr,
+                self._tc_seg_wi,
+                self._tc_perm,
+                info.lora_ranks.to(torch.int32),
+                info.scalings.float(),
+                self._tc_n_segs,
+                rows,
+                silu_mul=False,
+            )
         if any(r % 128 for r in rows[:-1]) or N % 128 or K % 128:
             if mx and _mxfp8_base(base):
                 return self._fused_split(layer, x, T, lora_a, lora_b, rows)
@@ -601,7 +1038,7 @@ class BlackwellLoRABackend(ChunkedSgmvLoRABackend):
         if not kern.compiled and torch.cuda.is_current_stream_capturing():
             return self._reject(layer, "first use during graph capture")
 
-        x = self._pad(x.contiguous(), T)
+        x = self._pad(x.contiguous(), T, layer)
         slots = self._slots(T)
         n_rows = x.shape[0]
         y = torch.empty(n_rows, N, device=x.device, dtype=torch.bfloat16)
@@ -643,7 +1080,7 @@ class BlackwellLoRABackend(ChunkedSgmvLoRABackend):
         K, Kp = st.K, st.Kp
         if Kp != K:
             x = torch.nn.functional.pad(x, (0, Kp - K))
-        x = self._pad(x.contiguous(), T)
+        x = self._pad(x.contiguous(), T, layer)
         slots = self._slots(T)
         n_rows = x.shape[0]
         x_q, x_sf = flashinfer_mxfp8_quantize(
@@ -788,7 +1225,7 @@ class BlackwellLoRABackend(ChunkedSgmvLoRABackend):
         info = self.batch_info
         slots = self._slots(T)
         ranks, scales = info.lora_ranks.to(torch.int32), info.scalings.float()
-        x = self._pad(x.contiguous(), T)
+        x = self._pad(x.contiguous(), T, gu)
         n_rows = x.shape[0]
         x_q, x_sf = flashinfer_mxfp8_quantize(
             x, is_sf_swizzled_layout=True, alignment=32
@@ -853,18 +1290,13 @@ class BlackwellLoRABackend(ChunkedSgmvLoRABackend):
             elif not mx and N % 256 == 0 and all(r % 256 == 0 for r in rows[:-1]):
                 pairings = ["none", "adjacent"]
         op = None
-        for pairing in pairings:
-            cands = []
-            t_ = plans.tuned(N, K, slices, pairing, T_run, mx)
-            if t_:
-                cands.append(t_)
-            try:
-                cands.append(
-                    tlinear.plan(
+        if not mx:
+            for pairing in pairings:
+                try:
+                    ks, a_splits, cluster, tile_t = tlinear.plan_bf16_v1(
                         N,
                         K,
                         rows,
-                        "mxfp8" if mx else "bf16",
                         n_slots,
                         sms,
                         T_run,
@@ -873,17 +1305,12 @@ class BlackwellLoRABackend(ChunkedSgmvLoRABackend):
                         False,
                         qkv=qkv,
                     )
-                )
-            except ValueError:
-                pass
-            for ks, a_splits, cluster in cands:
-                try:
                     cand = tlinear.TLinear(
                         N,
                         K,
                         T_run,
                         rows,
-                        "mxfp8" if mx else "bf16",
+                        "bf16",
                         ks,
                         a_splits,
                         None,
@@ -893,11 +1320,9 @@ class BlackwellLoRABackend(ChunkedSgmvLoRABackend):
                         epi=epi,
                         qkv=qkv,
                         eps=eps,
+                        tile_t=tile_t,
                     )
-                except AssertionError:
-                    continue
-                smem = cand.stages * cand.stage_bytes + cand.fixed_bytes
-                try:
+                    smem = cand.stages * cand.stage_bytes + cand.fixed_bytes
                     plans.check_one_wave(
                         "blackwell LoRA",
                         cand.grid,
@@ -906,12 +1331,70 @@ class BlackwellLoRABackend(ChunkedSgmvLoRABackend):
                         tmem_cols=cand.tmem_cols,
                         cluster=cand.C,
                     )
-                except ValueError:
+                    op = cand
+                    break
+                except (ValueError, AssertionError):
                     continue
-                op = cand
-                break
-            if op is not None:
-                break
+        if op is None:
+            for pairing in pairings:
+                cands = []
+                t_ = plans.tuned(N, K, slices, pairing, T_run, mx)
+                if t_:
+                    cands.append(t_)
+                try:
+                    cands.append(
+                        tlinear.plan(
+                            N,
+                            K,
+                            rows,
+                            "mxfp8" if mx else "bf16",
+                            n_slots,
+                            sms,
+                            T_run,
+                            pairing,
+                            epi,
+                            False,
+                            qkv=qkv,
+                        )
+                    )
+                except ValueError:
+                    pass
+                for ks, a_splits, cluster in cands:
+                    try:
+                        cand = tlinear.TLinear(
+                            N,
+                            K,
+                            T_run,
+                            rows,
+                            "mxfp8" if mx else "bf16",
+                            ks,
+                            a_splits,
+                            None,
+                            n_slots,
+                            pairing=pairing,
+                            cluster=cluster,
+                            epi=epi,
+                            qkv=qkv,
+                            eps=eps,
+                        )
+                    except AssertionError:
+                        continue
+                    smem = cand.stages * cand.stage_bytes + cand.fixed_bytes
+                    try:
+                        plans.check_one_wave(
+                            "blackwell LoRA",
+                            cand.grid,
+                            smem,
+                            sms,
+                            tmem_cols=cand.tmem_cols,
+                            cluster=cand.C,
+                        )
+                    except ValueError:
+                        continue
+                    op = cand
+                    break
+                if op is not None:
+                    break
         kern = FusedProjection(op, torch.device("cuda")) if op is not None else None
         self._kernels[key] = kern
         if op is not None:
@@ -952,6 +1435,53 @@ class BlackwellLoRABackend(ChunkedSgmvLoRABackend):
         w, N, K, rows = got
         if rows[0] * 2 != N:
             return None
+        info = self.batch_info
+        if (
+            self._small_m is not None
+            and 1 <= T <= SMALL_M_MAX
+            and T * N * 64 <= SMALL_M_B_BYTES_MAX
+            and layer.lora_a.is_contiguous()
+            and layer.lora_b.is_contiguous()
+            and hasattr(layer.base_layer, "quant_method")
+        ):
+            slots_t = info.req_weight_indices[:T]
+            if slots_t.dtype != torch.int32:
+                slots_t = slots_t.to(torch.int32)
+            base_layer = layer.base_layer
+            x_c = x.contiguous()
+            return self._small_m.forward(
+                x_c,
+                lambda: base_layer.quant_method.apply(base_layer, x_c, None),
+                layer.lora_a,
+                layer.lora_b,
+                slots_t,
+                info.lora_ranks.to(torch.int32),
+                info.scalings.float(),
+                rows,
+                silu_mul=True,
+            )
+        if (
+            self._use_midhigh_tc(T, N, K, 2)
+            and layer.lora_a.is_contiguous()
+            and layer.lora_b.is_contiguous()
+            and hasattr(layer.base_layer, "quant_method")
+        ):
+            base_layer = layer.base_layer
+            x_c = x.contiguous()
+            return self._midhigh_tc.forward(
+                x_c,
+                lambda: base_layer.quant_method.apply(base_layer, x_c, None),
+                layer.lora_a,
+                layer.lora_b,
+                self._tc_seg_indptr,
+                self._tc_seg_wi,
+                self._tc_perm,
+                info.lora_ranks.to(torch.int32),
+                info.scalings.float(),
+                self._tc_n_segs,
+                rows,
+                silu_mul=True,
+            )
         kern = self._kernel(
             N,
             K,
@@ -966,8 +1496,7 @@ class BlackwellLoRABackend(ChunkedSgmvLoRABackend):
             not kern.compiled and torch.cuda.is_current_stream_capturing()
         ):
             return None
-        info = self.batch_info
-        x = self._pad(x.contiguous(), T)
+        x = self._pad(x.contiguous(), T, layer)
         y = torch.empty(x.shape[0], N // 2, device=x.device, dtype=torch.bfloat16)
         kern(
             w,
@@ -1042,9 +1571,34 @@ class BlackwellLoRABackend(ChunkedSgmvLoRABackend):
         loc = spec.forward_batch.out_cache_loc[:T].to(torch.int64)
         pos = positions[..., :T].to(torch.int64)
         if T == 1:
-            loc = torch.cat([loc, torch.full_like(loc, -1)])
-            pos = torch.cat([pos, torch.zeros_like(pos)], dim=-1)
-        x = self._pad(x.contiguous(), T)
+            # Per-layer loc/pos pad buffers prevent PDL early_trigger overlap races.
+            lbuf = getattr(layer, "_bw_pad_loc", None)
+            if lbuf is None:
+                if not torch.cuda.is_current_stream_capturing():
+                    lbuf = torch.full((2,), -1, dtype=torch.int64, device=loc.device)
+                    layer._bw_pad_loc = lbuf
+                else:
+                    lbuf = None
+            if lbuf is not None:
+                lbuf[0].copy_(loc[0])
+                loc = lbuf
+            else:
+                loc = torch.cat([loc, torch.full_like(loc, -1)])
+            pbuf = getattr(layer, "_bw_pad_pos", None)
+            if pbuf is None or pbuf.shape[:-1] != pos.shape[:-1]:
+                if not torch.cuda.is_current_stream_capturing():
+                    pbuf = torch.zeros(
+                        (*pos.shape[:-1], 2), dtype=torch.int64, device=pos.device
+                    )
+                    layer._bw_pad_pos = pbuf
+                else:
+                    pbuf = None
+            if pbuf is not None:
+                pbuf[..., 0].copy_(pos[..., 0])
+                pos = pbuf
+            else:
+                pos = torch.cat([pos, torch.zeros_like(pos)], dim=-1)
+        x = self._pad(x.contiguous(), T, layer)
         n_rows = x.shape[0]
         q = torch.empty(n_rows, qh * hd, device=x.device, dtype=torch.bfloat16)
         gate = torch.empty_like(q) if spec.gated else None

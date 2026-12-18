@@ -97,9 +97,11 @@ def dual_stage_schedule_capacities_masked(
     use_2cta_instrs: bool = False,
 ) -> tuple[int, int]:
     """CTA-tile entries require 1x1 clusters and 1-CTA MMA."""
-    if tuple(cluster_shape_mn) != (1, 1) or use_2cta_instrs:
+    if tuple(cluster_shape_mn) not in ((1, 1), (2, 1)) or (
+        use_2cta_instrs and tuple(cluster_shape_mn) != (2, 1)
+    ):
         raise ValueError(
-            "packed schedules require a (1, 1) cluster and 1-CTA MMA; got "
+            "packed schedules require (1, 1) 1-CTA or (2, 1) 2-CTA MMA; got "
             f"cluster_shape_mn={tuple(cluster_shape_mn)}, "
             f"use_2cta_instrs={use_2cta_instrs}"
         )

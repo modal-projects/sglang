@@ -355,12 +355,15 @@ class TLinear:
         eps=1e-6,
         cluster=None,
         qkv=None,
+        tile_t=None,
     ):
         self.trace = trace
         assert base in ("bf16", "mxfp8")
         self.mx = base == "mxfp8"
         self.N, self.K, self.T = n_out, k, tokens
-        self.n_mma = n_mma_for(tokens)
+        self.tile_t = int(tile_t) if tile_t is not None else tokens
+        self.n_tiles = (tokens + self.tile_t - 1) // self.tile_t
+        self.n_mma = n_mma_for(self.tile_t)
         self.chunk = min(CHUNK, self.n_mma)
         self.n_chunks = self.n_mma // self.chunk
         self.slice_rows = tuple(slice_rows)
@@ -440,9 +443,11 @@ class TLinear:
         self.inflight = max(
             1, 8 // self.q
         )  # Z-build tasks with loads in flight (64 regs)
-        self.a_ctas = self.a_mtiles * a_splits
+        self.a_ctas = self.n_tiles * self.a_mtiles * a_splits
         self.a_real = self.a_ctas
-        self.b_ctas = (self.m_tiles * ksplit + self.C - 1) // self.C * self.C
+        self.b_ctas = (
+            (self.n_tiles * self.m_tiles * ksplit + self.C - 1) // self.C * self.C
+        )
         self.grid = self.a_ctas + self.b_ctas
         self.early_trigger = early_trigger
         self.w_tile = (
@@ -539,7 +544,7 @@ class TLinear:
         return (
             f"TLinear_{'mx' if self.mx else 'bf'}_N{self.N}_K{self.K}_T{self.T}"
             f"_sl{self.slices}_{self.pairing}_{self.epi}{'_rs' if self.in_rstd else ''}"
-            f"_S{self.ksplit}_C{self.C}_A{self.a_splits}_st{self.stages}_L{self.n_slots}"
+            f"_S{self.ksplit}_C{self.C}_A{self.a_splits}_q{self.q}_nt{self.n_tiles}_st{self.stages}_L{self.n_slots}"
         )
 
     def tile_of(self, c, a):
@@ -888,6 +893,7 @@ class TLinear:
             sSFB = st.sSFB.get_tensor(sSFB_l)
         else:
             sA, sB = sA16, sB16
+            sSFA = sSFB = sA16
         zrow = st.zrow.get_tensor(
             cute.make_layout((self.n_mma, 32 * self.zw), stride=(32 * self.zw, 1))
         )
@@ -1004,270 +1010,451 @@ class TLinear:
                 slots,
             )
         else:
-            bb = bid - self.a_ctas
-            m_tile = cutlass.min(bb // self.ksplit, self.m_tiles - 1)  # CTA column
-            valid = (
-                bb < self.m_tiles * self.ksplit
-            )  # padding CTAs only join cluster barriers
-            split = bb % self.ksplit
-            rank0 = bb % self.C - split  # cluster rank of this split group's split 0
-            j0 = split * self.per
-            nj = cutlass.min(self.per, self.total - j0)
-            if not valid:
-                nj = cutlass.Int32(0)
-            has_lora = j0 + nj > self.k_tiles
-            t0 = self.tile_of(m_tile, 0)
-            t1 = self.tile_of(m_tile, NA - 1)
-            thr = mma.get_slice(0)
-            gA0 = cute.local_tile(
-                ta,
-                cute.slice_(self.tiler if self.mx else self.tiler16, (None, 0, None)),
-                (t0, None, 0),
-            )
-            gA1 = cute.local_tile(
-                ta,
-                cute.slice_(self.tiler if self.mx else self.tiler16, (None, 0, None)),
-                (t1, None, 0),
-            )
-            gB = cute.local_tile(
-                tb,
-                cute.slice_(self.tiler if self.mx else self.tiler16, (0, None, None)),
-                (0, None, 0),
-            )
-            tAsA, tAgA0 = cpasync.tma_partition(
+            self.b_role(
+                bid,
+                tidx,
+                warp,
+                et,
+                mma,
+                mma_sfb,
+                mma16,
                 tma_a,
-                0,
-                one,
-                cute.group_modes(sA, 0, 3),
-                cute.group_modes(thr.partition_A(gA0), 0, 3),
-            )
-            _, tAgA1 = cpasync.tma_partition(
-                tma_a,
-                0,
-                one,
-                cute.group_modes(sA, 0, 3),
-                cute.group_modes(thr.partition_A(gA1), 0, 3),
-            )
-            tBsB, tBgB = cpasync.tma_partition(
+                ta,
                 tma_b,
-                0,
-                one,
-                cute.group_modes(sB, 0, 3),
-                cute.group_modes(thr.partition_B(gB), 0, 3),
-            )
-            gBM0 = cute.local_tile(
-                tbm, cute.slice_(self.tiler16, (None, 0, None)), (t0, None, 0)
-            )
-            gBM1 = cute.local_tile(
-                tbm, cute.slice_(self.tiler16, (None, 0, None)), (t1, None, 0)
-            )
-            tAsBM, tAgBM0 = cpasync.tma_partition(
+                tb,
+                tma_sfa,
+                tsfa,
+                tma_sfb,
+                tsfb,
                 tma_bm,
+                tbm,
+                tma_y,
+                ty,
+                tma_r,
+                trr,
+                sA,
+                sB,
+                sA16,
+                sB16,
+                sSFA,
+                sSFB,
+                sSFA_l,
+                sSFB_l,
+                sZd,
+                sO,
+                zrow,
+                tslot,
+                srstd,
+                full,
+                empty,
+                zready,
+                zfree,
+                acc_full,
+                tAcc,
+                tAcc16,
+                tAcc16b,
+                acc_ptr,
+                t2r,
+                src,
+                src_b,
+                coords,
+                r,
+                red,
+                z,
+                slots,
+                ranks,
+                scales,
+                ready,
+                epoch,
+                tr,
+                res,
+                gamma,
+                ss_out,
+                ss_in,
+                qx,
+                st,
+                one,
+            )
+        cute.arch.barrier()
+        if warp == 1:
+            cute.arch.relinquish_tmem_alloc_permit()
+            cute.arch.dealloc_tmem(acc_ptr, self.tmem_cols)
+        if cutlass.const_expr(not self.early_trigger):
+            if tidx == 0:
+                cute.arch.griddepcontrol_launch_dependents()
+
+    @cute.jit
+    def b_role(
+        self,
+        bid,
+        tidx,
+        warp,
+        et,
+        mma,
+        mma_sfb,
+        mma16,
+        tma_a,
+        ta,
+        tma_b,
+        tb,
+        tma_sfa,
+        tsfa,
+        tma_sfb,
+        tsfb,
+        tma_bm,
+        tbm,
+        tma_y,
+        ty,
+        tma_r,
+        trr,
+        sA,
+        sB,
+        sA16,
+        sB16,
+        sSFA,
+        sSFB,
+        sSFA_l,
+        sSFB_l,
+        sZd,
+        sO,
+        zrow,
+        tslot,
+        srstd,
+        full,
+        empty,
+        zready,
+        zfree,
+        acc_full,
+        tAcc,
+        tAcc16,
+        tAcc16b,
+        acc_ptr,
+        t2r,
+        src,
+        src_b,
+        coords,
+        r,
+        red,
+        z,
+        slots,
+        ranks,
+        scales,
+        ready,
+        epoch,
+        tr,
+        res,
+        gamma,
+        ss_out,
+        ss_in,
+        qx,
+        st,
+        one,
+    ):
+        S = self.stages
+        NA = self.nacc
+        bb = bid - self.a_ctas
+        col_id = bb // self.ksplit
+        n_tile = cutlass.min(col_id // self.m_tiles, self.n_tiles - 1)
+        m_tile = col_id % self.m_tiles  # CTA column
+        valid = bb < self.n_tiles * self.m_tiles * self.ksplit
+        t_off = n_tile * self.tile_t
+        t_len = cutlass.min(self.tile_t, self.T - t_off)
+        split = bb % self.ksplit
+        rank0 = bb % self.C - split  # cluster rank of this split group's split 0
+        j0 = split * self.per
+        nj = cutlass.min(self.per, self.total - j0)
+        if not valid:
+            nj = cutlass.Int32(0)
+        has_lora = j0 + nj > self.k_tiles
+        t0 = self.tile_of(m_tile, 0)
+        t1 = self.tile_of(m_tile, NA - 1)
+        thr = mma.get_slice(0)
+        gA0 = cute.local_tile(
+            ta,
+            cute.slice_(self.tiler if self.mx else self.tiler16, (None, 0, None)),
+            (t0, None, 0),
+        )
+        gA1 = cute.local_tile(
+            ta,
+            cute.slice_(self.tiler if self.mx else self.tiler16, (None, 0, None)),
+            (t1, None, 0),
+        )
+        gB = cute.local_tile(
+            tb,
+            cute.slice_(self.tiler if self.mx else self.tiler16, (0, None, None)),
+            (n_tile, None, 0),
+        )
+        tAsA, tAgA0 = cpasync.tma_partition(
+            tma_a,
+            0,
+            one,
+            cute.group_modes(sA, 0, 3),
+            cute.group_modes(thr.partition_A(gA0), 0, 3),
+        )
+        _, tAgA1 = cpasync.tma_partition(
+            tma_a,
+            0,
+            one,
+            cute.group_modes(sA, 0, 3),
+            cute.group_modes(thr.partition_A(gA1), 0, 3),
+        )
+        tBsB, tBgB = cpasync.tma_partition(
+            tma_b,
+            0,
+            one,
+            cute.group_modes(sB, 0, 3),
+            cute.group_modes(thr.partition_B(gB), 0, 3),
+        )
+        gBM0 = cute.local_tile(
+            tbm, cute.slice_(self.tiler16, (None, 0, None)), (t0, None, 0)
+        )
+        gBM1 = cute.local_tile(
+            tbm, cute.slice_(self.tiler16, (None, 0, None)), (t1, None, 0)
+        )
+        tAsBM, tAgBM0 = cpasync.tma_partition(
+            tma_bm,
+            0,
+            one,
+            cute.group_modes(sA16, 0, 3),
+            cute.group_modes(mma16.get_slice(0).partition_A(gBM0), 0, 3),
+        )
+        _, tAgBM1 = cpasync.tma_partition(
+            tma_bm,
+            0,
+            one,
+            cute.group_modes(sA16, 0, 3),
+            cute.group_modes(mma16.get_slice(0).partition_A(gBM1), 0, 3),
+        )
+        tAsSFA = tAgSFA = tBsSFB = tBgSFB = tAsA  # placeholders (BF16)
+        if cutlass.const_expr(self.mx):
+            gSFA = cute.local_tile(
+                tsfa, cute.slice_(self.tiler, (None, 0, None)), (t0, None, 0)
+            )
+            gSFB = cute.local_tile(
+                tsfb, cute.slice_(self.tiler_sfb, (0, None, None)), (0, None, 0)
+            )
+            tAsSFA, tAgSFA = cpasync.tma_partition(
+                tma_sfa,
                 0,
                 one,
-                cute.group_modes(sA16, 0, 3),
-                cute.group_modes(mma16.get_slice(0).partition_A(gBM0), 0, 3),
+                cute.group_modes(sSFA, 0, 3),
+                cute.group_modes(thr.partition_A(gSFA), 0, 3),
             )
-            _, tAgBM1 = cpasync.tma_partition(
-                tma_bm,
+            tAsSFA = cute.filter_zeros(tAsSFA)
+            tAgSFA = cute.filter_zeros(tAgSFA)
+            tBsSFB, tBgSFB = cpasync.tma_partition(
+                tma_sfb,
                 0,
                 one,
-                cute.group_modes(sA16, 0, 3),
-                cute.group_modes(mma16.get_slice(0).partition_A(gBM1), 0, 3),
+                cute.group_modes(sSFB, 0, 3),
+                cute.group_modes(mma_sfb.get_slice(0).partition_B(gSFB), 0, 3),
             )
-            tAsSFA = tAgSFA = tBsSFB = tBgSFB = tAsA  # placeholders (BF16)
-            if cutlass.const_expr(self.mx):
-                gSFA = cute.local_tile(
-                    tsfa, cute.slice_(self.tiler, (None, 0, None)), (t0, None, 0)
-                )
-                gSFB = cute.local_tile(
-                    tsfb, cute.slice_(self.tiler_sfb, (0, None, None)), (0, None, 0)
-                )
-                tAsSFA, tAgSFA = cpasync.tma_partition(
-                    tma_sfa,
-                    0,
-                    one,
-                    cute.group_modes(sSFA, 0, 3),
-                    cute.group_modes(thr.partition_A(gSFA), 0, 3),
-                )
-                tAsSFA = cute.filter_zeros(tAsSFA)
-                tAgSFA = cute.filter_zeros(tAgSFA)
-                tBsSFB, tBgSFB = cpasync.tma_partition(
-                    tma_sfb,
-                    0,
-                    one,
-                    cute.group_modes(sSFB, 0, 3),
-                    cute.group_modes(mma_sfb.get_slice(0).partition_B(gSFB), 0, 3),
-                )
-                tBsSFB = cute.filter_zeros(tBsSFB)
-                tBgSFB = cute.filter_zeros(tBgSFB)
-            if valid & (warp == 0):
-                with cute.arch.elect_one():
-                    cpasync.prefetch_descriptor(tma_a)
-                    cpasync.prefetch_descriptor(tma_b)
-                    cpasync.prefetch_descriptor(tma_bm)
-                pre = cutlass.min(nj, S)
-                for i in cutlass.range(
-                    pre, unroll=1
-                ):  # weights before the dependency wait
-                    self.issue_w(
-                        j0 + i,
-                        i,
-                        full,
-                        zfree,
-                        tma_a,
-                        tAgA0,
-                        tAgA1,
-                        tAsA,
-                        tma_sfa,
-                        tAgSFA,
-                        tAsSFA,
-                        tma_bm,
-                        tAgBM0,
-                        tAgBM1,
-                        tAsBM,
-                    )
-                cute.arch.griddepcontrol_wait()
-                if tidx == 0:
-                    self._m1(tr, bid)
-                for i in cutlass.range(pre, unroll=1):
-                    self.issue_x(
-                        j0 + i, i, full, tma_b, tBgB, tBsB, tma_sfb, tBgSFB, tBsSFB
-                    )
-                for kt in cutlass.range(S, nj, unroll=1):
-                    s = kt % S
-                    cute.arch.mbarrier_wait(empty + s, (kt // S - 1) % 2)
-                    self.issue_w(
-                        j0 + kt,
-                        s,
-                        full,
-                        zfree,
-                        tma_a,
-                        tAgA0,
-                        tAgA1,
-                        tAsA,
-                        tma_sfa,
-                        tAgSFA,
-                        tAsSFA,
-                        tma_bm,
-                        tAgBM0,
-                        tAgBM1,
-                        tAsBM,
-                    )
-                    self.issue_x(
-                        j0 + kt, s, full, tma_b, tBgB, tBsB, tma_sfb, tBgSFB, tBsSFB
-                    )
-                if cutlass.const_expr(self.early_trigger):
-                    with cute.arch.elect_one():
-                        cute.arch.griddepcontrol_launch_dependents()
-            elif valid & (warp == 1):
-                self.mma_warp(
-                    mma,
-                    mma16,
-                    sA,
-                    sB,
-                    sA16,
-                    sB16,
-                    sSFA_l,
-                    sSFB_l,
+            tBsSFB = cute.filter_zeros(tBsSFB)
+            tBgSFB = cute.filter_zeros(tBgSFB)
+        if valid & (warp == 0):
+            with cute.arch.elect_one():
+                cpasync.prefetch_descriptor(tma_a)
+                cpasync.prefetch_descriptor(tma_b)
+                cpasync.prefetch_descriptor(tma_bm)
+            pre = cutlass.min(nj, S)
+            for i in cutlass.range(pre, unroll=1):  # weights before the dependency wait
+                self.issue_w(
+                    j0 + i,
+                    i,
                     full,
-                    empty,
-                    zready,
-                    acc_full,
-                    tAcc,
-                    tAcc16,
-                    tAcc16b,
-                    acc_ptr,
-                    j0,
-                    nj,
-                    st,
-                    tr,
-                    bid,
-                    sZd,
+                    zfree,
+                    tma_a,
+                    tAgA0,
+                    tAgA1,
+                    tAsA,
+                    tma_sfa,
+                    tAgSFA,
+                    tAsSFA,
+                    tma_bm,
+                    tAgBM0,
+                    tAgBM1,
+                    tAsBM,
                 )
-            elif valid & (warp >= 4):
-                cute.arch.griddepcontrol_wait()  # inputs of the previous grid (slots, ss, res)
-                if cutlass.const_expr(self.epi == "qkv"):
-                    self.stage_qconst(qx, m_tile, et)
-                if cutlass.const_expr(self.in_rstd):
-                    self.compute_rstd(
-                        ss_in, srstd, et
-                    )  # ends with a warpgroup-1 barrier
-                elif cutlass.const_expr(self.epi == "qkv"):
-                    named_barrier(2, 128)  # staged QKV constants visible to warpgroup 1
-                if cutlass.const_expr(self.in_rstd or self.epi == "qkv"):
-                    named_barrier_arrive(7, 256)  # warpgroup 0 may read srstd / qconst
-                if cutlass.const_expr(self.zded):
-                    if has_lora:
-                        self.build_zblk_direct(
-                            st,
-                            z,
-                            slots,
-                            ranks,
-                            scales,
-                            ready,
-                            epoch,
-                            tslot,
-                            bid,
-                            m_tile,
-                            et,
-                        )
-                        if et == 0:
-                            self._m5(tr, bid)
-                            cute.arch.mbarrier_arrive(
-                                zready
-                            )  # zready[0]: the dedicated Zblk
-                elif has_lora:
-                    self.build_zrow(
+            cute.arch.griddepcontrol_wait()
+            if tidx == 0:
+                self._m1(tr, bid)
+            for i in cutlass.range(pre, unroll=1):
+                self.issue_x(
+                    j0 + i, i, full, tma_b, tBgB, tBsB, tma_sfb, tBgSFB, tBsSFB
+                )
+            for kt in cutlass.range(S, nj, unroll=1):
+                s = kt % S
+                cute.arch.mbarrier_wait(empty + s, (kt // S - 1) % 2)
+                self.issue_w(
+                    j0 + kt,
+                    s,
+                    full,
+                    zfree,
+                    tma_a,
+                    tAgA0,
+                    tAgA1,
+                    tAsA,
+                    tma_sfa,
+                    tAgSFA,
+                    tAsSFA,
+                    tma_bm,
+                    tAgBM0,
+                    tAgBM1,
+                    tAsBM,
+                )
+                self.issue_x(
+                    j0 + kt, s, full, tma_b, tBgB, tBsB, tma_sfb, tBgSFB, tBsSFB
+                )
+            if cutlass.const_expr(self.early_trigger):
+                with cute.arch.elect_one():
+                    cute.arch.griddepcontrol_launch_dependents()
+        elif valid & (warp == 1):
+            self.mma_warp(
+                mma,
+                mma16,
+                sA,
+                sB,
+                sA16,
+                sB16,
+                sSFA_l,
+                sSFB_l,
+                full,
+                empty,
+                zready,
+                acc_full,
+                tAcc,
+                tAcc16,
+                tAcc16b,
+                acc_ptr,
+                j0,
+                nj,
+                st,
+                tr,
+                bid,
+                sZd,
+            )
+        elif valid & (warp >= 4):
+            cute.arch.griddepcontrol_wait()  # inputs of the previous grid (slots, ss, res)
+            if cutlass.const_expr(self.epi == "qkv"):
+                self.stage_qconst(qx, m_tile, t_off, t_len, et)
+            if cutlass.const_expr(self.in_rstd):
+                self.compute_rstd(
+                    ss_in, srstd, t_off, t_len, et
+                )  # ends with a warpgroup-1 barrier
+            elif cutlass.const_expr(self.epi == "qkv"):
+                named_barrier(2, 128)  # staged QKV constants visible to warpgroup 1
+            if cutlass.const_expr(self.in_rstd or self.epi == "qkv"):
+                named_barrier_arrive(7, 256)  # warpgroup 0 may read srstd / qconst
+            if cutlass.const_expr(self.zded):
+                if has_lora:
+                    self.build_zblk_direct(
+                        st,
                         z,
                         slots,
                         ranks,
                         scales,
                         ready,
                         epoch,
-                        zrow,
                         tslot,
                         bid,
                         m_tile,
+                        t_off,
+                        t_len,
                         et,
                     )
                     if et == 0:
                         self._m5(tr, bid)
-                    # Zblk for each LoRA use goes into the activation half of its stage once the
-                    # producer reports the stage drained (zfree). A stage's LoRA uses come in
-                    # order and each needs the previous one consumed, so the phase is the count
-                    # of earlier LoRA uses of that stage.
-                    first = cutlass.max(j0, self.k_tiles)
-                    for idx in cutlass.range(first, j0 + nj, unroll=1):
-                        kt = idx - j0
-                        s = kt % S
-                        cute.arch.mbarrier_wait(
-                            zfree + s, ((kt - (first - j0)) // S) % 2
-                        )
-                        u = idx - self.k_tiles
-                        if cutlass.const_expr(self.split_lora):
-                            self.write_zblk(st, s, zrow, tslot, u // NA, u % NA, et)
-                        else:
-                            self.write_zblk(st, s, zrow, tslot, u, 0, et)
-                        fence_proxy_async()
-                        named_barrier(2, 128)
-                        if et == 0:
-                            cute.arch.mbarrier_arrive(zready + s)
+                        cute.arch.mbarrier_arrive(
+                            zready
+                        )  # zready[0]: the dedicated Zblk
+            elif has_lora:
+                self.build_zrow(
+                    z,
+                    slots,
+                    ranks,
+                    scales,
+                    ready,
+                    epoch,
+                    zrow,
+                    tslot,
+                    bid,
+                    m_tile,
+                    t_off,
+                    t_len,
+                    et,
+                )
+                if et == 0:
+                    self._m5(tr, bid)
+                # Zblk for each LoRA use goes into the activation half of its stage once the
+                # producer reports the stage drained (zfree). A stage's LoRA uses come in
+                # order and each needs the previous one consumed, so the phase is the count
+                # of earlier LoRA uses of that stage.
+                first = cutlass.max(j0, self.k_tiles)
+                for idx in cutlass.range(first, j0 + nj, unroll=1):
+                    kt = idx - j0
+                    s = kt % S
+                    cute.arch.mbarrier_wait(zfree + s, ((kt - (first - j0)) // S) % 2)
+                    u = idx - self.k_tiles
+                    if cutlass.const_expr(self.split_lora):
+                        self.write_zblk(st, s, zrow, tslot, u // NA, u % NA, et)
+                    else:
+                        self.write_zblk(st, s, zrow, tslot, u, 0, et)
+                    fence_proxy_async()
+                    named_barrier(2, 128)
                     if et == 0:
-                        self._m6(tr, bid)
-            if cutlass.const_expr(self.in_rstd or self.epi == "qkv"):
-                if valid & (warp < 4):
-                    named_barrier_n(7, 256)  # srstd / qconst written by warpgroup 1
+                        cute.arch.mbarrier_arrive(zready + s)
+                if et == 0:
+                    self._m6(tr, bid)
+        if cutlass.const_expr(self.in_rstd or self.epi == "qkv"):
+            if valid & (warp < 4):
+                named_barrier_n(7, 256)  # srstd / qconst written by warpgroup 1
+        if valid:
+            wg = warp // 4
+            cute.arch.mbarrier_wait(acc_full, 0)
+            self.epilogue(
+                m_tile,
+                n_tile,
+                t_off,
+                t2r,
+                src,
+                src_b,
+                coords,
+                r,
+                red,
+                sO,
+                tma_y,
+                ty,
+                tma_r,
+                trr,
+                res,
+                gamma,
+                ss_out,
+                srstd,
+                qx,
+                et,
+                tr,
+                bid,
+                wg,
+            )
+            if (et == 0) & (wg == 1):
+                self._m7(tr, bid)
+        if cutlass.const_expr(self.ksplit > 1):
+            cute.arch.cluster_arrive()
+            cute.arch.cluster_wait()
+            if cutlass.const_expr(self.bulk):
+                if valid & (warp >= 4) & (et == 0):
+                    self.push_partials(st, split, rank0)
             if valid:
                 wg = warp // 4
-                cute.arch.mbarrier_wait(acc_full, 0)
-                self.epilogue(
+                if (et == 0) & (wg == 1):
+                    self._m6(tr, bid)  # split-K reduction starts (all splits parked)
+                self.reduce_store(
                     m_tile,
-                    t2r,
-                    src,
-                    src_b,
+                    n_tile,
+                    t_off,
+                    split,
+                    rank0,
                     coords,
-                    r,
                     red,
                     sO,
                     tma_y,
@@ -1282,55 +1469,13 @@ class TLinear:
                     et,
                     tr,
                     bid,
+                    st,
                     wg,
                 )
                 if (et == 0) & (wg == 1):
-                    self._m7(tr, bid)
-            if cutlass.const_expr(self.ksplit > 1):
-                cute.arch.cluster_arrive()
-                cute.arch.cluster_wait()
-                if cutlass.const_expr(self.bulk):
-                    if valid & (warp >= 4) & (et == 0):
-                        self.push_partials(st, split, rank0)
-                if valid:
-                    wg = warp // 4
-                    if (et == 0) & (wg == 1):
-                        self._m6(
-                            tr, bid
-                        )  # split-K reduction starts (all splits parked)
-                    self.reduce_store(
-                        m_tile,
-                        split,
-                        rank0,
-                        coords,
-                        red,
-                        sO,
-                        tma_y,
-                        ty,
-                        tma_r,
-                        trr,
-                        res,
-                        gamma,
-                        ss_out,
-                        srstd,
-                        qx,
-                        et,
-                        tr,
-                        bid,
-                        st,
-                        wg,
-                    )
-                    if (et == 0) & (wg == 1):
-                        self._m7(tr, bid)  # reduced chunks stored
-                cute.arch.cluster_arrive()
-                cute.arch.cluster_wait()
-        cute.arch.barrier()
-        if warp == 1:
-            cute.arch.relinquish_tmem_alloc_permit()
-            cute.arch.dealloc_tmem(acc_ptr, self.tmem_cols)
-        if cutlass.const_expr(not self.early_trigger):
-            if tidx == 0:
-                cute.arch.griddepcontrol_launch_dependents()
+                    self._m7(tr, bid)  # reduced chunks stored
+            cute.arch.cluster_arrive()
+            cute.arch.cluster_wait()
 
     @cute.jit
     def _m0(self, tr: cute.Tensor, bid):
@@ -1697,8 +1842,12 @@ class TLinear:
         C = self.C
         rank = bid % C
         cl = bid // C
-        a_m = cl // self.q
-        qi = cl % self.q
+        a_n = cl // (self.a_mtiles * self.q)
+        rem = cl % (self.a_mtiles * self.q)
+        a_m = rem // self.q
+        qi = rem % self.q
+        t_off = a_n * self.tile_t
+        t_len = cutlass.min(self.tile_t, self.T - t_off)
         kk0 = (qi * C + rank) * self.a_per
         nka = cutlass.min(self.a_per, self.a_ktiles - kk0)
         one = cute.make_layout(1)
@@ -1707,7 +1856,7 @@ class TLinear:
             taa, cute.slice_(self.tiler16, (None, 0, None)), (a_m, None, 0)
         )
         gXB = cute.local_tile(
-            txb, cute.slice_(self.tiler16, (0, None, None)), (0, None, 0)
+            txb, cute.slice_(self.tiler16, (0, None, None)), (a_n, None, 0)
         )
         tAsAA, tAgAA = cpasync.tma_partition(
             tma_aa,
@@ -1792,7 +1941,7 @@ class TLinear:
         sv = cute.make_rmem_tensor(cute.make_layout(per_thread), cutlass.Int32)
         if warp >= 4:
             cute.arch.griddepcontrol_wait()  # slots may come from the previous grid
-            self.a_slots(slots, rank, et, sv)
+            self.a_slots(slots, rank, t_off, t_len, et, sv)
             # all MMAs done => the ring is drained: park the FP32 partial there
             cute.arch.mbarrier_wait(acc_full, 0)
             if et == 0:
@@ -1804,30 +1953,34 @@ class TLinear:
                     m, t = cd[i]
                     red[m, t, 0] = r[i]
             cute.arch.fence_view_async_tmem_load()
-        cute.arch.cluster_arrive()
-        cute.arch.cluster_wait()
+        if cutlass.const_expr(C > 1):
+            cute.arch.cluster_arrive()
+            cute.arch.cluster_wait()
+        elif warp >= 4:
+            named_barrier(1, 128)
         if warp >= 4:
             if et == 0:
                 self._m5(tr, bid)
-            self.a_reduce(red, z, sv, a_m, qi, rank, et)
+            self.a_reduce(red, z, sv, a_m, qi, rank, t_off, et)
             named_barrier(
                 1, 128
             )  # all compact-row stores of this CTA precede the release
             if et == 0:
                 atomic_add_acq_rel(ready.iterator, cutlass.Int32(1))
                 self._m6(tr, bid)
-        cute.arch.cluster_arrive()  # peers have finished reading this CTA's partial
-        cute.arch.cluster_wait()
+        if cutlass.const_expr(C > 1):
+            cute.arch.cluster_arrive()  # peers have finished reading this CTA's partial
+            cute.arch.cluster_wait()
 
     @cute.jit
     def a_tasks(self):
         SW = self.slices * 32
         groups = SW // 4
-        per_rank = (self.T + self.C - 1) // self.C
+        per_rank = (self.tile_t + self.C - 1) // self.C
         return groups, per_rank * groups, (per_rank * groups + 127) // 128
 
     @cute.jit
-    def a_slots(self, slots, rank, et, sv):
+    def a_slots(self, slots, rank, t_off, t_len, et, sv):
         """Slot of each of this thread's reduction tasks (-1: nothing to write), read before
         the cluster barrier so the reduction does not wait on it."""
         groups, tasks, per_thread = self.a_tasks()
@@ -1835,17 +1988,17 @@ class TLinear:
             task = et + i * 128
             t = rank + self.C * (task // groups)
             v = cutlass.Int32(-1)
-            if (task < tasks) & (t < self.T):
-                v = slots[t]
+            if (task < tasks) & (t < t_len):
+                v = slots[t_off + t]
                 if (v < 0) | (v >= self.n_slots):
                     v = cutlass.Int32(-1)
             sv[i] = v
 
     @cute.jit
-    def a_reduce(self, red, z, sv, a_m, qi, rank, et):
+    def a_reduce(self, red, z, sv, a_m, qi, rank, t_off, et):
         """Rank `rank` handles tokens t = rank, rank + C, ...: for each 4-row group of the
         token's own slot rows (slot*SW .. +SW, SW = slices*32) that lies in this 128-row block,
-        sum the C parked partials (ranks in order) and store them to z[qi, t, 4g : 4g+4].
+        sum the C parked partials (ranks in order) and store them to z[qi, t_off + t, 4g : +4].
         Every task's DSMEM loads are issued before any sum (clamped address when idle)."""
         C = self.C
         SW = self.slices * 32
@@ -1865,10 +2018,15 @@ class TLinear:
             if ok:
                 live[i] = cutlass.Int32(1)
                 addr = red_base + (t * 128 + row) * 4
-            for p in cutlass.range_constexpr(C):
-                v4 = dsmem_load4(addr, cutlass.Int32(p))
+            if cutlass.const_expr(C == 1):
+                v4 = ld_shared_v4f(addr)
                 for e in cutlass.range_constexpr(4):
-                    parts[i, p, e] = v4[e]
+                    parts[i, 0, e] = v4[e]
+            else:
+                for p in cutlass.range_constexpr(C):
+                    v4 = dsmem_load4(addr, cutlass.Int32(p))
+                    for e in cutlass.range_constexpr(4):
+                        parts[i, p, e] = v4[e]
         for i in cutlass.range_constexpr(per_thread):
             if live[i] != 0:
                 task = et + i * 128
@@ -1880,7 +2038,8 @@ class TLinear:
                         v = v + parts[i, p, e]
                     acc[e] = v
                 st_global_v4f(
-                    z.iterator + cute.crd2idx((qi, t, task % groups * 4), z.layout),
+                    z.iterator
+                    + cute.crd2idx((qi, t_off + t, task % groups * 4), z.layout),
                     [acc[0], acc[1], acc[2], acc[3]],
                 )
 
@@ -1894,13 +2053,13 @@ class TLinear:
         return sid
 
     @cute.jit
-    def fill_tslot(self, slots, tslot, et):
+    def fill_tslot(self, slots, tslot, t_off, t_len, et):
         for i in cutlass.range_constexpr((self.n_mma + 127) // 128):
             n = et + i * 128
             if n < self.n_mma:
                 v = cutlass.Int32(-1)
-                if n < self.T:
-                    v = slots[n]
+                if n < t_len:
+                    v = slots[t_off + n]
                     if (v < 0) | (v >= self.n_slots):
                         v = cutlass.Int32(-1)
                 tslot[n] = v
@@ -1941,18 +2100,30 @@ class TLinear:
 
     @cute.jit
     def build_zrow(
-        self, z, slots, ranks, scales, ready, epoch, zrow, tslot, bid, m_tile, et
+        self,
+        z,
+        slots,
+        ranks,
+        scales,
+        ready,
+        epoch,
+        zrow,
+        tslot,
+        bid,
+        m_tile,
+        t_off,
+        t_len,
+        et,
     ):
         """zrow[t, a*32 + r] = bf16(scale[slot] * sum_p z[p, t, sid_a*32 + r]) for r <
         rank(slot), else 0, for tokens with an adapter, for each slice a this CTA's LoRA uses
         (zw of them). Also the per-token slot table (-1 = no adapter: Zblk rows stay zero)."""
-        T = self.T
         ZW = self.zw
-        self.fill_tslot(slots, tslot, et)
+        self.fill_tslot(slots, tslot, t_off, t_len, et)
         self.wait_ready(ready, epoch, bid, et)
         named_barrier(2, 128)
         zrow_base = cutlass.Int32(zrow.iterator.toint())
-        tasks = (T * 4 * ZW + 127) // 128  # (token, slice, 8-rank group)
+        tasks = (self.tile_t * 4 * ZW + 127) // 128  # (token, slice, 8-rank group)
         fly = self.inflight
         for i0 in cutlass.range_constexpr(
             0, tasks, fly
@@ -1963,12 +2134,12 @@ class TLinear:
             )
             for b2 in cutlass.range_constexpr(nb):
                 task = et + (i0 + b2) * 128
-                n = cutlass.min(task // (4 * ZW), T - 1)
+                n = cutlass.min(task // (4 * ZW), t_len - 1)
                 a = task // 4 % ZW
                 sid = self.sid_of(self.tile_of(m_tile, a))
                 col = sid * 32 + task % 4 * 8
                 for p in cutlass.range_constexpr(self.q):
-                    base = z.iterator + cute.crd2idx((p, n, col), z.layout)
+                    base = z.iterator + cute.crd2idx((p, t_off + n, col), z.layout)
                     lo = load_cg4(base)
                     hi = load_cg4(base + 4)
                     for j in cutlass.range_constexpr(4):
@@ -1979,7 +2150,7 @@ class TLinear:
                 n = task // (4 * ZW)
                 a = task // 4 % ZW
                 rq = task % 4 * 8
-                if n < T:
+                if n < t_len:
                     sl = tslot[n]
                     if sl >= 0:
                         words = self.z_words(vals, b2, rq, ranks[sl], scales[sl])
@@ -1990,14 +2161,26 @@ class TLinear:
 
     @cute.jit
     def build_zblk_direct(
-        self, st, z, slots, ranks, scales, ready, epoch, tslot, bid, m_tile, et
+        self,
+        st,
+        z,
+        slots,
+        ranks,
+        scales,
+        ready,
+        epoch,
+        tslot,
+        bid,
+        m_tile,
+        t_off,
+        t_len,
+        et,
     ):
         """Dedicated Zblk (lora_tiles x [n_mma, 64] BF16, SW128 K-major). Zero it and fill the
         slot table before waiting for LoRA-A (zeros do not depend on Z). Then for each token
         with an adapter write its 4 non-zero 16-byte chunks: chunk q of token n holds
         bf16(scale * sum_p z[p, n, sid*32 + 8q : +8]) (rank masked) in tile slot // 2, k-group
         (slot % 2)*4 + q, at n*128 + ((g ^ (n&7)) << 4) in that tile."""
-        T = self.T
         sid = self.sid_of(self.tile_of(m_tile, 0))
         base = cutlass.Int32(st.sZd.data_ptr().toint())
         zero = cutlass.Int32(0)
@@ -2006,10 +2189,10 @@ class TLinear:
             w = et + i * 128
             if w < words16:
                 st_shared_v4(base + w * 16, [zero, zero, zero, zero])
-        self.fill_tslot(slots, tslot, et)
+        self.fill_tslot(slots, tslot, t_off, t_len, et)
         self.wait_ready(ready, epoch, bid, et)
         named_barrier(2, 128)  # zero fill done before any value lands
-        tasks = (T * 4 + 127) // 128
+        tasks = (self.tile_t * 4 + 127) // 128
         tile = self.n_mma * 128
         fly = self.inflight
         for i0 in cutlass.range_constexpr(
@@ -2021,10 +2204,10 @@ class TLinear:
             )
             for b2 in cutlass.range_constexpr(nb):
                 task = et + (i0 + b2) * 128
-                n = cutlass.min(task // 4, T - 1)
+                n = cutlass.min(task // 4, t_len - 1)
                 col = sid * 32 + task % 4 * 8
                 for p in cutlass.range_constexpr(self.q):
-                    ptr = z.iterator + cute.crd2idx((p, n, col), z.layout)
+                    ptr = z.iterator + cute.crd2idx((p, t_off + n, col), z.layout)
                     lo = load_cg4(ptr)
                     hi = load_cg4(ptr + 4)
                     for j in cutlass.range_constexpr(4):
@@ -2034,7 +2217,7 @@ class TLinear:
                 task = et + (i0 + b2) * 128
                 n = task // 4
                 q = task % 4
-                if n < T:
+                if n < t_len:
                     sl = tslot[n]
                     if sl >= 0:
                         words = self.z_words(vals, b2, q * 8, ranks[sl], scales[sl])
@@ -2075,17 +2258,18 @@ class TLinear:
                     st_shared_v4(stage + n * rb + ((g ^ ((n >> 1) & 3)) << 4), w)
 
     @cute.jit
-    def compute_rstd(self, ss_in, srstd, et):
-        """srstd[t] = rsqrt(sum_c ss_in[t, c] / K + eps) (partials summed in order)."""
+    def compute_rstd(self, ss_in, srstd, t_off, t_len, et):
+        """srstd[t] = rsqrt(sum_c ss_in[t_off + t, c] / K + eps) (partials summed in order)."""
         npart = self.K // 128
         for i in cutlass.range_constexpr((self.n_mma + 127) // 128):
             t = et + i * 128
             if t < self.n_mma:
                 acc = cutlass.Float32(0)
-                if t < self.T:
+                if t < t_len:
                     for p in cutlass.range_constexpr(npart // 4):
                         v4 = load_cg4(
-                            ss_in.iterator + cute.crd2idx((t, p * 4), ss_in.layout)
+                            ss_in.iterator
+                            + cute.crd2idx((t_off + t, p * 4), ss_in.layout)
                         )
                         for e in cutlass.range_constexpr(4):
                             acc = acc + v4[e]
@@ -2097,6 +2281,8 @@ class TLinear:
     def epilogue(
         self,
         m_tile,
+        n_tile,
+        t_off,
         t2r,
         src,
         src_b,
@@ -2150,6 +2336,8 @@ class TLinear:
                         self._m8(tr, bid)  # first chunk in registers
                     self.finish_chunk(
                         c,
+                        n_tile,
+                        t_off,
                         (c // 2) * self.units,
                         vals,
                         m_tile,
@@ -2203,6 +2391,8 @@ class TLinear:
     def reduce_store(
         self,
         m_tile,
+        n_tile,
+        t_off,
         split,
         rank0,
         coords,
@@ -2291,6 +2481,8 @@ class TLinear:
                         vals[a, j] = v
                 self.finish_chunk(
                     c,
+                    n_tile,
+                    t_off,
                     (c // KS // 2) * self.units,
                     vals,
                     m_tile,
@@ -2320,6 +2512,8 @@ class TLinear:
     def finish_chunk(
         self,
         c,
+        n_tile,
+        t_off,
         n0,
         vals,
         m_tile,
@@ -2337,11 +2531,12 @@ class TLinear:
         et,
         wg,
     ):
-        """vals[a, j]: FP32 accumulator a, feature m of this CTA's tile, token c*chunk + j.
+        """vals[a, j]: FP32 accumulator a, feature m of this CTA's tile, token t_off + c*chunk + j.
         n0: this chunk's first staging-unit number (selects the buffer, orders reuse)."""
         NA = self.nacc
         CH = self.chunk
         bf = cutlass.BFloat16
+        c_global = n_tile * self.n_chunks + c
         if cutlass.const_expr(self.in_rstd):
             for j in cutlass.range_constexpr(CH):
                 sr = srstd[c * CH + j]
@@ -2354,9 +2549,11 @@ class TLinear:
                 self.stage_chunk(n, et, wg)
                 for j in cutlass.range_constexpr(CH):
                     sO[(j, m, buf)] = vals[a, j].to(bf)
-                self.store_unit(tma_y, ty, c, self.tile_of(m_tile, a), buf, sO, et, wg)
+                self.store_unit(
+                    tma_y, ty, c_global, self.tile_of(m_tile, a), buf, sO, et, wg
+                )
         elif cutlass.const_expr(self.epi == "qkv"):
-            self.qkv_chunk(c, vals, m_tile, m, qx, et, wg)
+            self.qkv_chunk(c, t_off, vals, m_tile, m, qx, et, wg)
         elif cutlass.const_expr(self.epi == "silu_mul"):
             buf = wg * self.obuf + n0 % self.obuf
             self.stage_chunk(n0, et, wg)
@@ -2369,21 +2566,21 @@ class TLinear:
                     )
                     * vals[1, j]
                 ).to(bf)
-            self.store_unit(tma_y, ty, c, m_tile, buf, sO, et, wg)
+            self.store_unit(tma_y, ty, c_global, m_tile, buf, sO, et, wg)
         else:  # resnorm
             col = m_tile * 128 + m
             gv = gamma[col]
             buf = wg * self.obuf + n0 % self.obuf
             self.stage_chunk(n0, et, wg)
             for j in cutlass.range_constexpr(CH):
-                t = c * CH + j
+                t = t_off + c * CH + j
                 rv = cutlass.Float32(0)
                 if t < self.T:
                     rv = res[t, col].to(cutlass.Float32)
                 hb = (rv + vals[0, j]).to(bf)
                 sO[(j, m, buf)] = hb
                 vals[0, j] = hb.to(cutlass.Float32) * gv
-            self.store_unit(tma_r, trr, c, m_tile, buf, sO, et, wg)
+            self.store_unit(tma_r, trr, c_global, m_tile, buf, sO, et, wg)
             # per-token sum of squares of the stored (BF16) h over this tile's 128 features
             warp = et // 32
             lane = et % 32
@@ -2394,7 +2591,7 @@ class TLinear:
                     hv = sO[(j, lane * 4 + e, buf)].to(cutlass.Float32)
                     s2 = s2 + hv * hv
                 s2 = warp_sum(s2)
-                t = c * CH + j
+                t = t_off + c * CH + j
                 if (lane == 0) & (t < self.T):
                     ss_out[t, m_tile] = s2
             n1 = n0 + 1
@@ -2402,10 +2599,10 @@ class TLinear:
             self.stage_chunk(n1, et, wg)
             for j in cutlass.range_constexpr(CH):
                 sO[(j, m, buf1)] = vals[0, j].to(bf)
-            self.store_unit(tma_y, ty, c, m_tile, buf1, sO, et, wg)
+            self.store_unit(tma_y, ty, c_global, m_tile, buf1, sO, et, wg)
 
     @cute.jit
-    def stage_qconst(self, qx, head, et):
+    def stage_qconst(self, qx, head, t_off, t_len, et):
         """SMEM copies the QKV epilogue needs per token (position, cache slot) and per feature
         (this head's q or k norm weight), loaded while the main loop runs."""
         qn_w, kn_w, cs, pos, kc, vc, loc, qo, gate_o, axis, qs0, qc = qx
@@ -2421,23 +2618,30 @@ class TLinear:
                 p1 = cutlass.Int32(0)
                 p2 = cutlass.Int32(0)
                 l = cutlass.Int32(-1)
-                if t < self.T:
-                    l64 = cutlass.Int64(loc[t])
+                if t < t_len:
+                    tg = t_off + t
+                    l64 = cutlass.Int64(loc[tg])
                     if (l64 >= 0) & (l64 < n_slots):
                         l = cutlass.Int32(l64)
                     if cutlass.const_expr(self.mrope):
                         p = cutlass.Int32(
-                            cutlass.min(cutlass.max(cutlass.Int64(pos[0, t]), 0), p_max)
+                            cutlass.min(
+                                cutlass.max(cutlass.Int64(pos[0, tg]), 0), p_max
+                            )
                         )
                         p1 = cutlass.Int32(
-                            cutlass.min(cutlass.max(cutlass.Int64(pos[1, t]), 0), p_max)
+                            cutlass.min(
+                                cutlass.max(cutlass.Int64(pos[1, tg]), 0), p_max
+                            )
                         )
                         p2 = cutlass.Int32(
-                            cutlass.min(cutlass.max(cutlass.Int64(pos[2, t]), 0), p_max)
+                            cutlass.min(
+                                cutlass.max(cutlass.Int64(pos[2, tg]), 0), p_max
+                            )
                         )
                     else:
                         p = cutlass.Int32(
-                            cutlass.min(cutlass.max(cutlass.Int64(pos[t]), 0), p_max)
+                            cutlass.min(cutlass.max(cutlass.Int64(pos[tg]), 0), p_max)
                         )
                 # every row of the MMA tile, padding included, gets defined positions
                 st_shared_i32(qc + t * 4, p)
@@ -2460,7 +2664,7 @@ class TLinear:
                 st_shared_f32(qc + (2 * self.n_mma + n) * 4, wv)
 
     @cute.jit
-    def qkv_chunk(self, c, vals, head, m, qx, et, wg):
+    def qkv_chunk(self, c, t_off, vals, head, m, qx, et, wg):
         """One head (this CTA's tile(s)) for tokens c*chunk ..: stage the BF16-rounded
         projection as FP32 [chunk, head] in SMEM; then each warp finishes chunk/4 tokens, lane l
         holding features g*128 + 4l .. +4 of each 128-group: q/k RMSNorm (weights already
@@ -2550,7 +2754,7 @@ class TLinear:
                         sinv[b, e] = s4[e]
             for b in cutlass.range_constexpr(G):
                 j = warp * TW + g0 + b
-                t = c * CH + j
+                t = t_off + c * CH + j
                 lc = shfl_idx_i32(l_l, g0 + b)
                 out = cute.make_rmem_tensor(cute.make_layout(4 * NA), cutlass.Float32)
                 for i in cutlass.range_constexpr(4 * NA):
@@ -2652,6 +2856,124 @@ class TLinear:
         if et == 0:
             _asm(None, [], "cp.async.bulk.wait_group 0;", "~{memory}")
         named_barrier_r(5 - 2 * wg, 128)
+
+
+def plan_bf16_v1(
+    n_out,
+    k,
+    slice_rows,
+    n_slots=8,
+    sms=148,
+    tokens=128,
+    pairing="none",
+    epi="linear",
+    in_rstd=False,
+    qkv=None,
+):
+    """Gen 1 BF16 TLinear planner:
+    1. Small-K (K <= 512, e.g. shared_expert down): S1_C1_A2 avoids cluster barrier overhead.
+    2. Large-T (T > 128) with weights <= 100 MB (fits B300 192 MB L2): tile_t=128 (n_tiles=2)
+       keeps kb=64, doubles base CTAs, and unlocks S2..S4 split-K with in-kernel a_ctas.
+    3. Match cluster size C == ksplit (no idle padding CTAs) and prefer A >= 4 when it fits.
+    Returns (ksplit, a_splits, cluster, tile_t).
+    """
+    from .plans import check_one_wave
+
+    def _try(ks, a_sp, C, tt):
+        if a_sp % C != 0:
+            return None
+        a_ktiles = (k + 63) // 64
+        a_per = (a_ktiles + a_sp - 1) // a_sp
+        if (a_sp - 1) * a_per >= a_ktiles:
+            return None
+        try:
+            op = TLinear(
+                n_out,
+                k,
+                tokens,
+                slice_rows,
+                "bf16",
+                ks,
+                a_sp,
+                None,
+                n_slots,
+                pairing=pairing,
+                epi=epi,
+                in_rstd=in_rstd,
+                cluster=C,
+                qkv=qkv,
+                tile_t=tt,
+            )
+            smem = op.stages * op.stage_bytes + op.fixed_bytes
+            check_one_wave(
+                "bf16_v1", op.grid, smem, sms, tmem_cols=op.tmem_cols, cluster=op.C
+            )
+            return ks, a_sp, C, tt
+        except (AssertionError, ValueError):
+            return None
+
+    weight_bytes = n_out * k * 2
+    use_nt2 = tokens > 128 and weight_bytes <= 100 * 1024 * 1024
+    tt = 128 if use_nt2 else tokens
+
+    # Rule 1: Small-K (K <= 512) -> no split-K, no cluster barrier.
+    if k <= 512:
+        for a_sp in (2, 4, 1):
+            res = _try(1, a_sp, 1, tt)
+            if res is not None:
+                return res
+
+    # Rule 2 & 3: For T > 128 with tile_t=128 (L2-resident weights) or standard T <= 128,
+    # prefer C == ksplit and high SM utilization without overshooting 1 wave.
+    nacc = (
+        2
+        if (pairing != "none" or (epi == "qkv" and qkv is not None and qkv[2] == 256))
+        else 1
+    )
+    m_tiles = (n_out // 128) // nacc
+    n_tiles = (tokens + tt - 1) // tt
+    base_ctas = m_tiles * n_tiles
+
+    # Choose ks order: avoid S3 with A=3 when S2_C2_A4 fills SMs cleanly with faster LoRA-A.
+    if use_nt2:
+        if base_ctas >= 72:
+            ks_order = (1, 2, 3, 4)
+        elif base_ctas >= 32:
+            ks_order = (2, 3, 1, 4)
+        else:
+            ks_order = (4, 3, 2, 1)
+    else:
+        if epi == "qkv" and base_ctas >= 32 and k <= 2048:
+            ks_order = (2, 3, 4, 1)
+        elif base_ctas >= 80:
+            ks_order = (1, 2, 3, 4)
+        elif base_ctas >= 32:
+            ks_order = (3, 2, 4, 1)
+        else:
+            ks_order = (4, 3, 2, 1)
+
+    for ks in ks_order:
+        c_opts = (ks,) if ks > 1 else (1, 2, 4)
+        for C in c_opts:
+            a_opts = (9, 6, 3) if C == 3 else (8, 4, 2) if C >= 2 else (2, 4, 1)
+            for a_sp in a_opts:
+                res = _try(ks, a_sp, C, tt)
+                if res is not None:
+                    return res
+    ks, a_sp, C = plan(
+        n_out,
+        k,
+        slice_rows,
+        "bf16",
+        n_slots,
+        sms,
+        tokens,
+        pairing,
+        epi,
+        in_rstd,
+        qkv=qkv,
+    )
+    return ks, a_sp, C, tokens
 
 
 def plan(

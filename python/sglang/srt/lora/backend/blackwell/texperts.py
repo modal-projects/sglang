@@ -32,6 +32,7 @@ from .tlinear import (
     fence_proxy_async,
     load_cg4,
     named_barrier,
+    pack_bf16x2,
     st_global_v2,
     st_shared_v4,
 )
@@ -171,6 +172,31 @@ def red_add_fix(ptr, x):
     )
 
 
+def st_global_v4(ptr, w):
+    """128-bit global store (8x BF16, 16-byte aligned)."""
+    _asm(
+        None,
+        [ptr.toint().ir_value()] + [x.ir_value() for x in w],
+        "st.global.v4.b32 [$0],{$1,$2,$3,$4};",
+        "l,r,r,r,r,~{memory}",
+    )
+
+
+def ld_shared_v4_i32(addr):
+    """128-bit shared load (4x Int32 / 8x BF16, 16-byte aligned)."""
+    i32 = ir.IntegerType.get_signless(32)
+    rr = llvm.inline_asm(
+        llvm.StructType.get_literal([i32] * 4),
+        [addr.ir_value()],
+        "ld.shared.v4.b32 {$0,$1,$2,$3},[$4];",
+        "=r,=r,=r,=r,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=0,
+    )
+    return [cutlass.Int32(llvm.extractvalue(i32, rr, [j])) for j in range(4)]
+
+
 SF_VEC = 32
 SMEM_LIMIT = 232448
 NT = 16  # rows (routed tokens) per block = MMA N
@@ -209,6 +235,7 @@ class TExperts:
         zd_fix=None,
         a_ks=4,
         pair=False,
+        pair_m=False,
         shared_e=-1,
         a2_experts=None,
         lora32=False,
@@ -217,8 +244,19 @@ class TExperts:
         order="m",
         grid_cap=0,
         gu32=True,
+        xg=None,
+        kb=64,
+        nt=16,
+        vec_epi=False,
     ):
         assert base in ("mxfp4", "mxfp8", "bf16")
+        assert kb in (64, 128) and (kb == 64 or (base == "bf16" and not fold_a))
+        assert nt in (8, 16) and (nt == 16 or base == "bf16")
+        assert not vec_epi or (
+            base == "bf16" and epi in ("down", "swiglu_bf") and not pair_m
+        )
+        self.NT = int(nt)
+        self.vec_epi = bool(vec_epi)
         self.mx = base != "bf16"  # block-scaled MMA with MXFP8 activations
         # mxfp8: FP8 weights with UE8M0 scales (per row, per 32 K), read in place; the gate/up
         # kernel loads each 128-row tile as 64 gate rows + 64 up rows (two TMA boxes) of the
@@ -227,9 +265,15 @@ class TExperts:
         self.halves = self.a8 and epi == "swiglu"
         self.E, self.N, self.K = n_experts, n_rows, k
         assert n_rows % 128 == 0
-        self.m_tiles = n_rows // 128 // (2 if pair else 1)
+        assert not (pair and pair_m)
+        assert not pair_m or (base == "bf16" and epi == "down" and n_rows % 256 == 0)
+        self.pair = pair
+        self.pair_m = pair_m
+        self.NA = 2 if (pair or pair_m) else 1
+        self.ZN = 2 if pair else 1  # Z slices per block (gate+up vs shared down)
+        self.m_tiles = n_rows // 128 // self.NA
         self.max_blocks = max_blocks
-        self.rows_max = max_blocks * NT
+        self.rows_max = max_blocks * self.NT
         self.n_slots = n_slots
         self.W = w_slice
         assert 64 % w_slice == 0
@@ -262,8 +306,6 @@ class TExperts:
         # pair (BF16 [gate; up] experts, Qwen MoE): an item is gate row tile t and up row tile
         # t + I/128 in two accumulators; LoRA-B runs per half (gate rows x gate Z, up rows x up
         # Z) from a [2, E, I, slots*32] mirror; "swiglu_bf" writes BF16 silu(g) * u.
-        self.pair = pair
-        self.NA = 2 if pair else 1
         # shared_e >= 0: expert index of a folded shared expert. Its LoRA buffers are the dense
         # pool's (unscaled, garbage past each adapter's rank), so its Z gets the per-slot scale
         # and rank mask; routed experts' B buffers are pre-scaled and zero past the rank.
@@ -277,8 +319,10 @@ class TExperts:
             fp4_tx  # bytes an unpacking FP4 TMA completes: "smem" or "gmem" (packed)
         )
         self.inter = n_rows // 2  # swiglu: features per expert
-        self.kb = 64  # BF16 K-tile (LoRA-B / BF16 base)
-        self.ke = ktile if self.mx else 64  # elements per base K-tile
+        self.kb = int(
+            kb
+        )  # BF16 K-tile (64 default; 128 for 256-byte TMA bursts on BF16 down)
+        self.ke = ktile if self.mx else self.kb  # elements per base K-tile
         assert k % self.ke == 0
         self.k_tiles = k // self.ke
         # A region of a stage: BF16 [128, 64] (LoRA-B / BF16 base) or unpacked FP4 [128, ke]
@@ -287,34 +331,38 @@ class TExperts:
         self.AP = 2 if (pair and fold_a and base == "bf16") else 1
         # BF16 gate/up: the producer warp gathers the block's activation rows straight from
         # the token-ordered hidden states (cp.async by token index), no permuted copy
-        self.xg = base == "bf16" and fold_a and pair
-        self.x_tile = NT * self.ke if self.mx else NT * self.kb * 2 * self.AP
+        self.xg = (base == "bf16" and pair) if xg is None else bool(xg)
+        self.x_tile = self.NT * self.ke if self.mx else self.NT * self.kb * 2 * self.AP
         # bytes of one Zblk tile (gu32: [2 NT rows (gate rows, then up rows), 32])
-        self.ztile = NT * self.kl * 2 * (2 if self.gu32 else 1)
-        self.zbytes = self.NA * self.lora_tiles * self.ztile
+        self.ztile = self.NT * self.kl * 2 * (2 if self.gu32 else 1)
+        self.zbytes = self.ZN * self.lora_tiles * self.ztile
         self.stage_bytes = (
             self.w_tile + self.x_tile + (2 * 128 * self.ke // 32 if self.mx else 0)
         )
         # epilogue scratch (SwiGLU): gate/up staging [2, 64, NT+1] + activation [NT, 65] FP32,
         # aliased on the item's own Zblk buffer (the MMA finished reading it)
         self.scr_bytes = {
-            "swiglu": (2 * 64 * (NT + 1) + NT * 65) * 4,
-            "swiglu_bf": NT * 129 * 4,
+            "swiglu": (2 * 64 * (self.NT + 1) + self.NT * 65) * 4,
+            "swiglu_bf": self.NT * 129 * 4,
         }.get(epi, 0)
         self.zbuf = max(self.zbytes, self.scr_bytes)
-        fixed = 2 * self.zbuf + 2048
+        # Dedicated SMEM staging for vectorized BF16 down epilogue (keeps Zblk cache intact).
+        self.epi_bytes = (self.NT * 136 * 2) if (self.vec_epi and epi == "down") else 0
+        fixed = 2 * self.zbuf + self.epi_bytes + 2048
         fit = (SMEM_LIMIT - fixed) // self.stage_bytes
         self.stages = min(12, fit) if stages is None else stages
         assert self.stages >= 2
         self.tmem_cols = 128 if self.gu32 else 64
-        self.sf_col = 2 * NT  # accumulators at columns 0 and NT; SFA / SFB after them
+        self.sf_col = (
+            2 * self.NT
+        )  # accumulators at columns 0 and NT; SFA / SFB after them
         self.l_col = (
             64  # gu32: LoRA accumulators [128, 2 NT] at columns 64 and 64 + 2 NT
         )
-        self.tiler = (128, NT, self.ke)
-        self.tiler16 = (128, NT, self.kb)
-        self.tilerL = (128, NT, self.kl)  # LoRA-B K-tile
-        self.tilerZ = (128, 2 * NT, 32)  # gu32 LoRA MMA: N = gate rows | up rows
+        self.tiler = (128, self.NT, self.ke)
+        self.tiler16 = (128, self.NT, self.kb)
+        self.tilerL = (128, self.NT, self.kl)  # LoRA-B K-tile
+        self.tilerZ = (128, 2 * self.NT, 32)  # gu32 LoRA MMA: N = gate rows | up rows
         self.tiler_sfb = (128, 128, self.ke)
         # persistent: one CTA per SM walks items j = bid, bid + grid, ... over
         # n_blocks * m_tiles (block = j % n_blocks, row tile = j // n_blocks)
@@ -347,8 +395,11 @@ class TExperts:
     def __repr__(self):
         return (
             f"TExperts_{('mx8' if self.a8 else 'mx4') if self.mx else 'bf'}_E{self.E}_N{self.N}_K{self.K}"
-            f"_B{self.max_blocks}_W{self.W}_P{self.n_parts}_{self.epi}_st{self.stages}"
-            f"{'_xg' if self.xg else ''}{'_oe' if self.order == 'e' else ''}_g{self.grid}"
+            f"_B{self.max_blocks}{'_NT' + str(self.NT) if self.NT != 16 else ''}_W{self.W}_P{self.n_parts}_{self.epi}_st{self.stages}"
+            f"{'_kb' + str(self.kb) if self.kb != 64 else ''}"
+            f"{'_ve' if self.vec_epi else ''}"
+            f"{'_pm' if self.pair_m else ''}{'_xg' if self.xg else ''}"
+            f"{'_o' + self.order if self.order != 'm' else ''}_g{self.grid}"
             f"{'_gu32' if self.gu32 else ''}"
         )
 
@@ -651,7 +702,10 @@ class TExperts:
             sZd: cute.struct.Align[
                 cute.struct.MemRange[cutlass.Int8, 2 * self.zbuf], 1024
             ]
-            tslot: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, NT], 16]
+            sEpi: cute.struct.Align[
+                cute.struct.MemRange[cutlass.Int8, max(16, self.epi_bytes)], 128
+            ]
+            tslot: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, self.NT], 16]
             uq: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, QD], 16]
             uq_full: cute.struct.MemRange[cutlass.Int64, QD]
             uq_empty: cute.struct.MemRange[cutlass.Int64, QD]
@@ -830,7 +884,7 @@ class TExperts:
             cute.recast_ptr(st.sA.data_ptr(), swizzle_=sAL_l.inner, dtype=bf),
             sAL_l.outer,
         )
-        tslot = st.tslot.get_tensor(cute.make_layout(NT))
+        tslot = st.tslot.get_tensor(cute.make_layout(self.NT))
         full = st.full.data_ptr()
         empty = st.empty.data_ptr()
         zready = st.zready.data_ptr()
@@ -882,27 +936,58 @@ class TExperts:
             lane = tidx % 32
             sb_u32 = cutlass.Int32(st.sB.data_ptr().toint())
             qk = cutlass.Int32(0)  # units published to the queue
-            cur = cutlass.Int32(n_units)
-            if bid < n_units:
-                cur = bid
-            # the unit after the next one (lane 0 only)
-            pend = cutlass.Int32(n_units)
-            if lane == 0:
-                uq[0] = cur
-                cute.arch.mbarrier_arrive(uq_full)
-                pend = cur + G
-            qk = qk + 1
+            if cutlass.const_expr(self.order == "c"):
+                q = n_items // G
+                rem = n_items % G
+                g_start = na + bid * q + cutlass.min(bid, rem)
+                g_end = g_start + q + cutlass.Int32(bid < rem)
+                a_next = bid
+                g_next = g_start
+                cur = n_units
+                if a_next < na:
+                    cur = a_next
+                    a_next = a_next + G
+                elif g_next < g_end:
+                    cur = g_next
+                    g_next = g_next + 1
+                if lane == 0:
+                    uq[0] = cur
+                    cute.arch.mbarrier_arrive(uq_full)
+                qk = qk + 1
+            else:
+                cur = cutlass.Int32(n_units)
+                if bid < n_units:
+                    cur = bid
+                # the unit after the next one (lane 0 only)
+                pend = cutlass.Int32(n_units)
+                if lane == 0:
+                    uq[0] = cur
+                    cute.arch.mbarrier_arrive(uq_full)
+                    pend = cur + G
+                qk = qk + 1
+                a_next = cutlass.Int32(0)
+                g_next = cutlass.Int32(0)
+                g_end = cutlass.Int32(0)
             while cur < n_units:
                 # publish the next unit before loading this one (the epilogue stages its Zblk)
                 slot = qk % QD
                 if qk >= QD:
                     cute.arch.mbarrier_wait(uq_empty + slot, (qk // QD - 1) % 2)
                 if lane == 0:
-                    nv = cutlass.min(pend, n_units)
+                    if cutlass.const_expr(self.order == "c"):
+                        nv = n_units
+                        if a_next < na:
+                            nv = a_next
+                            a_next = a_next + G
+                        elif g_next < g_end:
+                            nv = g_next
+                            g_next = g_next + 1
+                    else:
+                        nv = cutlass.min(pend, n_units)
+                        if nv < n_units:
+                            pend = nv + G
                     uq[slot] = nv
                     cute.arch.mbarrier_arrive(uq_full + slot)
-                    if nv < n_units:
-                        pend = nv + G
                 cute.arch.sync_warp()
                 nxt = uq[slot]
                 qk = qk + 1
@@ -938,21 +1023,24 @@ class TExperts:
                     mask = blk_mask[blk]
                     tokl = cutlass.Int32(-1)
                     if cutlass.const_expr(self.xg):
-                        tokl = rtok[blk * NT + lane // 2]
+                        tokl = rtok[blk * self.NT + lane // (32 // self.NT)]
                     nbase = cutlass.Int32(self.k_tiles)
                     if cutlass.const_expr(self.mx_sh):
                         if expert == self.shared_e:
                             nbase = cutlass.Int32(self.k_tiles_sh)
-                    row_tile = expert * self.m_tiles * self.NA + m_tile
+                    row_tile = expert * self.m_tiles * self.NA + (
+                        2 * m_tile if self.pair_m else m_tile
+                    )
+                    row_tile1 = row_tile + (
+                        1 if self.pair_m else self.m_tiles * (self.NA - 1)
+                    )
                     nlt = self.NA * self.popc(mask)  # LoRA-B tiles, LI to a stage
                     total = nbase + (nlt + LI - 1) // LI
                     gA = cute.local_tile(
                         ta, cute.slice_(til, (None, 0, None)), (row_tile, None, 0)
                     )
                     gA1 = cute.local_tile(
-                        ta,
-                        cute.slice_(til, (None, 0, None)),
-                        (row_tile + self.m_tiles * (self.NA - 1), None, 0),
+                        ta, cute.slice_(til, (None, 0, None)), (row_tile1, None, 0)
                     )
                     gB = cute.local_tile(
                         tb, cute.slice_(til, (0, None, None)), (blk, None, 0)
@@ -980,10 +1068,12 @@ class TExperts:
                         cute.group_modes(thr.partition_B(gB), 0, 3),
                     )
                     bm_tile = row_tile
+                    bm_tile1 = row_tile1
                     if cutlass.const_expr(
                         self.pair
                     ):  # mirror rows: [half, expert, feature]
                         bm_tile = expert * self.m_tiles + m_tile
+                        bm_tile1 = bm_tile + self.E * self.m_tiles
                     gBM = cute.local_tile(
                         tbm,
                         cute.slice_(self.tilerL, (None, 0, None)),
@@ -999,7 +1089,7 @@ class TExperts:
                     gBM1 = cute.local_tile(
                         tbm,
                         cute.slice_(self.tilerL, (None, 0, None)),
-                        (bm_tile + self.E * self.m_tiles * (self.NA - 1), None, 0),
+                        (bm_tile1, None, 0),
                     )
                     _, tAgBM1 = cpasync.tma_partition(
                         tma_bm,
@@ -1136,7 +1226,7 @@ class TExperts:
                                     m_tile,
                                     full,
                                 )
-                                if cutlass.const_expr(self.pair):
+                                if cutlass.const_expr(self.NA > 1):
                                     cute.copy(
                                         tma_a,
                                         tAgA1[(None, kt)],
@@ -1170,17 +1260,17 @@ class TExperts:
                         else:
                             # LoRA-B tiles (per slot: gate half, then up half), LI per stage
                             t0 = (i - nbase) * LI
-                            input_tiles = cutlass.min(nlt - t0, LI)
+                            nin = cutlass.min(nlt - t0, LI)
                             with cute.arch.elect_one():
                                 cute.arch.mbarrier_arrive_and_expect_tx(
-                                    full + s, input_tiles * self.bm_bytes
+                                    full + s, nin * self.bm_bytes
                                 )
                             if cutlass.const_expr(self.xg):
                                 cute.arch.mbarrier_arrive(
                                     full + s
                                 )  # the 32 gather arrivals
                             for pp in cutlass.range_constexpr(LI):
-                                if pp < input_tiles:
+                                if pp < nin:
                                     hh = (t0 + pp) % self.NA
                                     if hh == 0:
                                         while ((mask >> j) & 1) == 0:
@@ -1240,10 +1330,12 @@ class TExperts:
         elif warp >= 4:
             # Zblk of unit it+1 is built before the epilogue of unit it, so the MMA warp never
             # waits on an epilogue for its LoRA operand.
+            cblk0 = cutlass.Int32(-1)
+            cblk1 = cutlass.Int32(-1)
             cute.arch.mbarrier_wait(uq_full, 0)
             uu = uq[0]
             if uu < n_units:
-                self.stage_z(
+                cblk0, cblk1 = self.stage_z(
                     st,
                     z,
                     rslot,
@@ -1261,6 +1353,8 @@ class TExperts:
                     npairs,
                     zcnt,
                     blk_expert,
+                    cblk0,
+                    cblk1,
                 )
             it = cutlass.Int32(0)
             while uu < n_units:
@@ -1272,13 +1366,13 @@ class TExperts:
                     # A-item: write the rows' Z, release the block, then stage the next unit
                     cute.arch.mbarrier_wait(acc_full + zb, (it // 2) % 2)
                     tAcc = cute.make_tensor(
-                        acc_ptr + zb * self.NA * NT, acc_fake.layout
+                        acc_ptr + zb * self.NA * self.NT, acc_fake.layout
                     )
                     self.epilogue_a(
                         tAcc, z, rslot, a_blk, a_s, zcnt, uu, et, acc_empty + zb
                     )
                     if un < n_units:
-                        self.stage_z(
+                        cblk0, cblk1 = self.stage_z(
                             st,
                             z,
                             rslot,
@@ -1296,12 +1390,14 @@ class TExperts:
                             npairs,
                             zcnt,
                             blk_expert,
+                            cblk0,
+                            cblk1,
                         )
                 else:
                     blk, m_tile = self.decode(uu - na, nb, nbs)
                     expert = blk_expert[blk]
                     if un < n_units:
-                        self.stage_z(
+                        cblk0, cblk1 = self.stage_z(
                             st,
                             z,
                             rslot,
@@ -1319,13 +1415,15 @@ class TExperts:
                             npairs,
                             zcnt,
                             blk_expert,
+                            cblk0,
+                            cblk1,
                         )
                     cute.arch.mbarrier_wait(acc_full + zb, (it // 2) % 2)
                     tAcc = cute.make_tensor(
-                        acc_ptr + zb * self.NA * NT, acc_fake.layout
+                        acc_ptr + zb * self.NA * self.NT, acc_fake.layout
                     )
                     tAccL = cute.make_tensor(
-                        acc_ptr + self.l_col + zb * 2 * NT, acc_fake.layout
+                        acc_ptr + self.l_col + zb * 2 * self.NT, acc_fake.layout
                     )
                     has_l = cutlass.Int32(0)
                     if cutlass.const_expr(self.gu32):
@@ -1349,6 +1447,7 @@ class TExperts:
                         a2s,
                         tAccL,
                         has_l,
+                        rtok,
                     )
                 if et == 0:
                     cute.arch.mbarrier_arrive(uq_empty + it % QD)
@@ -1381,31 +1480,46 @@ class TExperts:
         npairs,
         zcnt,
         blk_expert,
+        cblk0,
+        cblk1,
     ):
         """Zblk of unit uu (local index it) into buffer it % 2 (A-items have none); every unit
         signals zready so both sides count phases alike. With fold_a, the block's A-items must
-        have released its Z first."""
+        have released its Z first. Skips rebuilding when sZd[zb] already holds blk."""
         zb = it % 2
         if it >= 2:
             cute.arch.mbarrier_wait(zfree + zb, (it // 2 - 1) % 2)
         if uu >= na:
             blk, _mt = self.decode(uu - na, nb, nbs)
-            if cutlass.const_expr(self.fold_a):
-                if et == 0:
-                    wait_count(zcnt.iterator + blk, npairs[blk] * self.a_ks)
-            self.build_zblk(
-                st, z, rslot, ranks, scales, tslot, blk, zb, et, blk_expert[blk]
-            )
+            hit = cutlass.Boolean(False)
+            if cutlass.const_expr(self.scr_bytes == 0):
+                cur_c = cblk0 if zb == 0 else cblk1
+                hit = cur_c == blk
+            if not hit:
+                if cutlass.const_expr(self.fold_a):
+                    if et == 0:
+                        wait_count(zcnt.iterator + blk, npairs[blk] * self.a_ks)
+                self.build_zblk(
+                    st, z, rslot, ranks, scales, tslot, blk, zb, et, blk_expert[blk]
+                )
+                if cutlass.const_expr(self.scr_bytes == 0):
+                    if zb == 0:
+                        cblk0 = blk
+                    else:
+                        cblk1 = blk
+            else:
+                named_barrier(2, 128)
         if et == 0:
             cute.arch.mbarrier_arrive(zready + zb)
+        return cblk0, cblk1
 
     @cute.jit
     def epilogue_a(self, tAcc, z, rslot, a_blk, a_s, zcnt, aid, et, acc_empty):
         """A-item epilogue: accumulator lane et is rank row et % 64 of slot a_s[2 aid + et/64];
         each block row on that slot gets its Z value (one writer per value)."""
-        epi = (128, NT)
+        epi = (128, self.NT)
         t2r_atom = sm100_utils.get_tmem_load_op(
-            (128, NT, 64),
+            (128, self.NT, 64),
             utils.LayoutEnum.ROW_MAJOR,
             cutlass.Float32,
             cutlass.Float32,
@@ -1417,7 +1531,7 @@ class TExperts:
         thr_t2r = t2r.get_slice(et)
         src = thr_t2r.partition_S(acc_epi)
         coords = thr_t2r.partition_D(
-            cute.flat_divide(cute.make_identity_tensor((128, NT)), epi)
+            cute.flat_divide(cute.make_identity_tensor((128, self.NT)), epi)
         )
         r = cute.make_rmem_tensor(
             coords[(None, None, None, 0, 0)].shape, cutlass.Float32
@@ -1434,7 +1548,7 @@ class TExperts:
             for i in cutlass.range_constexpr(cute.size(r)):
                 mm, t = cd[i]
                 slot = a_s[2 * aid + mm // 64]
-                row = blk * NT + t
+                row = blk * self.NT + t
                 if (slot >= 0) & (rslot[row] == slot):
                     if cutlass.const_expr(self.zfix):
                         red_add_fix(
@@ -1564,7 +1678,7 @@ class TExperts:
             nbytes = nbytes + self.ah_bytes
         tokl = cutlass.Int32(-1)
         if cutlass.const_expr(self.xg):
-            tokl = rtok[blk * NT + lane // 2]
+            tokl = rtok[blk * self.NT + lane // (32 // self.NT)]
         for kt in cutlass.range(self.a_ktiles, unroll=1):
             c = c0 + kt
             s = c % S
@@ -1638,19 +1752,20 @@ class TExperts:
 
     @cute.jit
     def gather_x(self, xsrc, tokl, lane, sb_u32, tile, kstep):
-        """Activation tile [16 rows, 64 K] (BF16, SW128 K-major) of 64-wide K step kstep into
-        sB tile `tile`: lane l copies four 16-byte chunks of block row l // 2 (token tokl;
-        none: zeros) from the token-ordered hidden states."""
-        n = lane // 2
+        """Activation tile [NT rows, 64 K] (BF16, SW128 K-major) of 64-wide K step kstep into
+        sB tile `tile`: 32/NT lanes per row copy 16-byte chunks (none: zeros)."""
+        lpr = 32 // self.NT  # 2 for NT=16 (4 chunks/lane), 4 for NT=8 (2 chunks/lane)
+        cpl = 8 // lpr
+        n = lane // lpr
         ok = tokl >= 0
         row = cutlass.max(tokl, 0)
         src0 = xsrc.iterator.toint() + (cutlass.Int64(row) * self.K + kstep * 64) * 2
-        dst0 = sb_u32 + tile * (NT * 128) + n * 128
+        dst0 = sb_u32 + tile * (self.NT * 128) + n * 128
         nbytes = cutlass.Int32(16)
         if not ok:
             nbytes = cutlass.Int32(0)
-        for q in cutlass.range_constexpr(4):
-            cc = (lane % 2) * 4 + q
+        for q in cutlass.range_constexpr(cpl):
+            cc = (lane % lpr) * cpl + q
             cp_async16(dst0 + ((cc ^ (n % 8)) << 4), src0 + cc * 16, nbytes)
 
     @cute.jit
@@ -1689,7 +1804,7 @@ class TExperts:
         """Work item -> (block, row tile): routed blocks' items first, then the shared tail."""
         nr = nb - nbs
         r_items = nr * self.m_tiles
-        if cutlass.const_expr(self.order == "e"):
+        if cutlass.const_expr(self.order in ("e", "c")):
             blk = item // self.m_tiles
             m_tile = item % self.m_tiles
         else:
@@ -1698,7 +1813,7 @@ class TExperts:
         if cutlass.const_expr(self.shared_e >= 0):
             j = item - r_items
             sh = cutlass.Int32(item >= r_items)
-            if cutlass.const_expr(self.order == "e"):
+            if cutlass.const_expr(self.order in ("e", "c")):
                 blk = sh * (nr + j // self.m_tiles_sh) + (1 - sh) * blk
                 m_tile = sh * (j % self.m_tiles_sh) + (1 - sh) * m_tile
             else:
@@ -1814,10 +1929,12 @@ class TExperts:
             ab = it % 2
             if it >= 2:
                 cute.arch.mbarrier_wait(acc_empty + ab, (it // 2 - 1) % 2)
-            tAcc = cute.make_tensor(acc_ptr + ab * self.NA * NT, acc_fake.layout)
-            tAcc16 = cute.make_tensor(acc_ptr + ab * self.NA * NT, acc16_fake.layout)
+            tAcc = cute.make_tensor(acc_ptr + ab * self.NA * self.NT, acc_fake.layout)
+            tAcc16 = cute.make_tensor(
+                acc_ptr + ab * self.NA * self.NT, acc16_fake.layout
+            )
             tAcc16b = cute.make_tensor(
-                acc_ptr + ab * self.NA * NT + NT, acc16_fake.layout
+                acc_ptr + ab * self.NA * self.NT + self.NT, acc16_fake.layout
             )
             j = cutlass.Int32(0)
             for kt in cutlass.range(total, unroll=1):
@@ -1893,7 +2010,7 @@ class TExperts:
                                 tCrX16[(None, None, kb, s * self.AP)],
                                 tAcc16,
                             )
-                        if cutlass.const_expr(self.pair):
+                        if cutlass.const_expr(self.NA > 1):
                             for kb in cutlass.range_constexpr(nkb):
                                 mma16.set(
                                     tcgen05.Field.ACCUMULATE, (kt != 0) | (kb != 0)
@@ -1909,13 +2026,13 @@ class TExperts:
                     if kt == nbase:
                         cute.arch.mbarrier_wait(zready + ab, (it // 2) % 2)
                     t0 = (kt - nbase) * LI
-                    input_tiles = cutlass.min(nlt - t0, LI)
+                    nin = cutlass.min(nlt - t0, LI)
                     if cutlass.const_expr(self.gu32):
                         tAccL = cute.make_tensor(
                             acc_ptr + self.l_col + ab * 2 * NT, accL_fake.layout
                         )
                         for pp in cutlass.range_constexpr(LI):
-                            if pp < input_tiles:
+                            if pp < nin:
                                 while ((mask >> j) & 1) == 0:
                                     j = j + 1
                                 zi = ab * (self.zbuf // self.ztile) + j
@@ -1933,14 +2050,19 @@ class TExperts:
                                     )
                                 j = j + 1
                     for pp in cutlass.range_constexpr(0 if self.gu32 else LI):
-                        if pp < input_tiles:
+                        if pp < nin:
                             hh = (t0 + pp) % self.NA
                             if hh == 0:
                                 while ((mask >> j) & 1) == 0:
                                     j = j + 1
+                            z_hh = (
+                                hh
+                                if cutlass.const_expr(self.pair)
+                                else cutlass.Int32(0)
+                            )
                             zi = (
                                 ab * (self.zbuf // self.ztile)
-                                + hh * self.lora_tiles
+                                + z_hh * self.lora_tiles
                                 + j
                             )
                             if hh == 0:
@@ -1989,8 +2111,8 @@ class TExperts:
             wd = et + i * 128
             if wd < words16:
                 st_shared_v4(base + wd * 16, [zero, zero, zero, zero])
-        if et < NT:
-            v = rslot[blk * NT + et]
+        if et < self.NT:
+            v = rslot[blk * self.NT + et]
             if (v < 0) | (v >= self.n_slots):
                 v = cutlass.Int32(-1)
             tslot[et] = v
@@ -1999,16 +2121,16 @@ class TExperts:
         tile = self.ztile
         rowb = self.kl * 2  # bytes per Zblk row (128: SW128, 64: SW64)
         for hz in cutlass.range_constexpr(
-            self.NA
+            self.ZN
         ):  # pair: gate Z tiles, then up Z tiles
-            for i in cutlass.range_constexpr((NT * G + 127) // 128):
+            for i in cutlass.range_constexpr((self.NT * G + 127) // 128):
                 task = et + i * 128
                 n = task // G
                 g = task % G
-                if n < NT:
+                if n < self.NT:
                     sl = tslot[n]
                     if sl >= 0:
-                        row = blk * NT + n
+                        row = blk * self.NT + n
                         acc = cute.make_rmem_tensor(
                             cute.make_layout(8), cutlass.Float32
                         )
@@ -2022,7 +2144,7 @@ class TExperts:
                         else:
                             for p in cutlass.range(self.n_parts, unroll=4):
                                 ptr = z.iterator + cute.crd2idx(
-                                    (row, p, g * 8), z.layout
+                                    (row, p, hz * self.W + g * 8), z.layout
                                 )
                                 lo = load_cg4(ptr)
                                 hi = load_cg4(ptr + 4)
@@ -2110,10 +2232,11 @@ class TExperts:
         a2s,
         tAccL,
         has_l,
+        rtok,
     ):
-        epi = (128, NT)
+        epi = (128, self.NT)
         t2r_atom = sm100_utils.get_tmem_load_op(
-            (128, NT, 64),
+            (128, self.NT, 64),
             utils.LayoutEnum.ROW_MAJOR,
             cutlass.Float32,
             cutlass.Float32,
@@ -2125,7 +2248,7 @@ class TExperts:
         thr_t2r = t2r.get_slice(et)
         src = thr_t2r.partition_S(acc_epi)
         coords = thr_t2r.partition_D(
-            cute.flat_divide(cute.make_identity_tensor((128, NT)), epi)
+            cute.flat_divide(cute.make_identity_tensor((128, self.NT)), epi)
         )
         r = cute.make_rmem_tensor(
             coords[(None, None, None, 0, 0)].shape, cutlass.Float32
@@ -2134,8 +2257,10 @@ class TExperts:
         r1 = cute.make_rmem_tensor(
             coords[(None, None, None, 0, 0)].shape, cutlass.Float32
         )
-        if cutlass.const_expr(self.pair):  # up half: the accumulator NT columns over
-            tAcc1 = cute.make_tensor(tAcc.iterator + NT, tAcc.layout)
+        if cutlass.const_expr(
+            self.NA > 1
+        ):  # second half: the accumulator NT columns over
+            tAcc1 = cute.make_tensor(tAcc.iterator + self.NT, tAcc.layout)
             src1 = thr_t2r.partition_S(
                 cute.flat_divide(tAcc1[((None, None), 0, 0)], epi)
             )
@@ -2150,7 +2275,7 @@ class TExperts:
             self.gu32
         ):  # LoRA accumulator: gate-Z columns | up-Z columns
             if has_l != 0:
-                tAccU = cute.make_tensor(tAccL.iterator + NT, tAccL.layout)
+                tAccU = cute.make_tensor(tAccL.iterator + self.NT, tAccL.layout)
                 srcg = thr_t2r.partition_S(
                     cute.flat_divide(tAccL[((None, None), 0, 0)], epi)
                 )
@@ -2192,6 +2317,7 @@ class TExperts:
             zb,
             r1,
             a2s,
+            rtok,
         )
 
     @cute.jit
@@ -2214,19 +2340,71 @@ class TExperts:
         zb,
         r1,
         a2s,
+        rtok,
     ):
         if cutlass.const_expr(self.epi == "raw"):
             for i in cutlass.range_constexpr(cute.size(r)):
                 mm, t = cd[i]
-                out[blk * NT + t, m_tile * 128 + mm] = r[i]
+                out[blk * self.NT + t, m_tile * 128 + mm] = r[i]
         elif cutlass.const_expr(self.epi == "swiglu_bf"):
             self.swiglu_bf_epilogue(
-                st, r, r1, cd, a2, out_q, zd, rslot, expert, blk, m_tile, et, zb, a2s
+                st,
+                r,
+                r1,
+                cd,
+                a2,
+                out_q,
+                zd,
+                rslot,
+                expert,
+                blk,
+                m_tile,
+                et,
+                zb,
+                a2s,
+                rtok,
             )
         elif cutlass.const_expr(self.epi == "down"):
-            for i in cutlass.range_constexpr(cute.size(r)):
-                mm, t = cd[i]
-                out[blk * NT + t, lut[m_tile * 128 + mm]] = r[i].to(cutlass.BFloat16)
+            if cutlass.const_expr(self.vec_epi):
+                bf = cutlass.BFloat16
+                sbase_u32 = cutlass.Int32(st.sEpi.data_ptr().toint())
+                sout = cute.make_tensor(
+                    cute.recast_ptr(st.sEpi.data_ptr(), dtype=bf),
+                    cute.make_layout((self.NT, 128), stride=(136, 1)),
+                )
+                for i in cutlass.range_constexpr(cute.size(r)):
+                    mm, t = cd[i]
+                    sout[t, mm] = r[i].to(bf)
+                named_barrier(3, 128)
+                tpr = 128 // self.NT
+                t = et // tpr
+                row = blk * self.NT + t
+                if rtok[row] >= 0:
+                    cols_per_thr = 128 // tpr
+                    cg = (et % tpr) * cols_per_thr
+                    row_s = sbase_u32 + t * (136 * 2)
+                    dst_base = out.iterator + cute.crd2idx(
+                        (row, m_tile * 128 + cg), out.layout
+                    )
+                    for v in cutlass.range_constexpr(cols_per_thr // 8):
+                        words = ld_shared_v4_i32(row_s + (cg + v * 8) * 2)
+                        st_global_v4(dst_base + v * 8, words)
+                named_barrier(3, 128)
+            elif cutlass.const_expr(self.pair_m):
+                for i in cutlass.range_constexpr(cute.size(r)):
+                    mm, t = cd[i]
+                    out[blk * self.NT + t, lut[(2 * m_tile) * 128 + mm]] = r[i].to(
+                        cutlass.BFloat16
+                    )
+                    out[blk * self.NT + t, lut[(2 * m_tile + 1) * 128 + mm]] = r1[i].to(
+                        cutlass.BFloat16
+                    )
+            else:
+                for i in cutlass.range_constexpr(cute.size(r)):
+                    mm, t = cd[i]
+                    out[blk * self.NT + t, lut[m_tile * 128 + mm]] = r[i].to(
+                        cutlass.BFloat16
+                    )
         else:
             self.swiglu_epilogue(
                 st,
@@ -2248,14 +2426,29 @@ class TExperts:
 
     @cute.jit
     def swiglu_bf_epilogue(
-        self, st, r, r1, cd, a2, out_q, zd, rslot, expert, blk, m_tile, et, zb, a2s
+        self,
+        st,
+        r,
+        r1,
+        cd,
+        a2,
+        out_q,
+        zd,
+        rslot,
+        expert,
+        blk,
+        m_tile,
+        et,
+        zb,
+        a2s,
+        rtok,
     ):
         """BF16 [gate; up] pair: act = silu(gate) * up (clamped when clamp > 0) -> BF16 into
         out_q [rows, I] (the down kernel's activations), and the down-LoRA shrink partials
         of this tile's 128 features (Q32.32 atomics)."""
         f32 = cutlass.Float32
         sbase = cute.recast_ptr(st.sZd.data_ptr(), dtype=f32) + zb * (self.zbuf // 4)
-        act = cute.make_tensor(sbase, cute.make_layout((NT, 128), stride=(129, 1)))
+        act = cute.make_tensor(sbase, cute.make_layout((self.NT, 128), stride=(129, 1)))
         for i in cutlass.range_constexpr(cute.size(r)):
             mm, t = cd[i]
             g = r[i]
@@ -2269,15 +2462,32 @@ class TExperts:
                 * u
             )
             ab = a.to(cutlass.BFloat16)
-            out_q[blk * NT + t, m_tile * 128 + mm] = ab
+            if cutlass.const_expr(not self.vec_epi):
+                out_q[blk * self.NT + t, m_tile * 128 + mm] = ab
             act[t, mm] = ab.to(f32)
         named_barrier(3, 128)
-        t = et // 8
-        row = blk * NT + t
+        tpr = 128 // self.NT  # 8 threads/row (NT=16) or 16 threads/row (NT=8)
+        t = et // tpr
+        row = blk * self.NT + t
+        if cutlass.const_expr(self.vec_epi):
+            if rtok[row] >= 0:
+                cols_per_thr = 128 // tpr
+                cg = (et % tpr) * cols_per_thr
+                dst_base = out_q.iterator + cute.crd2idx(
+                    (row, m_tile * 128 + cg), out_q.layout
+                )
+                for v in cutlass.range_constexpr(cols_per_thr // 8):
+                    c0 = cg + v * 8
+                    words = [
+                        pack_bf16x2(act[t, c0 + 2 * q], act[t, c0 + 2 * q + 1])
+                        for q in range(4)
+                    ]
+                    st_global_v4(dst_base + v * 8, words)
         slot = rslot[row]
         if (slot >= 0) & (slot < self.n_slots):
-            for jj in cutlass.range_constexpr(4):
-                j = (et % 8) * 4 + jj
+            jpt = 32 // tpr
+            for jj in cutlass.range_constexpr(jpt):
+                j = (et % tpr) * jpt + jj
                 arow = (slot * self.a2_experts + expert) * 32 + j
                 accz = f32(0)
                 abase = a2.iterator + cute.crd2idx((arow, m_tile * 128), a2.layout)

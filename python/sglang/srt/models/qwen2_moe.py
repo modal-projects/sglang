@@ -24,9 +24,6 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
-from torch import nn
-from transformers import PretrainedConfig
-
 from sglang.kernels.ops.elementwise.elementwise import (
     fused_gate_sigmoid_mul,
     fused_gate_sigmoid_mul_add,
@@ -127,6 +124,8 @@ from sglang.srt.utils import (
     use_intel_amx_backend,
 )
 from sglang.srt.utils.aiter import use_aiter
+from torch import nn
+from transformers import PretrainedConfig
 
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 
@@ -826,9 +825,13 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             return router_output, shared_output
 
         self.alt_stream.wait_stream(current_stream)
+        # TExperts / MegaTExperts never mutates hidden_states in place; skip 40x clone.
+        _bw_backend = getattr(self.experts, "lora_backend", None)
+        _skip_clone = getattr(_bw_backend, "name", None) == "blackwell"
         shared_output = (
             self._forward_shared_experts(
-                hidden_states.clone(), apply_gate=not use_fused_gate
+                hidden_states if _skip_clone else hidden_states.clone(),
+                apply_gate=not use_fused_gate,
             )
             if self.shared_expert is not None
             else None
@@ -850,10 +853,42 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 staged = True
         # ===== END TO BE REFACTORED ====
 
-        with torch.cuda.stream(self.alt_stream):
-            router_output = self._forward_router_experts(hidden_states)
+        # On decode, gate shared_output on current_stream overlapped with MegaTExperts on
+        # alt_stream and fuse the add into finalize, eliminating fused_gate_sigmoid_mul_add.
+        _bw_bi = getattr(_bw_backend, "batch_info", None) if _skip_clone else None
+        bw_fuse_shared = (
+            _skip_clone
+            and shared_output is not None
+            and use_fused_gate
+            and not staged
+            and not getattr(_bw_backend, "_v2_live", False)
+            and not getattr(_bw_bi, "is_prefill", False)
+        )
+        bw_experts = None
+        if bw_fuse_shared:
+            from sglang.srt.lora.backend.blackwell import experts as bw_experts
+
+            shared_output = self._gate_shared_output_out_of_place(
+                hidden_states, shared_output
+            )
+            shared_output.record_stream(self.alt_stream)
+            shared_done_ev = current_stream.record_event()
+            bw_experts.PENDING_SHARED_ADD[0] = (shared_output, shared_done_ev)
+
+        try:
+            with torch.cuda.stream(self.alt_stream):
+                router_output = self._forward_router_experts(hidden_states)
+        finally:
+            if bw_fuse_shared:
+                consumed = bw_experts.PENDING_SHARED_ADD[0] is None
+                bw_experts.PENDING_SHARED_ADD[0] = None
 
         current_stream.wait_stream(self.alt_stream)
+
+        if bw_fuse_shared:
+            if not consumed:
+                router_output.add_(shared_output)
+            shared_output = None
 
         if staged and unstage_shared_expert_add() is None:
             # The dispatch consumed the staging (add already enqueued); skip the caller's add.

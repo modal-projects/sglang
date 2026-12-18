@@ -21,8 +21,6 @@ import torch
 import torch.nn as nn
 import triton
 from safetensors.torch import load_file
-from transformers.utils import cached_file
-
 from sglang.kernels.ops.attention.fla.layernorm_gated import RMSNorm as RMSNormGated
 from sglang.kernels.ops.attention.fla.layernorm_gated import _layer_norm_fwd
 from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
@@ -160,6 +158,7 @@ from sglang.srt.utils import (
     use_intel_amx_backend,
 )
 from sglang.srt.utils.aiter import use_aiter
+from transformers.utils import cached_file
 
 logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
@@ -177,7 +176,6 @@ _is_xpu = is_xpu()
 _use_aiter = use_aiter()
 if _use_aiter:
     from aiter.tuned_gemm import tgemm
-
     from sglang.kernels.ops.gemm.smallm_fp8_gfx950 import (
         smallm_fp8_gemm_config,
         smallm_fp8_gemm_enabled,
@@ -745,9 +743,21 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         ):
             return
         if get_lora().enable_lora or get_lora().lora_paths:
-            # LoRA wraps the individual Linear modules; the fused GEMM would
-            # bypass their adapters.
-            return
+            targets = get_lora().lora_target_modules or ()
+            if (
+                "all" in targets
+                or "in_proj_qkvz" in targets
+                or "in_proj_ba" in targets
+                or "in_proj_qkv" in targets
+                or "in_proj_z" in targets
+                or "in_proj_b" in targets
+                or "in_proj_a" in targets
+                or hasattr(self.in_proj_qkvz, "base_layer")
+                or hasattr(self.in_proj_ba, "base_layer")
+            ):
+                # LoRA wraps the individual Linear modules; the fused GEMM would
+                # bypass their adapters.
+                return
         if _use_aiter and not get_bool_env_var("SGLANG_QWEN35_PACKED_IN_PROJ", "True"):
             return
         qkvz, ba = self.in_proj_qkvz, self.in_proj_ba
@@ -780,7 +790,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
     def _finalize_fused_fp8_in_proj(self) -> bool:
         """Pack loaded Quark per-channel FP8 projections without requantizing."""
         from aiter.ops.shuffle import shuffle_weight
-
         from sglang.srt.layers.quantization.fp8_utils import use_aiter_bpreshuffle_gemm
         from sglang.srt.layers.quantization.quark.schemes.quark_w8a8_fp8 import (
             QuarkW8A8Fp8,

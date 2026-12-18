@@ -79,8 +79,8 @@ class GroupedGemmKernelSm100Bf16:
         self.contiguous_segments = contiguous_segments
         if contiguous_segments and not swap_ab:
             raise ValueError("contiguous_segments requires swap_ab")
-        if contiguous_segments and cluster_shape_mn != (1, 1):
-            raise ValueError("contiguous_segments requires a (1, 1) cluster")
+        if contiguous_segments and cluster_shape_mn[1] != 1:
+            raise ValueError("contiguous_segments requires cluster_shape_mn[1] == 1")
         self.arch = "sm_100"
 
         self.cta_group = (

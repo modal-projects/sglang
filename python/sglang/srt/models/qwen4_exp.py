@@ -101,6 +101,7 @@ from sglang.srt.models.qwen4_exp_ple_table import (
     make_ple_file_prefetcher,
     make_ple_file_rss_trimmer,
 )
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_parallel, linear_attn_parallel_group
 from sglang.srt.utils import (
     get_bool_env_var,
@@ -156,6 +157,52 @@ def _breakable_qsa_indexer(layer, hidden_states, positions, output):
         layer._qsa_prefill_topk_bridges.insert(0, output)
     output.fill_(0)
     output[: topk.shape[0]].copy_(topk)
+
+
+def _prefills_media(forward_batch: ForwardBatch) -> bool:
+    mode = _get_ple_forward_mode(forward_batch)
+    return (
+        not mode.is_decode()
+        and not mode.is_target_verify()
+        and forward_batch.contains_mm_inputs()
+    )
+
+
+def _placeholder_token_ids(
+    input_ids: torch.Tensor, forward_batch: ForwardBatch
+) -> torch.Tensor:
+    """Token ids with each multimodal pad value replaced by its placeholder id.
+
+    PLE hashes token ids, and the checkpoint saw the placeholder id at every
+    media position. The radix cache keys those positions by per-item pad values.
+    """
+    placeholder_by_pad_value = {}
+    for mm_inputs in forward_batch.mm_inputs:
+        if mm_inputs is None:
+            continue
+        placeholders = {
+            Modality.IMAGE: mm_inputs.im_token_id,
+            Modality.VIDEO: mm_inputs.video_token_id,
+            Modality.AUDIO: mm_inputs.audio_token_id,
+        }
+        for item in mm_inputs.mm_items:
+            if item is None or placeholders[item.modality] is None:
+                continue
+            for pad_value in item.padding_values():
+                placeholder_by_pad_value[pad_value] = placeholders[item.modality]
+    if not placeholder_by_pad_value:
+        return input_ids
+    pad_values = sorted(placeholder_by_pad_value)
+    sorted_pad_values = input_ids.new_tensor(pad_values)
+    placeholder_ids = input_ids.new_tensor(
+        [placeholder_by_pad_value[pad_value] for pad_value in pad_values]
+    )
+    nearest = torch.searchsorted(sorted_pad_values, input_ids).clamp_(
+        max=len(pad_values) - 1
+    )
+    return torch.where(
+        sorted_pad_values[nearest] == input_ids, placeholder_ids[nearest], input_ids
+    )
 
 
 def _get_ple_forward_mode(forward_batch: ForwardBatch) -> ForwardMode:
@@ -2301,13 +2348,23 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         get_embedding: bool = False,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ):
-        output = super().forward(
-            input_ids=input_ids,
-            positions=positions,
-            forward_batch=forward_batch,
-            get_embedding=get_embedding,
-            pp_proxy_tensors=pp_proxy_tensors,
-        )
+        batch_input_ids = forward_batch.input_ids
+        if _prefills_media(forward_batch):
+            # The multimodal routine clamps pad values and drops mm_inputs
+            # before the language model reads these ids for PLE.
+            forward_batch.input_ids = _placeholder_token_ids(
+                input_ids=input_ids, forward_batch=forward_batch
+            )
+        try:
+            output = super().forward(
+                input_ids=input_ids,
+                positions=positions,
+                forward_batch=forward_batch,
+                get_embedding=get_embedding,
+                pp_proxy_tensors=pp_proxy_tensors,
+            )
+        finally:
+            forward_batch.input_ids = batch_input_ids
         hc_hidden_states = self.model.last_hc_hidden_states
         if hc_hidden_states is not None and isinstance(output, LogitsProcessorOutput):
             output.hidden_states = hc_hidden_states

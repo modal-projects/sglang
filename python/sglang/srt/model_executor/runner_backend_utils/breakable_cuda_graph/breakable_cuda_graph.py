@@ -475,7 +475,7 @@ class BreakableCUDAGraphCapture:
         self.cuda_graph._break_fns.append(callback)
 
     def retain_for_replay(self, value: Any) -> Any:
-        return _weak_ref_if_tensor(value)
+        return value
 
     def _begin_new_segment(self) -> None:
         graph_cls = _device_graph_cls()

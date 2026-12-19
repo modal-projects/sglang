@@ -70,7 +70,7 @@ def cp_async16(dst, src, nbytes):
     _asm(
         None,
         [dst.ir_value(), src.ir_value(), nbytes.ir_value()],
-        "cp.async.cg.shared.global.L2::128B [$0],[$1],16,$2;",
+        "cp.async.cg.shared.global [$0], [$1], 16, $2;",
         "r,l,r,~{memory}",
     )
 
@@ -79,7 +79,7 @@ def cp_async_arrive_noinc(mbar):
     _asm(
         None,
         [mbar.ir_value()],
-        "cp.async.mbarrier.arrive.shared::cta.b64 [$0];",
+        "cp.async.mbarrier.arrive.noinc.shared::cta.b64 [$0];",
         "r,~{memory}",
     )
 

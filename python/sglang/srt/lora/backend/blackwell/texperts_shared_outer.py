@@ -220,7 +220,7 @@ def launch_shared_a_gu_overlapped(
     T, H = x.shape
     SL = a_gu_shared.shape[0]
     R2 = a_gu_shared.shape[-2]
-    st = _state(x.device, max(T, 256), R2)
+    st = _state(x.device, max(T, 768), R2)
     z_tok = st["z_tok"][:T]
     main_s = torch.cuda.current_stream(x.device)
     side_s = st["stream"]

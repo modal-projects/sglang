@@ -266,10 +266,16 @@ class TritonV2LoRABackend(BaseLoRABackend):
             )
             self._lm_head_pass_idx = None
         if self._sm100 is not None:
+            is_prefill_phase = (
+                forward_batch.forward_mode.is_extend()
+                and not forward_batch.forward_mode.is_cuda_graph()
+            )
             self._sm100.on_prepare_batch(
                 weight_indices,
                 lora_ranks,
                 use_prefill_cuda_graph=use_prefill_cuda_graph,
+                is_decode_or_verify=not is_prefill_phase,
+                tokens_per_request=max_len,
             )
 
     def _prepare_lm_head_batch_info(self, forward_batch, weight_indices):
@@ -354,7 +360,7 @@ class TritonV2LoRABackend(BaseLoRABackend):
         if (
             self._sm100 is not None
             and pruned_batch_info is None
-            and self.runner.phase is Phase.DECODE
+            and self._sm100.active
         ):
             y = self._sm100.forward_with_base(
                 layer, x, base_fn, lora_a, lora_b, offsets, kind=kind

@@ -44,8 +44,9 @@ logger = logging.getLogger(__name__)
 SMEM_LIMIT = 232448
 QD = 8
 MAX_TOKENS = min(
-    256, int(os.environ.get("SGLANG_BLACKWELL_MOE_LORA_MAX_TOKENS", "256"))
+    512, int(os.environ.get("SGLANG_BLACKWELL_MOE_LORA_MAX_TOKENS", "512"))
 )
+MEGA_BLOCK_MIN_T = int(os.environ.get("SGLANG_MEGA_BLOCK_MIN_T", "3"))
 BF16_GRID = int(os.environ.get("SGLANG_BLACKWELL_BF16_MOE_GRID", "148"))
 _HAS_TRITON_PDL = hasattr(getattr(tl, "extra", None), "cuda") and hasattr(
     tl.extra.cuda, "gdc_wait"
@@ -2243,7 +2244,7 @@ class MegaTExperts:
 
 
 def _t_max(T: int) -> int:
-    for cap in (2, 16, 64, 128, 256):
+    for cap in (2, 16, 64, 128, 256, 512, 768):
         if T <= cap:
             return min(cap, MAX_TOKENS)
     return MAX_TOKENS
@@ -2449,9 +2450,9 @@ class MegaBf16DecodeRunner:
 
         EA = a_gu.shape[1]
         ED = b_dn.shape[1]
-        use_block = (EA == 1) and (ED == 1) and (T >= 5) and (self.I <= 512)
+        use_block = (EA == 1) and (ED == 1) and (T >= MEGA_BLOCK_MIN_T) and (self.I <= 512)
         if use_block:
-            nt = 8 if T <= 128 else 16
+            nt = 8 if T <= 128 else (16 if T <= 256 else 32)
             split_i = 2 if (T <= 12 or (49 <= T <= 96)) else 1
             dynamic = T >= 49
             prep = _get_prep(_t_max(T), self.K, self.E, self.H, self.I, SL, 32, dev, nt)

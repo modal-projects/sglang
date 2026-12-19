@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -367,7 +368,10 @@ class MoeLoraRunner:
         if (
             self._mega_bf16 is not None
             and not batch.is_prefill
-            and batch.is_decode_phase
+            and (
+                batch.is_decode_phase
+                or os.environ.get("SGLANG_BLACKWELL_SPEC_VERIFY", "1") != "0"
+            )
         ):
             y = self._mega_bf16.run(
                 dispatch_output,

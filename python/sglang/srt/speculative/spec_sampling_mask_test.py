@@ -161,3 +161,19 @@ def test_eagle_accept_index_packs_tree_path_and_support_logprobs():
         torch.tensor([0.9, 0.1]),
     )
 
+
+def test_support_logprobs_renormalize_fp32_overshoot():
+    # FlashInfer top_k/top_p renorm can emit probabilities slightly > 1.0 or off-sum by ~1e-4.
+    capture = SpeculativeSamplingMaskCapture(
+        target_probs=torch.tensor([[[1.0000002, 0.0, 0.0]]]),
+        batch_indices=torch.tensor([0]),
+        max_top_k=3,
+        support_capture_indices=torch.tensor([0]),
+    )
+    output = capture.build_output(
+        out_tokens=torch.tensor([[0]]), commit_lens=torch.tensor([1])
+    )
+    assert output.selected_logprobs[0, 0].item() <= 0.0
+    assert output.support_logprobs[0, 0, 0].item() <= 0.0
+    assert math.isclose(output.support_logprobs[0, 0, 0].exp().item(), 1.0, abs_tol=1e-6)
+

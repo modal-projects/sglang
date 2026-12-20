@@ -168,12 +168,24 @@ class SpeculativeSamplingMaskCapture(msgspec.Struct):
                 support_tokens = support_tokens[..., :max_top_k]
             support_tokens = support_tokens.to(torch.int32)
             support_lens = (support_probs > 0).sum(dim=-1, dtype=torch.int32)
+            row_mass = target_probs.float().sum(dim=-1, keepdim=True).clamp_min(1e-30)
+            selected_prob = (
+                target_probs.gather(-1, output_tokens.unsqueeze(-1))
+                .squeeze(-1)
+                .float()
+            )
             selected_logprobs = torch.log(
-                target_probs.gather(-1, output_tokens.unsqueeze(-1)).squeeze(-1)
+                (selected_prob / row_mass.squeeze(-1)).clamp_max(1.0)
             )
             if self.support_capture_indices is not None:
+                selected_support_probs = support_probs.index_select(
+                    0, self.support_capture_indices
+                ).float()
+                selected_row_mass = row_mass.index_select(
+                    0, self.support_capture_indices
+                )
                 support_logprobs = torch.log(
-                    support_probs.index_select(0, self.support_capture_indices)
+                    (selected_support_probs / selected_row_mass).clamp_max(1.0)
                 )
             if greedy_mask is not None:
                 greedy_rows = greedy_mask[:, None]

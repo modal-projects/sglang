@@ -272,6 +272,50 @@ def _finalize_kernel(
     tl.store(out + t.to(tl.int64) * H + cols, acc.to(out.dtype.element_ty), mask=cm)
 
 
+@triton.jit
+def _zero_megablock_scratch_kernel(
+    out_ptr,
+    z_acc_ptr,
+    rtok_ptr,
+    rslot_ptr,
+    scratch_ptr,
+    blk_mask_ptr,
+    gucnt_ptr,
+    out_n,
+    z_n,
+    rows_n,
+    E: tl.constexpr,
+    MB: tl.constexpr,
+    BLOCK: tl.constexpr,
+    N_CTAS: tl.constexpr,
+):
+    """Multi-CTA parallel zero/init of all MegaBlock scratch buffers in one ~1.3us launch."""
+    pid = tl.program_id(0)
+    offs = tl.arange(0, BLOCK)
+    # Zero out[T*H] (bf16 -> zero as 0.0)
+    for base in range(pid * BLOCK, out_n, N_CTAS * BLOCK):
+        idx = base + offs
+        tl.store(out_ptr + idx, 0.0, mask=idx < out_n)
+    # Zero z_acc[T*32] (fp32)
+    for base in range(pid * BLOCK, z_n, N_CTAS * BLOCK):
+        idx = base + offs
+        tl.store(z_acc_ptr + idx, 0.0, mask=idx < z_n)
+    # Fill rtok[rows] and rslot[rows] with -1
+    for base in range(pid * BLOCK, rows_n, N_CTAS * BLOCK):
+        idx = base + offs
+        m = idx < rows_n
+        tl.store(rtok_ptr + idx, -1, mask=m)
+        tl.store(rslot_ptr + idx, -1, mask=m)
+    if pid == 0:
+        for base in range(0, E, BLOCK):
+            idx = base + offs
+            tl.store(scratch_ptr + idx, 0, mask=idx < E)
+        for base in range(0, MB, BLOCK):
+            idx = base + offs
+            tl.store(blk_mask_ptr + idx, 0, mask=idx < MB)
+        tl.store(gucnt_ptr, 0)
+
+
 @triton.jit(do_not_specialize=["n_routes", "T"])
 def _route_megablock_kernel(
     topk_ids,
@@ -297,18 +341,20 @@ def _route_megablock_kernel(
     MBB: tl.constexpr,
     BLK_NT: tl.constexpr = 8,
     USE_PDL: tl.constexpr = False,
+    PREZEROED: tl.constexpr = False,
 ):
-    """Single-kernel PDL router for MegaBlockExperts (zero dead buffers)."""
+    """Single-CTA PDL router for MegaBlockExperts (zero dead buffers; skips zero loops when PREZEROED)."""
     e = tl.arange(0, EB)
-    b = tl.arange(0, MBB)
-    tl.store(scratch + e, 0, mask=e < E)
-    tl.store(blk_mask_gu + b, 0, mask=b < MB)
-    tl.store(gucnt, 0)
-    za_n = T * 32
-    for z0 in range(0, za_n, 1024):
-        zo = z0 + tl.arange(0, 1024)
-        tl.store(z_acc + zo, 0.0, mask=zo < za_n)
-    tl.debug_barrier()
+    if not PREZEROED:
+        b = tl.arange(0, MBB)
+        tl.store(scratch + e, 0, mask=e < E)
+        tl.store(blk_mask_gu + b, 0, mask=b < MB)
+        tl.store(gucnt, 0)
+        za_n = T * 32
+        for z0 in range(0, za_n, 1024):
+            zo = z0 + tl.arange(0, 1024)
+            tl.store(z_acc + zo, 0.0, mask=zo < za_n)
+        tl.debug_barrier()
 
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
@@ -328,12 +374,13 @@ def _route_megablock_kernel(
     tl.store(nblk, nb)
     tl.store(nblk + 1, 0)
     tl.store(scratch + EB + e, bstart, mask=e < E)
-    act_rows = nb * BLK_NT
-    for r0 in range(0, act_rows, 1024):
-        ro = r0 + tl.arange(0, 1024)
-        rm = ro < act_rows
-        tl.store(rtok + ro, -1, mask=rm)
-        tl.store(rslot + ro, -1, mask=rm)
+    if not PREZEROED:
+        act_rows = nb * BLK_NT
+        for r0 in range(0, act_rows, 1024):
+            ro = r0 + tl.arange(0, 1024)
+            rm = ro < act_rows
+            tl.store(rtok + ro, -1, mask=rm)
+            tl.store(rslot + ro, -1, mask=rm)
     tl.debug_barrier()
 
     bs = tl.load(scratch + EB + loc, mask=own, other=0, volatile=True)
@@ -456,43 +503,84 @@ class PrepBF16:
             **kwargs,
         )
 
-    def route_megablock(self, topk_ids, slots, topk_w, z_acc):
+    def route_megablock(self, topk_ids, slots, topk_w, z_acc, out=None):
         T = topk_ids.shape[0]
         n = topk_ids.numel()
         eb = triton.next_power_of_2(self.E)
         mbb = triton.next_power_of_2(self.MB)
         pdl = _HAS_TRITON_PDL
         kwargs = {"launch_pdl": True} if pdl else {}
+        prezero = out is not None and T >= 32
         if not self._mb_compiled and not torch.cuda.is_current_stream_capturing():
             for block in self.route_blocks:
-                _route_megablock_kernel[(1,)](
-                    topk_ids.reshape(-1),
-                    slots,
-                    self.scratch,
-                    self.row_of,
-                    self.rtok,
-                    self.rslot,
-                    self.blk_expert,
-                    self.mask_gu,
-                    self.nblk,
-                    self.gucnt,
-                    topk_w.reshape(-1),
-                    self.rw,
-                    z_acc,
-                    min(3, n),
-                    T,
-                    self.K,
-                    E=self.E,
-                    MB=self.MB,
-                    BLOCK=block,
-                    EB=eb,
-                    MBB=mbb,
-                    BLK_NT=self.NT,
-                    USE_PDL=pdl,
-                    num_warps=8,
-                    **kwargs,
-                )
+                for pz in (False, True) if prezero else (False,):
+                    if pz:
+                        _zero_megablock_scratch_kernel[(148,)](
+                            out,
+                            z_acc,
+                            self.rtok,
+                            self.rslot,
+                            self.scratch,
+                            self.mask_gu,
+                            self.gucnt,
+                            out.numel(),
+                            T * 32,
+                            self.rows,
+                            E=self.E,
+                            MB=self.MB,
+                            BLOCK=1024,
+                            N_CTAS=148,
+                            num_warps=8,
+                        )
+                    _route_megablock_kernel[(1,)](
+                        topk_ids.reshape(-1),
+                        slots,
+                        self.scratch,
+                        self.row_of,
+                        self.rtok,
+                        self.rslot,
+                        self.blk_expert,
+                        self.mask_gu,
+                        self.nblk,
+                        self.gucnt,
+                        topk_w.reshape(-1),
+                        self.rw,
+                        z_acc,
+                        min(3, n),
+                        T,
+                        self.K,
+                        E=self.E,
+                        MB=self.MB,
+                        BLOCK=block,
+                        EB=eb,
+                        MBB=mbb,
+                        BLK_NT=self.NT,
+                        USE_PDL=pdl,
+                        PREZEROED=pz,
+                        num_warps=8,
+                        **kwargs,
+                    )
             self._mb_compiled = True
+        if prezero:
+            _zero_megablock_scratch_kernel[(148,)](
+                out,
+                z_acc,
+                self.rtok,
+                self.rslot,
+                self.scratch,
+                self.mask_gu,
+                self.gucnt,
+                out.numel(),
+                T * 32,
+                self.rows,
+                E=self.E,
+                MB=self.MB,
+                BLOCK=1024,
+                N_CTAS=148,
+                num_warps=8,
+            )
+        elif out is not None:
+            out.zero_()
         _route_megablock_kernel[(1,)](
             topk_ids.reshape(-1),
             slots,
@@ -517,6 +605,7 @@ class PrepBF16:
             MBB=mbb,
             BLK_NT=self.NT,
             USE_PDL=pdl,
+            PREZEROED=prezero,
             num_warps=8,
             **kwargs,
         )
@@ -2453,8 +2542,8 @@ class MegaBf16DecodeRunner:
         use_block = (EA == 1) and (ED == 1) and (T >= MEGA_BLOCK_MIN_T) and (self.I <= 512)
         if use_block:
             nt = 8 if T <= 128 else (16 if T <= 256 else 32)
-            split_i = 2 if (T <= 12 or (49 <= T <= 96)) else 1
-            dynamic = T >= 49
+            split_i = 2 if T <= 96 else 1
+            dynamic = True
             prep = _get_prep(_t_max(T), self.K, self.E, self.H, self.I, SL, 32, dev, nt)
             k = _get_block_kernel(
                 self.E, self.I, self.H, prep.MB, SL, dev, nt, split_i, dynamic, self.clamp
@@ -2472,8 +2561,9 @@ class MegaBf16DecodeRunner:
             from . import texperts_shared_outer as tso
 
             def _prep_block():
-                out.zero_()
-                prep.route_megablock(topk.topk_ids, slots, topk.topk_weights, z_acc_t)
+                prep.route_megablock(
+                    topk.topk_ids, slots, topk.topk_weights, z_acc_t, out=out
+                )
 
             z_gu_in = tso.launch_shared_a_gu_overlapped(
                 x, a_gu.squeeze(1), slots, _prep_block

@@ -150,6 +150,129 @@ def draft_topk1_postprocess(
     return topk_p, topk_index
 
 
+@triton.jit
+def _draft_topk1_local_reduce_kernel(
+    partial_vals,
+    partial_indices,
+    local_pair,
+    col_offset,
+    num_splits: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    offsets = tl.arange(0, BLOCK)
+    mask = offsets < num_splits
+    vals = tl.load(
+        partial_vals + row * num_splits + offsets,
+        mask=mask,
+        other=-float("inf"),
+    )
+    split = tl.argmax(vals, axis=0)
+    best_val = tl.load(partial_vals + row * num_splits + split)
+    best_idx = tl.load(partial_indices + row * num_splits + split) + col_offset
+    tl.store(local_pair + row * 2, best_val)
+    tl.store(local_pair + row * 2 + 1, best_idx.to(tl.float32))
+
+
+@triton.jit
+def _draft_topk1_tp_finalize_kernel(
+    gathered_pair,
+    topk_p,
+    topk_index,
+    positions,
+    draft_tokens,
+    draft_tokens_stride,
+    draft_token_column,
+    bs,
+    TP_SIZE: tl.constexpr,
+    WRITE_DRAFT_TOKEN: tl.constexpr,
+    ADVANCE_POS: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    best_val = -float("inf")
+    best_idx = 0
+    for r in tl.static_range(TP_SIZE):
+        base = (r * bs + row) * 2
+        v = tl.load(gathered_pair + base)
+        idx = tl.load(gathered_pair + base + 1).to(tl.int32)
+        take = v > best_val
+        best_val = tl.where(take, v, best_val)
+        best_idx = tl.where(take, idx, best_idx)
+    out_idx = best_idx.to(tl.int64)
+    tl.store(topk_index + row, out_idx)
+    tl.store(topk_p + row, 1.0)
+    if WRITE_DRAFT_TOKEN:
+        tl.store(draft_tokens + row * draft_tokens_stride + draft_token_column, out_idx)
+    if ADVANCE_POS:
+        pos = tl.load(positions + row)
+        tl.store(positions + row, pos + 1)
+
+
+def draft_topk1_sharded_postprocess(
+    shard_logits: torch.Tensor,
+    *,
+    col_offset: int,
+    valid_width: int,
+    tp_group,
+    positions: torch.Tensor | None = None,
+    draft_tokens: torch.Tensor | None = None,
+    draft_token_column: int = 0,
+):
+    """Distributed topk=1 argmax over a TP vocab shard (all-gathers 8 bytes/row instead of full vocab logits)."""
+    assert shard_logits.ndim == 2 and shard_logits.stride(1) == 1
+    bs = shard_logits.shape[0]
+    dev = shard_logits.device
+    topk_p = torch.empty((bs, 1), dtype=torch.float32, device=dev)
+    topk_index = torch.empty((bs, 1), dtype=torch.int64, device=dev)
+    if bs == 0:
+        return topk_p, topk_index
+
+    block = _DRAFT_TOPK1_BLOCK
+    num_splits = triton.cdiv(valid_width, block)
+    partial_vals = torch.empty((bs, num_splits), dtype=torch.float32, device=dev)
+    partial_indices = torch.empty((bs, num_splits), dtype=torch.int32, device=dev)
+    _draft_topk1_partial_argmax_kernel[(bs, num_splits)](
+        shard_logits,
+        partial_vals,
+        partial_indices,
+        shard_logits.stride(0),
+        valid_width,
+        num_splits,
+        BLOCK=block,
+        num_warps=8,
+    )
+    local_pair = torch.empty((bs, 2), dtype=torch.float32, device=dev)
+    _draft_topk1_local_reduce_kernel[(bs,)](
+        partial_vals,
+        partial_indices,
+        local_pair,
+        col_offset,
+        num_splits,
+        BLOCK=triton.next_power_of_2(num_splits),
+        num_warps=1,
+    )
+    tp_size = tp_group.world_size
+    gathered = torch.empty((tp_size, bs, 2), dtype=torch.float32, device=dev)
+    tp_group.all_gather_into_tensor(gathered.view(-1, 2), local_pair)
+    write_draft = draft_tokens is not None
+    advance_pos = positions is not None
+    _draft_topk1_tp_finalize_kernel[(bs,)](
+        gathered,
+        topk_p,
+        topk_index,
+        positions if advance_pos else topk_index,
+        draft_tokens if write_draft else topk_index,
+        draft_tokens.stride(0) if write_draft else 0,
+        draft_token_column,
+        bs,
+        TP_SIZE=tp_size,
+        WRITE_DRAFT_TOKEN=write_draft,
+        ADVANCE_POS=advance_pos,
+        num_warps=1,
+    )
+    return topk_p, topk_index
+
+
 def draft_topk1_argmax_only(next_token_logits: torch.Tensor):
     """Select top-k=1 without mutating caller-owned positions."""
     # The upstream finalizer always advances positions. Draft-extend has already

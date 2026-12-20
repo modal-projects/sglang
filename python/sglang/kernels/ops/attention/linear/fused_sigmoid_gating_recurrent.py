@@ -1,3 +1,4 @@
+import os
 from typing import Optional
 
 import torch
@@ -70,6 +71,17 @@ def _select_recurrent_launch_config(
         # updates independently, so BV=4 spreads the serial per-token chain
         # over 8x the CTAs with identical output (6.99 vs 13.66 us isolated).
         return 4, 1
+    if (
+        _is_sm103
+        and not is_kda
+        and target_verify
+        and k == 128
+        and v == 128
+        and os.environ.get("SGLANG_GDN_SM103_NARROW_BV", "1") != "0"
+    ):
+        # B300 GDN verify: BV=4 (n<=8) / BV=8 (n>8) cuts register pressure and
+        # improves SM occupancy (6.0 vs 13.0 us at B=1; 62.4 vs 76.4 us at B=64).
+        return (4 if n <= 8 else 8), 1
     return min(triton.next_power_of_2(v), 32), 1
 
 

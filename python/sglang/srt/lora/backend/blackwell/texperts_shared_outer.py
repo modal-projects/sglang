@@ -2,9 +2,72 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 import triton
 import triton.language as tl
+
+
+@triton.jit
+def _shared_a_gu_nosplit_kernel(
+    x_ptr,
+    a_ptr,
+    slots_ptr,
+    z_ptr,
+    T,
+    H: tl.constexpr,
+    R2: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    USE_PDL: tl.constexpr,
+):
+    """Single-kernel inline Tensor-Core shared A_gu (zero side-stream events, zero planes/reduce)."""
+    sl = tl.program_id(0)
+    bt = tl.program_id(1)
+    t_offs = bt * BLOCK_T + tl.arange(0, BLOCK_T)
+    t_ok = t_offs < T
+    sl_t = tl.load(slots_ptr + t_offs, mask=t_ok, other=-1)
+    mt = t_ok & (sl_t == sl)
+    if tl.sum(mt.to(tl.int32)) == 0:
+        if sl == 0:
+            # Zero out base-only (sl < 0) rows once so MegaBlock sees clean zeros.
+            mb = t_ok & (sl_t < 0)
+            if tl.sum(mb.to(tl.int32)) > 0:
+                r_offs = tl.arange(0, R2)
+                tl.store(
+                    z_ptr + t_offs[:, None].to(tl.int64) * R2 + r_offs[None, :],
+                    tl.zeros((BLOCK_T, R2), dtype=tl.float32),
+                    mask=mb[:, None],
+                )
+        return
+    r_offs = tl.arange(0, R2)
+    a_base = a_ptr + sl.to(tl.int64) * R2 * H
+    acc = tl.zeros((BLOCK_T, R2), dtype=tl.float32)
+    for k0 in range(0, H, BLOCK_K):
+        k_offs = k0 + tl.arange(0, BLOCK_K)
+        x_tile = tl.load(
+            x_ptr + t_offs[:, None].to(tl.int64) * H + k_offs[None, :],
+            mask=mt[:, None],
+            other=0.0,
+        )
+        a_tile = tl.load(a_base + r_offs[:, None] * H + k_offs[None, :])
+        acc = tl.dot(x_tile, tl.trans(a_tile), acc=acc)
+    tl.store(
+        z_ptr + t_offs[:, None].to(tl.int64) * R2 + r_offs[None, :],
+        acc,
+        mask=mt[:, None],
+    )
+    if sl == 0:
+        mb = t_ok & (sl_t < 0)
+        if tl.sum(mb.to(tl.int32)) > 0:
+            tl.store(
+                z_ptr + t_offs[:, None].to(tl.int64) * R2 + r_offs[None, :],
+                tl.zeros((BLOCK_T, R2), dtype=tl.float32),
+                mask=mb[:, None],
+            )
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @triton.jit
@@ -216,12 +279,57 @@ def launch_shared_a_gu_overlapped(
     slots: torch.Tensor,
     prep_fn,
 ) -> torch.Tensor:
-    """Run shared-outer A_gu on a side stream overlapped with prep_fn(), using fresh events during CUDA graph capture."""
+    """Compute shared-outer A_gu and run prep_fn(). Defaults to inline main-stream execution to avoid CUDA-event fork/join bubbles."""
     T, H = x.shape
     SL = a_gu_shared.shape[0]
     R2 = a_gu_shared.shape[-2]
     st = _state(x.device, max(T, 768), R2)
     z_tok = st["z_tok"][:T]
+
+    if os.environ.get("SGLANG_SHARED_AGU_INLINE", "0") == "1":
+        if T >= 16 and H % 128 == 0:
+            block_t = 32 if T >= 128 else 16
+            _shared_a_gu_nosplit_kernel[(SL, triton.cdiv(T, block_t))](
+                x,
+                a_gu_shared,
+                slots,
+                z_tok,
+                T,
+                H=H,
+                R2=R2,
+                BLOCK_T=block_t,
+                BLOCK_K=128,
+                USE_PDL=False,
+                num_warps=4,
+            )
+        else:
+            sk = 8
+            planes = st["planes"][:T, :sk]
+            _shared_a_gu_planes_kernel[(T, R2 // 32, sk)](
+                x,
+                a_gu_shared,
+                slots,
+                planes,
+                T,
+                H=H,
+                R2=R2,
+                BLOCK_R=32,
+                BLOCK_K=128,
+                SPLIT_K=sk,
+                num_warps=4,
+            )
+            _shared_a_gu_reduce_kernel[(T,)](
+                planes,
+                slots,
+                z_tok,
+                T,
+                R2=R2,
+                SPLIT_K=sk,
+                num_warps=2,
+            )
+        prep_fn()
+        return z_tok
+
     main_s = torch.cuda.current_stream(x.device)
     side_s = st["stream"]
     if torch.cuda.is_current_stream_capturing():

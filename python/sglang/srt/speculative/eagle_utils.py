@@ -27,6 +27,7 @@ from sglang.srt.mem_cache.allocation_sizing import (
     page_aligned_decode_alloc_lens,
 )
 from sglang.srt.runtime_context import get_spec
+from sglang.srt.speculative.spec_sampling_mask import SpeculativeSamplingMaskCapture
 from sglang.srt.utils import (
     is_cpu,
     is_cuda,
@@ -513,6 +514,7 @@ def _can_use_sparse_uno_tree_target_sampling(
         _is_cuda
         and max_top_k <= _SPARSE_TOP_K_LIMIT
         and sampling_info.sampling_seed is None
+        and sampling_info.sampling_mask_batch_indices is None
         and not sampling_info.need_min_p_sampling
         and not get_spec().speculative_use_rejection_sampling
     )
@@ -637,6 +639,8 @@ def eagle_sample(
 
     # Sample tokens
     target_predict = None
+    capture_sampling_mask = sampling_info.sampling_mask_batch_indices is not None
+    captured_target_probs = None
     use_rejection_sampling = get_spec().speculative_use_rejection_sampling
     if _verify_uses_greedy(
         is_all_greedy=sampling_info.is_all_greedy,
@@ -782,6 +786,8 @@ def eagle_sample(
             threshold_acc=get_spec().speculative_accept_threshold_acc,
             deterministic=True,
         )
+        if capture_sampling_mask:
+            captured_target_probs = target_probs
         del (
             expanded_temperature,
             target_probs,
@@ -843,6 +849,23 @@ def eagle_sample(
     # tensor includes the trailing/bonus token via out-of-place +1 so the
     # name no longer flips semantics mid-function (naming doc C2).
     accept_lens = num_correct_drafts + 1
+    if capture_sampling_mask:
+        greedy_mask = (
+            None
+            if captured_target_probs is None
+            else torch.le(sampling_info.top_ks.view(-1)[:bs], 1)
+        )
+        logits_output.sampling_mask_output = SpeculativeSamplingMaskCapture(
+            target_probs=captured_target_probs,
+            batch_indices=sampling_info.sampling_mask_batch_indices,
+            max_top_k=max(sampling_info.sampling_mask_top_ks),
+            greedy_mask=greedy_mask,
+            support_capture_indices=sampling_info.sampling_support_logprobs_capture_indices,
+        ).build_output(
+            out_tokens=predict,
+            commit_lens=accept_lens,
+            accept_index=accept_index,
+        )
     if watermark_state is not None and sampling_info.has_watermark_candidates:
         watermark_state.record_speculative(
             batch.req_pool_indices,

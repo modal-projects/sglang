@@ -113,3 +113,51 @@ def test_greedy_support_logprobs_are_zero():
     )
     assert output.support_logprobs.tolist() == [[[0.0], [0.0]]]
     assert output.token_ids.tolist() == [[[3], [4]]]
+
+
+def test_eagle_accept_index_packs_tree_path_and_support_logprobs():
+    # Batch size 2, draft_token_num 3, max_tree_depth 2; req 0 selects slots [0, 2], req 1 selects [3, -1].
+    target_probs = torch.tensor(
+        [
+            [
+                [0.0, 0.2, 0.8, 0.0],
+                [0.5, 0.5, 0.0, 0.0],
+                [0.1, 0.0, 0.0, 0.9],
+            ],
+            [
+                [0.0, 0.3, 0.7, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+            ],
+        ]
+    )
+    predict = torch.tensor([2, 0, 3, 2, 0, 0], dtype=torch.int32)
+    accept_index = torch.tensor([[0, 2], [3, -1]], dtype=torch.int32)
+    capture = SpeculativeSamplingMaskCapture(
+        target_probs=target_probs,
+        batch_indices=torch.tensor([0, 1]),
+        max_top_k=4,
+        greedy_mask=torch.tensor([False, True]),
+        support_capture_indices=torch.tensor([0]),
+    )
+    output = capture.build_output(
+        out_tokens=predict,
+        commit_lens=torch.tensor([2, 1]),
+        accept_index=accept_index,
+    )
+    assert output.num_accept_tokens.tolist() == [2, 1]
+    assert output.lengths[0].tolist() == [2, 2]
+    assert output.lengths[1, 0].item() == 1
+    assert math.isclose(output.selected_logprobs[0, 0].item(), math.log(0.8), rel_tol=1e-6)
+    assert math.isclose(output.selected_logprobs[0, 1].item(), math.log(0.9), rel_tol=1e-6)
+    assert output.selected_logprobs[1, 0].item() == 0.0
+    assert output.support_logprobs.shape == (1, 2, 4)
+    torch.testing.assert_close(
+        output.support_logprobs[0, 0, :2].exp(),
+        torch.tensor([0.8, 0.2]),
+    )
+    torch.testing.assert_close(
+        output.support_logprobs[0, 1, :2].exp(),
+        torch.tensor([0.9, 0.1]),
+    )
+

@@ -586,6 +586,7 @@ def test_triton_v2_dp_decode_cuda_graph_replay_and_phase(
     backend = TritonV2LoRABackend(3, torch.device("cpu"))
     sm100_calls: list[tuple[list[int], int | None]] = []
     backend._sm100 = SimpleNamespace(
+        active=True,
         fill_decode_batch=lambda batch, wi, ranks, scales: (
             batch.lora_ranks.copy_(torch.tensor(ranks, dtype=torch.int32)),
             batch.scalings.copy_(torch.tensor(scales, dtype=torch.float32)),
@@ -593,7 +594,7 @@ def test_triton_v2_dp_decode_cuda_graph_replay_and_phase(
             if wi
             else None,
         ),
-        on_prepare_batch=lambda wi, ranks, *, use_prefill_cuda_graph, override_num_tokens=None: sm100_calls.append(
+        on_prepare_batch=lambda wi, ranks, *, use_prefill_cuda_graph, override_num_tokens=None, is_decode_or_verify=None, tokens_per_request=1: sm100_calls.append(
             (list(wi), override_num_tokens)
         ),
         reset_batch_state=lambda: None,

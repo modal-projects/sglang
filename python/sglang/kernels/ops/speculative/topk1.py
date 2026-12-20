@@ -228,29 +228,33 @@ def draft_topk1_sharded_postprocess(
         return topk_p, topk_index
 
     block = _DRAFT_TOPK1_BLOCK
-    num_splits = triton.cdiv(valid_width, block)
-    partial_vals = torch.empty((bs, num_splits), dtype=torch.float32, device=dev)
-    partial_indices = torch.empty((bs, num_splits), dtype=torch.int32, device=dev)
-    _draft_topk1_partial_argmax_kernel[(bs, num_splits)](
-        shard_logits,
-        partial_vals,
-        partial_indices,
-        shard_logits.stride(0),
-        valid_width,
-        num_splits,
-        BLOCK=block,
-        num_warps=8,
-    )
     local_pair = torch.empty((bs, 2), dtype=torch.float32, device=dev)
-    _draft_topk1_local_reduce_kernel[(bs,)](
-        partial_vals,
-        partial_indices,
-        local_pair,
-        col_offset,
-        num_splits,
-        BLOCK=triton.next_power_of_2(num_splits),
-        num_warps=1,
-    )
+    if valid_width <= 0:
+        local_pair[:, 0] = -float("inf")
+        local_pair[:, 1] = 0.0
+    else:
+        num_splits = triton.cdiv(valid_width, block)
+        partial_vals = torch.empty((bs, num_splits), dtype=torch.float32, device=dev)
+        partial_indices = torch.empty((bs, num_splits), dtype=torch.int32, device=dev)
+        _draft_topk1_partial_argmax_kernel[(bs, num_splits)](
+            shard_logits,
+            partial_vals,
+            partial_indices,
+            shard_logits.stride(0),
+            valid_width,
+            num_splits,
+            BLOCK=block,
+            num_warps=8,
+        )
+        _draft_topk1_local_reduce_kernel[(bs,)](
+            partial_vals,
+            partial_indices,
+            local_pair,
+            col_offset,
+            num_splits,
+            BLOCK=triton.next_power_of_2(num_splits),
+            num_warps=1,
+        )
     tp_size = tp_group.world_size
     gathered = torch.empty((tp_size, bs, 2), dtype=torch.float32, device=dev)
     tp_group.all_gather_into_tensor(gathered.view(-1, 2), local_pair)

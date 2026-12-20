@@ -1117,10 +1117,23 @@ class LogitsProcessor(nn.Module):
         draft_token_column: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """TP-sharded topk=1 argmax for MTP draft steps (avoids full vocab all-gather)."""
-        from sglang.kernels.ops.speculative.topk1 import draft_topk1_sharded_postprocess
+        from sglang.kernels.ops.speculative.topk1 import (
+            draft_topk1_argmax_only,
+            draft_topk1_postprocess,
+            draft_topk1_sharded_postprocess,
+        )
 
-        group = get_parallel().tp_group
         shard_width = logits.shape[-1]
+        if shard_width >= self.vocab_size:
+            if positions is not None:
+                return draft_topk1_postprocess(
+                    logits,
+                    positions,
+                    draft_tokens=draft_tokens,
+                    draft_token_column=draft_token_column,
+                )
+            return draft_topk1_argmax_only(logits)
+        group = get_parallel().tp_group
         col_offset = group.rank_in_group * shard_width
         valid_width = max(0, min(shard_width, self.vocab_size - col_offset))
         return draft_topk1_sharded_postprocess(

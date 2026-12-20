@@ -855,7 +855,7 @@ def eagle_sample(
             if captured_target_probs is None
             else torch.le(sampling_info.top_ks.view(-1)[:bs], 1)
         )
-        logits_output.sampling_mask_output = SpeculativeSamplingMaskCapture(
+        mask_output = SpeculativeSamplingMaskCapture(
             target_probs=captured_target_probs,
             batch_indices=sampling_info.sampling_mask_batch_indices,
             max_top_k=max(sampling_info.sampling_mask_top_ks),
@@ -866,6 +866,21 @@ def eagle_sample(
             commit_lens=accept_lens,
             accept_index=accept_index,
         )
+        tp_group = (
+            get_parallel().attn_tp_group
+            if is_dp_attention_enabled()
+            else get_parallel().tp_group
+        )
+        if tp_group.world_size > 1:
+            # All TP ranks must make the same request-abort decision on OVERFLOW/INVALID.
+            synced_statuses = mask_output.statuses.to(torch.int32)
+            torch.distributed.all_reduce(
+                synced_statuses,
+                op=torch.distributed.ReduceOp.MAX,
+                group=tp_group.device_group,
+            )
+            mask_output.statuses.copy_(synced_statuses.to(torch.int8))
+        logits_output.sampling_mask_output = mask_output
     if watermark_state is not None and sampling_info.has_watermark_candidates:
         watermark_state.record_speculative(
             batch.req_pool_indices,

@@ -513,7 +513,7 @@ class PrepBF16:
         prezero = out is not None and T >= 32
         if not self._mb_compiled and not torch.cuda.is_current_stream_capturing():
             for block in self.route_blocks:
-                for pz in (False, True) if prezero else (False,):
+                for pz in (False, True) if out is not None else (False,):
                     if pz:
                         _zero_megablock_scratch_kernel[(148,)](
                             out,
@@ -2524,6 +2524,7 @@ class MegaBf16DecodeRunner:
                 and w2a.is_contiguous()
                 and a_gu.is_contiguous()
                 and a_dn.is_contiguous()
+                and b_dn.is_contiguous()
             )
         ):
             return None
@@ -2542,7 +2543,7 @@ class MegaBf16DecodeRunner:
         use_block = (EA == 1) and (ED == 1) and (T >= MEGA_BLOCK_MIN_T) and (self.I <= 512)
         if use_block:
             nt = 8 if T <= 128 else (16 if T <= 256 else 32)
-            split_i = 2 if T <= 96 else 1
+            split_i = 2 if (T <= 96 and self.I >= 256) else 1
             dynamic = True
             prep = _get_prep(_t_max(T), self.K, self.E, self.H, self.I, SL, 32, dev, nt)
             k = _get_block_kernel(

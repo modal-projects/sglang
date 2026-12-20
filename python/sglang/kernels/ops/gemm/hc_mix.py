@@ -218,6 +218,7 @@ def _hc_mix_up_apply_kernel(
     mask_m = offs_m < num_rows
     offs_r = tl.arange(0, LOWRANK)
     offs_j = bj * BLOCK_J + tl.arange(0, BLOCK_J)
+    mask_j = offs_j < HS
 
     t_sum = tl.zeros((BLOCK_M, LOWRANK), dtype=tl.float32)
     for sk in tl.static_range(SPLIT_K):
@@ -233,12 +234,16 @@ def _hc_mix_up_apply_kernel(
     K = HC * HS
     for g in tl.static_range(HC):
         j_g = g * HS + offs_j
-        wu = tl.load(w_up_ptr + j_g[:, None].to(tl.int64) * LOWRANK + offs_r[None, :])
+        wu = tl.load(
+            w_up_ptr + j_g[:, None].to(tl.int64) * LOWRANK + offs_r[None, :],
+            mask=mask_j[:, None],
+            other=0.0,
+        )
         logits = tl.dot(t_act, tl.trans(wu))
         gate = tl.sigmoid(logits)
         xg = tl.load(
             x_ptr + offs_m[:, None].to(tl.int64) * K + j_g[None, :],
-            mask=mask_m[:, None],
+            mask=mask_m[:, None] & mask_j[None, :],
             other=0.0,
         ).to(tl.float32)
         acc += gate * xg
@@ -246,17 +251,17 @@ def _hc_mix_up_apply_kernel(
     tl.store(
         out_ptr + offs_m[:, None].to(tl.int64) * HS + offs_j[None, :],
         (acc * inv_hc).to(out_ptr.dtype.element_ty),
-        mask=mask_m[:, None],
+        mask=mask_m[:, None] & mask_j[None, :],
     )
 
 
 def fused_hc_mix_supported(
     hyper_input_normed: torch.Tensor, w_down: torch.Tensor, w_up: torch.Tensor
 ) -> bool:
+    if _deterministic_inference():
+        return False
     rows = hyper_input_normed.shape[0]
     if rows <= _FUSED_MIX_MAX_ROWS:
-        if _deterministic_inference():
-            return False
         return (
             hyper_input_normed.is_cuda
             and hyper_input_normed.dtype in (torch.bfloat16, torch.float16)
@@ -341,7 +346,7 @@ def fused_hc_mix(
         num_warps=4,
     )
     block_j = 64
-    _hc_mix_up_apply_kernel[(triton.cdiv(rows, block_m), hs // block_j)](
+    _hc_mix_up_apply_kernel[(triton.cdiv(rows, block_m), triton.cdiv(hs, block_j))](
         hyper_input_normed,
         part,
         w_up,

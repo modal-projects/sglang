@@ -348,16 +348,16 @@ class TritonV2LoRABackend(BaseLoRABackend):
             g_toks = forward_batch.global_num_tokens_cpu
             if not use_prefill_cuda_graph and g_toks is not None and len(g_toks) > 1:
                 sm100_tokens = g_toks[dp_slot_in(g_toks)]
-            is_prefill_phase = (
-                forward_batch.forward_mode.is_extend()
-                and not forward_batch.forward_mode.is_cuda_graph()
+            is_decode_or_verify = (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
             )
             self._sm100.on_prepare_batch(
                 weight_indices,
                 lora_ranks,
                 use_prefill_cuda_graph=use_prefill_cuda_graph,
                 override_num_tokens=sm100_tokens,
-                is_decode_or_verify=not is_prefill_phase,
+                is_decode_or_verify=is_decode_or_verify,
                 tokens_per_request=max_len,
             )
 

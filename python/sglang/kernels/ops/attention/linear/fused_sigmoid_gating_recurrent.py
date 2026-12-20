@@ -21,6 +21,16 @@ _is_sm103 = is_cuda() and get_device_sm() == 103
 _is_sm107 = is_cuda() and get_device_sm() == 107
 
 
+def _deterministic_inference() -> bool:
+    from sglang.srt.runtime_context import get_exec
+
+    try:
+        exec_cfg = get_exec()
+    except ValueError:
+        return False
+    return bool(exec_cfg.deterministic.enable_deterministic_inference)
+
+
 def _select_recurrent_launch_config(
     n: int,
     h: int,
@@ -77,6 +87,7 @@ def _select_recurrent_launch_config(
         and target_verify
         and k == 128
         and v == 128
+        and not _deterministic_inference()
         and os.environ.get("SGLANG_GDN_SM103_NARROW_BV", "1") != "0"
     ):
         # B300 GDN verify: BV=4 (n<=8) / BV=8 (n>8) cuts register pressure and

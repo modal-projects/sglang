@@ -127,7 +127,7 @@ class CuteDslTileMixin:
                     use_2cta_instrs=True,
                     occupancy=self.OCCUPANCY,
                     mma_inst_tile_k=self.MMA_INST_TILE_K,
-                    persistent_clusters=persistent_clusters // 2,
+                    persistent_clusters=max(1, persistent_clusters // 2),
                 )
             else:
                 config = GroupedGemmConfig(

@@ -46,8 +46,9 @@ def fast_topk(
 
     Row b selects the `topk` largest values in
     ``score[b, row_starts[b] : row_starts[b] + lengths[b]]`` and returns their
-    indices relative to ``row_starts[b]``. Slots beyond ``lengths[b]`` are -1.
-    Output order within a row is unspecified (atomic collection order).
+    indices relative to ``row_starts[b]`` in ascending order. Slots beyond
+    ``lengths[b]`` are -1. Equal scores keep the smaller index, so repeated calls
+    return the same output.
 
     Parameters
     ----------

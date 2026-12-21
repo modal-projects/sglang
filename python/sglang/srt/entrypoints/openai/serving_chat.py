@@ -2076,6 +2076,10 @@ class OpenAIServingChat(OpenAIServingBase):
         modalities = []
 
         template_content_format = self.template_manager.jinja_template_content_format
+        if self.is_qwen4_tokenizer:
+            # No Jinja template to detect from: this tokenizer renders content
+            # parts, media included, in Python.
+            template_content_format = "openai"
 
         # Try custom encoding first (override in subclass for custom renderers)
         thinking_mode = (

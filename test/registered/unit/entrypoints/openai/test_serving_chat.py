@@ -826,6 +826,32 @@ class ServingChatTestCase(CustomTestCase):
         )
         self.assertEqual(self.tm.tokenizer.apply_chat_template.call_count, 1)
 
+    def test_qwen4_tokenizer_renders_image_parts_without_a_jinja_template(self):
+        self.template_manager.chat_template_name = None
+        self.template_manager.jinja_template_content_format = "string"
+        self.chat.is_qwen4_tokenizer = True
+        text_part = {"type": "text", "text": "What is this?"}
+        request = ChatCompletionRequest(
+            model="x",
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": "image-a"}},
+                        text_part,
+                    ],
+                }
+            ],
+        )
+
+        result = self.chat._apply_jinja_template(request, None, is_multimodal=True)
+
+        self.assertEqual([item.url for item in result.image_data], ["image-a"])
+        rendered_messages = self.tm.tokenizer.apply_chat_template.call_args[0][0]
+        self.assertEqual(
+            rendered_messages[0]["content"], [{"type": "image"}, text_part]
+        )
+
     def test_parsers_follow_the_control_plane_overlay(self):
         """Template detection records the parsers through `override`, so they
         answer from the bags; `ServerArgs` keeps the launcher's seed."""

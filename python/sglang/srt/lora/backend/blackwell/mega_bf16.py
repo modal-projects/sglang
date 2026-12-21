@@ -177,6 +177,9 @@ def _route_bf16_kernel(
         tl.store(ad_s + off, -1, mask=m)
     tl.debug_barrier()
 
+    # moe_fused_gate launches its dependents before it stores topk_ids.
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
     i = tl.arange(0, BLOCK)
     vi = i < n_routes
     loc = tl.load(topk_ids + i, mask=vi, other=-1).to(tl.int32)
@@ -250,11 +253,11 @@ def _finalize_kernel(
     cm = cols < H
     kk = tl.arange(0, KP)
     km = kk < TOPK
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
     rows = tl.load(row_of + t * TOPK + kk, mask=km, other=-1)
     ws = tl.load(topk_w + t * TOPK + kk, mask=km, other=0.0)
     ok = rows >= 0
-    if USE_PDL:
-        tl.extra.cuda.gdc_wait()
     v = tl.load(
         y + rows.to(tl.int64)[:, None] * H + cols[None, :],
         mask=ok[:, None] & cm[None, :],

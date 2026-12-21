@@ -78,6 +78,11 @@ _NON_PERSISTENT_BUFFER_PATTERNS = (
     "expert_mask_gpu",
     # MRotaryEmbedding's int64 rotary-lane -> position-axis map
     "axis_map",
+    # Qwen4 forward-pass activation scratch buffers (populated lazily during forward)
+    "last_hc_hidden_states",
+    "_eager_prefetch_buffer",
+    "_graph_prefetch_buffers",
+    "_qsa_prefill_topk_bridges",
 )
 
 

@@ -1,5 +1,6 @@
 import contextlib
 import logging
+import os
 import time
 from typing import Callable, List, Optional
 
@@ -256,6 +257,21 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         )
         self.init_token_map()
         self.init_lm_head()
+        self._use_draft_sharded_argmax = False
+        draft_lp = getattr(self.draft_runner.model, "logits_processor", None)
+        if (
+            self.topk == 1
+            and not get_spec().speculative_use_rejection_sampling
+            and self.hot_token_id is None
+            and draft_lp is not None
+            and draft_lp.do_tensor_parallel_all_gather
+            and not draft_lp.use_attn_tp_group
+            and not draft_lp.do_tensor_parallel_all_gather_dp_attn
+            and draft_lp.vocab_size < (1 << 24)
+            and os.environ.get("SGLANG_DRAFT_SHARDED_ARGMAX", "1") != "0"
+        ):
+            draft_lp.defer_draft_argmax = True
+            self._use_draft_sharded_argmax = True
 
         if get_spec().speculative_use_rejection_sampling:
             target_vocab_size = self.target_worker.model_config.vocab_size
@@ -865,7 +881,14 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     draft_probs_list.append(probs)
                     forward_batch.positions.add_(1)
                 elif self.topk == 1:
-                    if _is_cuda or _is_hip:
+                    if self._use_draft_sharded_argmax:
+                        topk_p, topk_index = self.draft_runner.model.logits_processor.distributed_draft_argmax(
+                            logits_output.next_token_logits,
+                            positions=forward_batch.positions,
+                            draft_tokens=draft_tokens_topk1,
+                            draft_token_column=i + 1,
+                        )
+                    elif _is_cuda or _is_hip:
                         topk_p, topk_index = draft_topk1_postprocess(
                             logits_output.next_token_logits,
                             forward_batch.positions,
@@ -888,11 +911,16 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     forward_batch.positions.add_(1)
                 if self.draft_runner.model_config.model_is_mrope:
                     forward_batch.mrope_positions.add_(1)
+                oob_vocab = (
+                    self.draft_runner.model.logits_processor.vocab_size
+                    if self._use_draft_sharded_argmax
+                    else logits_output.next_token_logits.shape[-1]
+                )
                 maybe_detect_oob(
                     topk_index,
                     0,
-                    logits_output.next_token_logits.shape[-1],
-                    f"draft_forward step {i}: topk_index OOB vs vocab_size={logits_output.next_token_logits.shape[-1]}",
+                    oob_vocab,
+                    f"draft_forward step {i}: topk_index OOB vs vocab_size={oob_vocab}",
                 )
                 if self.hot_token_id is not None:
                     topk_index = self.hot_token_id[topk_index]
@@ -1069,20 +1097,26 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         # Assemble the next-iter draft spec_info from the extend output.
         use_rejection_sampling = get_spec().speculative_use_rejection_sampling
-        probs = renorm_draft_probs(
-            logits_output.next_token_logits,
-            batch.sampling_info,
-            use_rejection_sampling,
-        )
-        if use_rejection_sampling:
-            topk_p, topk_index = fast_sample(
-                probs,
-                num_samples=1,
-                sampling_seed=batch.sampling_info.sampling_seed,
-                positions=batch.seq_lens,
+        if self._use_draft_sharded_argmax and not use_rejection_sampling:
+            topk_p, topk_index = self.draft_runner.model.logits_processor.distributed_draft_argmax(
+                logits_output.next_token_logits,
             )
+            probs = None
         else:
-            topk_p, topk_index = fast_topk(probs, self.topk, dim=-1)
+            probs = renorm_draft_probs(
+                logits_output.next_token_logits,
+                batch.sampling_info,
+                use_rejection_sampling,
+            )
+            if use_rejection_sampling:
+                topk_p, topk_index = fast_sample(
+                    probs,
+                    num_samples=1,
+                    sampling_seed=batch.sampling_info.sampling_seed,
+                    positions=batch.seq_lens,
+                )
+            else:
+                topk_p, topk_index = fast_topk(probs, self.topk, dim=-1)
         return EagleDraftInput(
             topk_p=topk_p,
             topk_index=topk_index,
@@ -1251,6 +1285,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 sampling_seed=batch.sampling_info.sampling_seed,
                 positions=batch_result.new_seq_lens,
             )
+        elif self._use_draft_sharded_argmax:
+            ret_topk_p, ret_topk_index = (
+                self.draft_runner.model.logits_processor.distributed_draft_argmax(
+                    draft_logits_output.next_token_logits,
+                )
+            )
+            ret_draft_probs = None
         elif self.topk == 1 and _is_hip:
             ret_topk_p, ret_topk_index = draft_topk1_argmax_only(
                 draft_logits_output.next_token_logits

@@ -490,6 +490,7 @@ class LogitsProcessor(nn.Module):
         # Set before graph capture by a speculative worker that finishes the TP
         # gather itself (see finish_deferred_gather / deferred_argmax).
         self.defer_verify_gather = False
+        self.defer_draft_argmax = False
         self.final_logit_softcapping = getattr(
             self.config, "final_logit_softcapping", None
         )
@@ -1008,6 +1009,17 @@ class LogitsProcessor(nn.Module):
         if self.logit_scale is not None:
             logits.mul_(self.logit_scale)
 
+        if (
+            self.defer_draft_argmax
+            and self.do_tensor_parallel_all_gather
+            and not self.use_attn_tp_group
+            and not self.do_tensor_parallel_all_gather_dp_attn
+            and logits.is_cuda
+            and logits.dim() == 2
+            and logits.is_contiguous()
+        ):
+            return logits
+
         if self._can_gather_softcap_fused(
             logits, local_hidden_states, lm_head, logits_metadata
         ):
@@ -1095,6 +1107,44 @@ class LogitsProcessor(nn.Module):
 
     def is_deferred_shard(self, logits: torch.Tensor) -> bool:
         return self.defer_verify_gather and logits.shape[-1] < self.vocab_size
+
+    def distributed_draft_argmax(
+        self,
+        logits: torch.Tensor,
+        *,
+        positions: Optional[torch.Tensor] = None,
+        draft_tokens: Optional[torch.Tensor] = None,
+        draft_token_column: int = 0,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """TP-sharded topk=1 argmax for MTP draft steps (avoids full vocab all-gather)."""
+        from sglang.kernels.ops.speculative.topk1 import (
+            draft_topk1_argmax_only,
+            draft_topk1_postprocess,
+            draft_topk1_sharded_postprocess,
+        )
+
+        shard_width = logits.shape[-1]
+        if shard_width >= self.vocab_size:
+            if positions is not None:
+                return draft_topk1_postprocess(
+                    logits,
+                    positions,
+                    draft_tokens=draft_tokens,
+                    draft_token_column=draft_token_column,
+                )
+            return draft_topk1_argmax_only(logits)
+        group = get_parallel().tp_group
+        col_offset = group.rank_in_group * shard_width
+        valid_width = max(0, min(shard_width, self.vocab_size - col_offset))
+        return draft_topk1_sharded_postprocess(
+            logits,
+            col_offset=col_offset,
+            valid_width=valid_width,
+            tp_group=group,
+            positions=positions,
+            draft_tokens=draft_tokens,
+            draft_token_column=draft_token_column,
+        )
 
     def finish_deferred_gather(self, logits: torch.Tensor) -> torch.Tensor:
         """Full softcapped logits from a target-verify vocab shard."""

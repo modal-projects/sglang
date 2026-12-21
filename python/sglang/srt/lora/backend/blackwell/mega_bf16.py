@@ -44,9 +44,10 @@ logger = logging.getLogger(__name__)
 SMEM_LIMIT = 232448
 QD = 8
 MAX_TOKENS = min(
-    256, int(os.environ.get("SGLANG_BLACKWELL_MOE_LORA_MAX_TOKENS", "256"))
+    512, int(os.environ.get("SGLANG_BLACKWELL_MOE_LORA_MAX_TOKENS", "512"))
 )
-BF16_GRID = int(os.environ.get("SGLANG_BLACKWELL_BF16_MOE_GRID", "128"))
+MEGA_BLOCK_MIN_T = int(os.environ.get("SGLANG_MEGA_BLOCK_MIN_T", "3"))
+BF16_GRID = int(os.environ.get("SGLANG_BLACKWELL_BF16_MOE_GRID", "148"))
 _HAS_TRITON_PDL = hasattr(getattr(tl, "extra", None), "cuda") and hasattr(
     tl.extra.cuda, "gdc_wait"
 )
@@ -271,6 +272,132 @@ def _finalize_kernel(
     tl.store(out + t.to(tl.int64) * H + cols, acc.to(out.dtype.element_ty), mask=cm)
 
 
+@triton.jit
+def _zero_megablock_scratch_kernel(
+    out_ptr,
+    z_acc_ptr,
+    rtok_ptr,
+    rslot_ptr,
+    scratch_ptr,
+    blk_mask_ptr,
+    gucnt_ptr,
+    out_n,
+    z_n,
+    rows_n,
+    E: tl.constexpr,
+    MB: tl.constexpr,
+    BLOCK: tl.constexpr,
+    N_CTAS: tl.constexpr,
+):
+    """Multi-CTA parallel zero/init of all MegaBlock scratch buffers in one ~1.3us launch."""
+    pid = tl.program_id(0)
+    offs = tl.arange(0, BLOCK)
+    # Zero out[T*H] (bf16 -> zero as 0.0)
+    for base in range(pid * BLOCK, out_n, N_CTAS * BLOCK):
+        idx = base + offs
+        tl.store(out_ptr + idx, 0.0, mask=idx < out_n)
+    # Zero z_acc[T*32] (fp32)
+    for base in range(pid * BLOCK, z_n, N_CTAS * BLOCK):
+        idx = base + offs
+        tl.store(z_acc_ptr + idx, 0.0, mask=idx < z_n)
+    # Fill rtok[rows] and rslot[rows] with -1
+    for base in range(pid * BLOCK, rows_n, N_CTAS * BLOCK):
+        idx = base + offs
+        m = idx < rows_n
+        tl.store(rtok_ptr + idx, -1, mask=m)
+        tl.store(rslot_ptr + idx, -1, mask=m)
+    if pid == 0:
+        for base in range(0, E, BLOCK):
+            idx = base + offs
+            tl.store(scratch_ptr + idx, 0, mask=idx < E)
+        for base in range(0, MB, BLOCK):
+            idx = base + offs
+            tl.store(blk_mask_ptr + idx, 0, mask=idx < MB)
+        tl.store(gucnt_ptr, 0)
+
+
+@triton.jit(do_not_specialize=["n_routes", "T"])
+def _route_megablock_kernel(
+    topk_ids,
+    slots,
+    scratch,
+    row_of,
+    rtok,
+    rslot,
+    blk_expert,
+    blk_mask_gu,
+    nblk,
+    gucnt,
+    topk_w_ptr,
+    rw_ptr,
+    z_acc,
+    n_routes,
+    T,
+    top_k,
+    E: tl.constexpr,
+    MB: tl.constexpr,
+    BLOCK: tl.constexpr,
+    EB: tl.constexpr,
+    MBB: tl.constexpr,
+    BLK_NT: tl.constexpr = 8,
+    USE_PDL: tl.constexpr = False,
+    PREZEROED: tl.constexpr = False,
+):
+    """Single-CTA PDL router for MegaBlockExperts (zero dead buffers; skips zero loops when PREZEROED)."""
+    e = tl.arange(0, EB)
+    if not PREZEROED:
+        b = tl.arange(0, MBB)
+        tl.store(scratch + e, 0, mask=e < E)
+        tl.store(blk_mask_gu + b, 0, mask=b < MB)
+        tl.store(gucnt, 0)
+        za_n = T * 32
+        for z0 in range(0, za_n, 1024):
+            zo = z0 + tl.arange(0, 1024)
+            tl.store(z_acc + zo, 0.0, mask=zo < za_n)
+        tl.debug_barrier()
+
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+    i = tl.arange(0, BLOCK)
+    vi = i < n_routes
+    loc = tl.load(topk_ids + i, mask=vi, other=-1).to(tl.int32)
+    own = vi & (loc >= 0) & (loc < E)
+    tok = i // top_k
+    sl = tl.load(slots + tok, mask=own, other=-1)
+
+    rank = tl.atomic_add(scratch + loc, 1, mask=own, sem="relaxed")
+    tl.debug_barrier()
+    cnt = tl.load(scratch + e, mask=e < E, other=0, volatile=True)
+    nbe = (cnt + BLK_NT - 1) // BLK_NT
+    bstart = tl.cumsum(nbe, 0) - nbe
+    nb = tl.sum(nbe, 0)
+    tl.store(nblk, nb)
+    tl.store(nblk + 1, 0)
+    tl.store(scratch + EB + e, bstart, mask=e < E)
+    if not PREZEROED:
+        act_rows = nb * BLK_NT
+        for r0 in range(0, act_rows, 1024):
+            ro = r0 + tl.arange(0, 1024)
+            rm = ro < act_rows
+            tl.store(rtok + ro, -1, mask=rm)
+            tl.store(rslot + ro, -1, mask=rm)
+    tl.debug_barrier()
+
+    bs = tl.load(scratch + EB + loc, mask=own, other=0, volatile=True)
+    row = tl.where(own, bs * BLK_NT + rank, -1)
+    tl.store(row_of + i, row, mask=vi)
+    tl.store(rtok + row, tok, mask=own)
+    tl.store(rslot + row, sl, mask=own)
+    w = tl.load(topk_w_ptr + i, mask=own, other=0.0).to(tl.float32)
+    tl.store(rw_ptr + row, w, mask=own)
+    tl.store(blk_expert + row // BLK_NT, loc, mask=own)
+    tl.atomic_or(
+        blk_mask_gu + row // BLK_NT, 1 << sl, mask=own & (sl >= 0), sem="relaxed"
+    )
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
 class PrepBF16:
     """Routing and scratch buffers for one (T_max, top_k, E, H, I, nt) BF16 MegaTExperts bucket."""
 
@@ -310,7 +437,10 @@ class PrepBF16:
         self.n_ad = torch.zeros(1, **i32)
         self.nquads = torch.zeros(self.MB, **i32)
         self.zdcnt = torch.zeros(self.MB, **i32)
+        self.rw = torch.zeros(self.rows, dtype=torch.float32, device=device)
+        self.z_acc = torch.zeros(tokens, 1, rank, dtype=torch.float32, device=device)
         self._compiled = False
+        self._mb_compiled = False
 
     def route_block(self, routes):
         return next(b for b in self.route_blocks if b >= routes)
@@ -369,6 +499,113 @@ class PrepBF16:
             SL_PAD=max(2, triton.next_power_of_2(self.n_slots)),
             BLK_NT=self.NT,
             USE_PDL=pdl,
+            num_warps=8,
+            **kwargs,
+        )
+
+    def route_megablock(self, topk_ids, slots, topk_w, z_acc, out=None):
+        T = topk_ids.shape[0]
+        n = topk_ids.numel()
+        eb = triton.next_power_of_2(self.E)
+        mbb = triton.next_power_of_2(self.MB)
+        pdl = _HAS_TRITON_PDL
+        kwargs = {"launch_pdl": True} if pdl else {}
+        prezero = out is not None and T >= 32
+        if not self._mb_compiled and not torch.cuda.is_current_stream_capturing():
+            for block in self.route_blocks:
+                for pz in (False, True) if out is not None else (False,):
+                    if pz:
+                        _zero_megablock_scratch_kernel[(148,)](
+                            out,
+                            z_acc,
+                            self.rtok,
+                            self.rslot,
+                            self.scratch,
+                            self.mask_gu,
+                            self.gucnt,
+                            out.numel(),
+                            T * 32,
+                            self.rows,
+                            E=self.E,
+                            MB=self.MB,
+                            BLOCK=1024,
+                            N_CTAS=148,
+                            num_warps=8,
+                        )
+                    _route_megablock_kernel[(1,)](
+                        topk_ids.reshape(-1),
+                        slots,
+                        self.scratch,
+                        self.row_of,
+                        self.rtok,
+                        self.rslot,
+                        self.blk_expert,
+                        self.mask_gu,
+                        self.nblk,
+                        self.gucnt,
+                        topk_w.reshape(-1),
+                        self.rw,
+                        z_acc,
+                        min(3, n),
+                        T,
+                        self.K,
+                        E=self.E,
+                        MB=self.MB,
+                        BLOCK=block,
+                        EB=eb,
+                        MBB=mbb,
+                        BLK_NT=self.NT,
+                        USE_PDL=pdl,
+                        PREZEROED=pz,
+                        num_warps=8,
+                        **kwargs,
+                    )
+            self._mb_compiled = True
+        if prezero:
+            _zero_megablock_scratch_kernel[(148,)](
+                out,
+                z_acc,
+                self.rtok,
+                self.rslot,
+                self.scratch,
+                self.mask_gu,
+                self.gucnt,
+                out.numel(),
+                T * 32,
+                self.rows,
+                E=self.E,
+                MB=self.MB,
+                BLOCK=1024,
+                N_CTAS=148,
+                num_warps=8,
+            )
+        elif out is not None:
+            out.zero_()
+        _route_megablock_kernel[(1,)](
+            topk_ids.reshape(-1),
+            slots,
+            self.scratch,
+            self.row_of,
+            self.rtok,
+            self.rslot,
+            self.blk_expert,
+            self.mask_gu,
+            self.nblk,
+            self.gucnt,
+            topk_w.reshape(-1),
+            self.rw,
+            z_acc,
+            n,
+            T,
+            self.K,
+            E=self.E,
+            MB=self.MB,
+            BLOCK=self.route_block(n),
+            EB=eb,
+            MBB=mbb,
+            BLK_NT=self.NT,
+            USE_PDL=pdl,
+            PREZEROED=prezero,
             num_warps=8,
             **kwargs,
         )
@@ -2096,7 +2333,7 @@ class MegaTExperts:
 
 
 def _t_max(T: int) -> int:
-    for cap in (2, 16, 64, 128, 256):
+    for cap in (2, 16, 64, 128, 256, 512, 768):
         if T <= cap:
             return min(cap, MAX_TOKENS)
     return MAX_TOKENS
@@ -2125,6 +2362,33 @@ def _get_kernel(E, I, H, MB, SL, EA, device, nt, clamp=0.0):
                 grid_cap=BF16_GRID,
                 nt=nt,
                 clamp=clamp,
+            )
+            _KERNELS[key] = dict(mega=mg, fn=None)
+        except (ValueError, AssertionError):
+            _KERNELS[key] = None
+    return _KERNELS[key]
+
+
+def _get_block_kernel(E, I, H, MB, SL, device, nt, split_i, dynamic, clamp=0.0):
+    key = ("block", E, I, H, MB, SL, BF16_GRID, nt, split_i, dynamic, float(clamp), device)
+    if key not in _KERNELS:
+        from .texperts_block import MegaBlockExperts
+
+        sms = torch.cuda.get_device_properties(device).multi_processor_count
+        try:
+            mg = MegaBlockExperts(
+                E,
+                I,
+                H,
+                MB,
+                n_slots=SL,
+                clamp=clamp,
+                sms=sms,
+                grid_cap=BF16_GRID,
+                nt=nt,
+                split_i=split_i,
+                dynamic=dynamic,
+                tma_reduce=True,
             )
             _KERNELS[key] = dict(mega=mg, fn=None)
         except (ValueError, AssertionError):
@@ -2260,6 +2524,7 @@ class MegaBf16DecodeRunner:
                 and w2a.is_contiguous()
                 and a_gu.is_contiguous()
                 and a_dn.is_contiguous()
+                and b_dn.is_contiguous()
             )
         ):
             return None
@@ -2273,9 +2538,87 @@ class MegaBf16DecodeRunner:
             self._state = st
             _MIRRORED.add(st)
 
+        EA = a_gu.shape[1]
+        ED = b_dn.shape[1]
+        use_block = (EA == 1) and (ED == 1) and (T >= MEGA_BLOCK_MIN_T) and (self.I <= 512)
+        if use_block:
+            nt = 8 if T <= 128 else (16 if T <= 256 else 32)
+            split_i = 2 if (T <= 96 and self.I >= 256) else 1
+            dynamic = True
+            prep = _get_prep(_t_max(T), self.K, self.E, self.H, self.I, SL, 32, dev, nt)
+            k = _get_block_kernel(
+                self.E, self.I, self.H, prep.MB, SL, dev, nt, split_i, dynamic, self.clamp
+            )
+            if k is None or (k["fn"] is None and torch.cuda.is_current_stream_capturing()):
+                return None
+            slots = batch.token_lora_mapping[:T]
+            if slots.dtype != torch.int32:
+                slots = slots.to(torch.int32)
+            if not x.is_contiguous():
+                x = x.contiguous()
+            topk = dispatch_output.topk_output
+            out = alloc_out() if alloc_out is not None else torch.empty_like(x)
+            z_acc_t = prep.z_acc[:T]
+            from . import texperts_shared_outer as tso
+
+            def _prep_block():
+                prep.route_megablock(
+                    topk.topk_ids, slots, topk.topk_weights, z_acc_t, out=out
+                )
+
+            z_gu_in = tso.launch_shared_a_gu_overlapped(
+                x, a_gu.squeeze(1), slots, _prep_block
+            )
+            a_d = a_dn.reshape(SL * self.E * 32, self.I)
+            refs = [
+                w13a.reshape(-1, self.H).unsqueeze(-1),
+                w2a.reshape(-1, self.I).unsqueeze(-1),
+                st.bm_pair.unsqueeze(-1),
+                x,
+                a_d,
+                z_gu_in,
+                z_acc_t,
+                out,
+                prep.rslot,
+                prep.rtok,
+                prep.blk_expert,
+                prep.mask_gu,
+                prep.nblk,
+                prep.gucnt,
+                prep.rw,
+            ]
+            args = [from_dlpack(t, assumed_align=16) for t in refs]
+            stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+            if k["fn"] is None:
+                t0 = time.perf_counter()
+                k["fn"] = cute.compile(k["mega"], *args, stream)
+                logger.info(
+                    "blackwell MoE LoRA: compiled %r in %.1fs",
+                    k["mega"],
+                    time.perf_counter() - t0,
+                )
+            k["fn"](*args, stream)
+            add_buf = None
+            pending = PENDING_SHARED_ADD[0]
+            if pending is not None:
+                s_buf, s_ev = pending
+                if s_buf.shape == out.shape and s_buf.dtype == out.dtype:
+                    if s_ev is not None:
+                        torch.cuda.current_stream().wait_event(s_ev)
+                    add_buf = s_buf
+                    PENDING_SHARED_ADD[0] = None
+            tso.apply_shared_bdn(
+                out,
+                z_acc_t.squeeze(1),
+                b_dn.squeeze(1),
+                slots,
+                rscale=self.rscale,
+                add_buf=add_buf,
+            )
+            return out
+
         nt = 8 if T <= 64 else 16
         prep = _get_prep(_t_max(T), self.K, self.E, self.H, self.I, SL, 32, dev, nt)
-        EA = a_gu.shape[1]
         k = _get_kernel(self.E, self.I, self.H, prep.MB, SL, EA, dev, nt, self.clamp)
         if k is None or (k["fn"] is None and torch.cuda.is_current_stream_capturing()):
             return None

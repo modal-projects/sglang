@@ -32,7 +32,7 @@ from sglang.srt.runtime_context import get_exec, get_lora, get_parallel
 
 logger = logging.getLogger(__name__)
 
-MAX_TOKENS = min(256, int(os.environ.get("SGLANG_BLACKWELL_LORA_MAX_TOKENS", "256")))
+MAX_TOKENS = min(512, int(os.environ.get("SGLANG_BLACKWELL_LORA_MAX_TOKENS", "512")))
 RANK = 32
 SMALL_M_MAX = 8
 SMALL_M_B_BYTES_MAX = 6 * 1024 * 1024
@@ -140,6 +140,11 @@ class BlackwellBf16DenseDecode:
         ]
         self._tc_pin_events = [None] * 4
         self._tc_pin_idx = 0
+        self._decode_or_verify = False
+
+    @property
+    def active(self) -> bool:
+        return self._decode_or_verify
 
     @classmethod
     def maybe_build(cls, backend, server_args=None) -> BlackwellBf16DenseDecode | None:
@@ -151,6 +156,7 @@ class BlackwellBf16DenseDecode:
 
     def reset_batch_state(self) -> None:
         self._tc_valid = False
+        self._decode_or_verify = False
 
     def fill_decode_batch(self, batch, weight_indices, lora_ranks, scalings) -> None:
         """Zero-alloc 4-slot pinned H2D ring for decode CUDA graphs (avoids cudaHostAlloc)."""
@@ -186,9 +192,11 @@ class BlackwellBf16DenseDecode:
             self._pin_events[idx] = ev
         ev.record(torch.cuda.current_stream(self.device))
 
-    def _prepare_tc_segments(self, weight_indices, bs: int, lora_ranks=None) -> None:
+    def _prepare_tc_segments(
+        self, weight_indices, bs: int, lora_ranks=None, tokens_per_request: int = 1
+    ) -> None:
         """O(bs) zero-alloc counting sort by adapter slot + active-slot bitmask H2D."""
-        if bs <= 0 or bs > MAX_TOKENS:
+        if bs <= 0 or bs > MAX_TOKENS or tokens_per_request <= 0:
             self._tc_valid = False
             return
         n_slots = self.max_loras_per_batch
@@ -196,7 +204,8 @@ class BlackwellBf16DenseDecode:
         counts = [0] * n_segs
         n_wi = len(weight_indices)
         for i in range(bs):
-            w_i = weight_indices[i] if i < n_wi else -1
+            r_i = i // tokens_per_request
+            w_i = weight_indices[r_i] if r_i < n_wi else -1
             b = w_i if 0 <= w_i < n_slots else n_slots
             counts[b] += 1
         active_mask = 0
@@ -218,7 +227,8 @@ class BlackwellBf16DenseDecode:
             pin_indptr[s + 1] = acc
         pin_indptr[self._tc_mask_off] = active_mask
         for i in range(bs):
-            w_i = weight_indices[i] if i < n_wi else -1
+            r_i = i // tokens_per_request
+            w_i = weight_indices[r_i] if r_i < n_wi else -1
             b = w_i if 0 <= w_i < n_slots else n_slots
             pos = offs[b]
             pin_perm[pos] = i
@@ -239,6 +249,8 @@ class BlackwellBf16DenseDecode:
         *,
         use_prefill_cuda_graph: bool,
         override_num_tokens: int | None = None,
+        is_decode_or_verify: bool | None = None,
+        tokens_per_request: int = 1,
     ) -> None:
         self._tc_valid = False
         batch = self._backend.batch_info
@@ -247,13 +259,21 @@ class BlackwellBf16DenseDecode:
             if override_num_tokens is not None
             else (0 if batch is None else batch.num_tokens)
         )
-        if (
-            batch is not None
-            and self._backend.runner.phase is Phase.DECODE
-            and not use_prefill_cuda_graph
-            and 1 <= num_tokens <= MAX_TOKENS
-        ):
-            self._prepare_tc_segments(weight_indices, num_tokens, lora_ranks)
+        allow_verify = os.environ.get("SGLANG_BLACKWELL_SPEC_VERIFY", "1") != "0"
+        if is_decode_or_verify is None:
+            is_decode_or_verify = self._backend.runner.phase is Phase.DECODE
+        elif not allow_verify:
+            is_decode_or_verify = self._backend.runner.phase is Phase.DECODE
+        self._decode_or_verify = bool(
+            batch is not None and is_decode_or_verify and not use_prefill_cuda_graph
+        )
+        if self._decode_or_verify and 1 <= num_tokens <= MAX_TOKENS:
+            self._prepare_tc_segments(
+                weight_indices,
+                num_tokens,
+                lora_ranks,
+                tokens_per_request=tokens_per_request,
+            )
 
     def sync_lora_weights(self, version) -> None:
         """Refresh LoRA-B mirrors after the memory pool loads or clears a slot."""
@@ -287,7 +307,7 @@ class BlackwellBf16DenseDecode:
         batch = self._backend.batch_info
         if (
             batch is None
-            or self._backend.runner.phase is not Phase.DECODE
+            or not self._decode_or_verify
             or _deterministic_or_rl_active()
         ):
             return None

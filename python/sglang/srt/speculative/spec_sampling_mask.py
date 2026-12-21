@@ -12,6 +12,7 @@ from sglang.srt.speculative.dflash_utils import (
     build_speculative_verify_target_probs,
     is_dflash_sampling_verify_available,
 )
+from sglang.srt.utils import is_cpu, is_hip, is_xpu
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
@@ -23,7 +24,7 @@ def validate_spec_sampling_mask_request(
 ) -> Optional[str]:
     """Reject configurations whose committed tokens are not exact samples from
     the captured target distribution."""
-    if not spec_algorithm.is_dflash_family():
+    if not (spec_algorithm.is_dflash_family() or spec_algorithm.is_eagle()):
         return "return_sampling_mask is not supported with speculative decoding."
 
     # build_speculative_verify_target_probs applies top-k/top-p only.
@@ -50,6 +51,26 @@ def validate_spec_sampling_mask_request(
             return (
                 "return_sampling_mask with non-greedy DFlash decoding requires "
                 "sampling verification support."
+            )
+
+    if spec_algorithm.is_eagle():
+        spec = get_spec()
+        if (
+            spec.speculative_accept_threshold_single != 1.0
+            or spec.speculative_accept_threshold_acc != 1.0
+        ):
+            return (
+                "return_sampling_mask with EAGLE/NEXTN requires acceptance "
+                "thresholds of 1.0."
+            )
+        if req.sampling_params.top_k > 1 and (
+            is_cpu()
+            or is_xpu()
+            or (is_hip() and not spec.speculative_use_rejection_sampling)
+        ):
+            return (
+                "return_sampling_mask with non-greedy EAGLE/NEXTN decoding "
+                "requires sampling verification support."
             )
 
     return None
@@ -100,9 +121,15 @@ class SpeculativeSamplingMaskCapture(msgspec.Struct):
         *,
         out_tokens: torch.Tensor,
         commit_lens: torch.Tensor,
+        accept_index: torch.Tensor | None = None,
     ) -> SamplingMaskOutput:
         batch_indices = self.batch_indices
-        output_tokens = out_tokens.index_select(0, batch_indices).clone()
+        if accept_index is not None:
+            selected_accept = accept_index.index_select(0, batch_indices).clamp_min(0)
+            output_tokens = out_tokens[selected_accept].clone()
+        else:
+            selected_accept = None
+            output_tokens = out_tokens.index_select(0, batch_indices).clone()
         num_accept_tokens = commit_lens.index_select(0, batch_indices).clone()
         greedy_mask = (
             None
@@ -126,7 +153,12 @@ class SpeculativeSamplingMaskCapture(msgspec.Struct):
                 raise ValueError(
                     "Sampling-mask capture requires a positive finite top_k."
                 )
-            target_probs = self.target_probs.index_select(0, batch_indices)
+            if selected_accept is not None:
+                target_probs = self.target_probs.reshape(
+                    -1, self.target_probs.shape[-1]
+                )[selected_accept]
+            else:
+                target_probs = self.target_probs.index_select(0, batch_indices)
             support_probs, support_tokens = torch.topk(
                 target_probs, k=min(max_top_k + 1, target_probs.shape[-1]), dim=-1
             )
@@ -136,12 +168,24 @@ class SpeculativeSamplingMaskCapture(msgspec.Struct):
                 support_tokens = support_tokens[..., :max_top_k]
             support_tokens = support_tokens.to(torch.int32)
             support_lens = (support_probs > 0).sum(dim=-1, dtype=torch.int32)
+            row_mass = target_probs.float().sum(dim=-1, keepdim=True).clamp_min(1e-30)
+            selected_prob = (
+                target_probs.gather(-1, output_tokens.unsqueeze(-1))
+                .squeeze(-1)
+                .float()
+            )
             selected_logprobs = torch.log(
-                target_probs.gather(-1, output_tokens.unsqueeze(-1)).squeeze(-1)
+                (selected_prob / row_mass.squeeze(-1)).clamp_max(1.0)
             )
             if self.support_capture_indices is not None:
+                selected_support_probs = support_probs.index_select(
+                    0, self.support_capture_indices
+                ).float()
+                selected_row_mass = row_mass.index_select(
+                    0, self.support_capture_indices
+                )
                 support_logprobs = torch.log(
-                    support_probs.index_select(0, self.support_capture_indices)
+                    (selected_support_probs / selected_row_mass).clamp_max(1.0)
                 )
             if greedy_mask is not None:
                 greedy_rows = greedy_mask[:, None]

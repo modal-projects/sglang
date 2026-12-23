@@ -192,6 +192,10 @@ class LoRAAdapter(nn.Module):
         self.pinned_added_tokens_embeddings.clear()
 
     def _process_weight(self, name: str, loaded_weight: torch.Tensor):
+        if self.base_model is not None and hasattr(
+            self.base_model, "remap_lora_weight_name"
+        ):
+            name = self.base_model.remap_lora_weight_name(name)
         # Remap PEFT "unembed_tokens" key to "lm_head" so the weight is
         # recognized and loaded into the correct buffer.
         if "unembed_tokens" in name:

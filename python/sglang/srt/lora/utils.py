@@ -229,7 +229,7 @@ def get_default_hidden_dim(
             o_head_dim * config.num_attention_heads,
             config.hidden_size,
         )
-    elif module_name == "self_attn.gate_proj":
+    elif module_name in ("self_attn.gate_proj", "output_gate_proj"):
         return config.hidden_size, config.num_attention_heads * head_dim
     elif module_name == "gate_up_proj":
         inter = config.intermediate_size
@@ -414,6 +414,7 @@ ATTN_TP_LORA_MODULE_NAMES = frozenset(
         "in_proj",
         "in_proj_qkvz",
         "self_attn.gate_proj",
+        "output_gate_proj",
         "b_proj",
         "f_b_proj",
         "g_b_proj",
@@ -432,6 +433,7 @@ _KNOWN_LORA_TARGET_MODULES = frozenset(
         "qkv_proj",
         "qkvr",
         "o_proj",
+        "output_gate_proj",
         "wo_ud",
         "out_proj",
         "in_proj",
@@ -491,11 +493,14 @@ def auto_detect_lora_target_modules(model: "torch.nn.Module") -> set:
     )
 
     raw_names: set = set()
+    should_apply_lora = getattr(model, "should_apply_lora", None)
     dsa_indexer_leaf_names = {
         target_name.split(".")[-1] for target_name in DSA_INDEXER_LORA_NAMES
     }
     for name, module in model.named_modules():
         if isinstance(module, FusedMoE):
+            if should_apply_lora is not None and not should_apply_lora(name):
+                continue
             raw_names.add("gate_up_proj")
             raw_names.add("down_proj")
         elif isinstance(module, ParallelLMHead):
@@ -503,6 +508,8 @@ def auto_detect_lora_target_modules(model: "torch.nn.Module") -> set:
         elif isinstance(module, VocabParallelEmbedding):
             raw_names.add("embed_tokens")
         elif isinstance(module, LinearBase):
+            if should_apply_lora is not None and not should_apply_lora(name):
+                continue
             parts = name.split(".")
             leaf_name = parts[-1]
             parent_qualified_name = ".".join(parts[-2:])

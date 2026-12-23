@@ -850,6 +850,24 @@ class MuseGlimmerForCausalLM(nn.Module):
     def get_input_embeddings(self) -> nn.Embedding:
         return self.model.embed_tokens
 
+    def should_apply_lora(self, module_name: str) -> bool:
+        return module_name.startswith("model.layers.")
+
+    @staticmethod
+    def get_lora_target_module_name(name: str) -> str:
+        # HF checkpoints name the attention output gate ``self_attn.gate_proj``;
+        # SGLang builds it as ``self_attn.output_gate_proj`` so it stays distinct
+        # from the MLP's ``gate_proj`` (fused into ``gate_up_proj``).
+        if ".".join(name.split(".")[-2:]) == "self_attn.gate_proj":
+            return "output_gate_proj"
+        return name
+
+    @staticmethod
+    def remap_lora_weight_name(name: str) -> str:
+        name = name.replace("model.language_model.", "model.")
+        name = name.replace("self_attn.gate_proj.", "self_attn.output_gate_proj.")
+        return name
+
     @torch.no_grad()
     def forward(
         self,

@@ -263,7 +263,8 @@ def _claim_slots(
     return slots
 
 
-@triton.jit
+# Ragged prefill batches vary these counts without changing the placement algorithm.
+@triton.jit(do_not_specialize=["num_blocks", "label_programs", "num_pairs"])
 def _route_place_kernel(
     group_ids_ptr,
     token_slots_ptr,

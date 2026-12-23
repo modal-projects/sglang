@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING
 import msgspec
 import torch
 
+from sglang.srt.lora.moe.quant_info import MoeLoraMxFp4QuantInfo
+
 if TYPE_CHECKING:
     from sglang.kernels.ops.lora.common.route_view import RouteView
     from sglang.srt.lora.moe.plan import FinalizeFamily, MoeLoraLaunchConfig
@@ -46,10 +48,11 @@ def admit_weight_layout(quant_info) -> int:
     """Validate [E, S*I, H] / [E, H, I] weights and return S."""
     if quant_info.intermediate_size <= 0:
         raise ValueError("intermediate_size must be positive")
+    packing = 2 if isinstance(quant_info, MoeLoraMxFp4QuantInfo) else 1
     expected_w2 = (
         quant_info.num_local_experts,
         quant_info.hidden_size,
-        quant_info.intermediate_size,
+        quant_info.intermediate_size // packing,
     )
     if quant_info.w2_weight.shape != expected_w2:
         raise ValueError(
@@ -58,10 +61,10 @@ def admit_weight_layout(quant_info) -> int:
     if (
         quant_info.w13_weight.ndim != 3
         or quant_info.w13_weight.shape[0] != quant_info.num_local_experts
-        or quant_info.w13_weight.shape[2] != quant_info.hidden_size
+        or quant_info.w13_weight.shape[2] != quant_info.hidden_size // packing
     ):
         raise ValueError(
-            "w13_weight must be [num_local_experts, slices*intermediate, hidden]"
+            "w13_weight must be [num_local_experts, slices*intermediate, hidden // packing]"
         )
     gateup_width = quant_info.w13_weight.shape[1]
     if gateup_width % quant_info.intermediate_size:

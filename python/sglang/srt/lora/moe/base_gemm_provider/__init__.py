@@ -15,6 +15,7 @@ VENDORS = {
     "bf16": ("cutedsl", "triton"),
     "fp8": ("cutedsl", "triton"),
     "nvfp4": ("marlin",),
+    "mxfp4": ("deep_gemm",),
 }
 
 
@@ -83,3 +84,15 @@ def select_provider_cls(
             )
 
             return MarlinNvFp4ContiguousProvider
+        case "deep_gemm", "mxfp4":
+            # DeepGEMM is unavailable on CPU hosts.
+            from sglang.srt.lora.moe.base_gemm_provider.deep_gemm_mxfp4 import (
+                DeepGemmMxFp4ContiguousProvider,
+                DeepGemmMxFp4MaskedProvider,
+            )
+
+            return (
+                DeepGemmMxFp4MaskedProvider
+                if expert_major
+                else DeepGemmMxFp4ContiguousProvider
+            )

@@ -27,6 +27,7 @@ from sglang.srt.layers.amx_utils import (
     CPUQuantMethod,
     _amx_process_weight_after_loading,
 )
+from sglang.srt.layers.deep_gemm_wrapper.configurer import DEEPGEMM_BLACKWELL
 from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.layers.moe import MoeRunner, MoeRunnerBackend, MoeRunnerConfig
 from sglang.srt.layers.moe.moe_runner.deep_gemm import DeepGemmMoeQuantInfo
@@ -1912,7 +1913,17 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         logger.warning_once("Dequantized FP4 MoE expert weights to FP8.")
 
     def restore_weights_before_loading(self, layer: Module) -> None:
-        if self.block_quant and not self.use_mxfp8 and not self.is_fp4_expert:
+        if self.is_fp4_expert:
+            if get_moe_runner_backend().is_lora() and any(
+                getattr(scale, "format_ue8m0", False)
+                for scale in (layer.w13_weight_scale_inv, layer.w2_weight_scale_inv)
+            ):
+                raise RuntimeError(
+                    "Cannot reload MXFP4 MoE weights after DeepGEMM packed the "
+                    "LoRA base scales into UE8M0. Restart with the new checkpoint."
+                )
+            return
+        if self.block_quant and not self.use_mxfp8:
             restore_ue8m0_scale_checkpoint_layout(layer.w13_weight_scale_inv)
             restore_ue8m0_scale_checkpoint_layout(layer.w2_weight_scale_inv)
 
@@ -2321,7 +2332,10 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                     prepare_fp4_moe_weights_for_flashinfer_megamoe(layer)
                     return
 
-                if deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0 and will_use_deepgemm:
+                if deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0 and (
+                    will_use_deepgemm
+                    or self._use_mxfp4_deep_gemm(get_moe_runner_backend())
+                ):
                     from deep_gemm import transform_sf_into_required_layout
 
                     for scale_param, weight_param in [
@@ -3016,6 +3030,14 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             )
             torch.cuda.empty_cache()
 
+    def _use_mxfp4_deep_gemm(self, backend: MoeRunnerBackend) -> bool:
+        return (
+            backend.is_lora()
+            and self.is_fp4_expert
+            and not self.dequant_fp4_to_fp8
+            and DEEPGEMM_BLACKWELL
+        )
+
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):
@@ -3037,7 +3059,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
         moe_runner_backend = get_moe_runner_backend()
 
-        if moe_runner_backend.is_auto():
+        if self._use_mxfp4_deep_gemm(moe_runner_backend):
+            moe_runner_backend = MoeRunnerBackend.DEEP_GEMM
+        elif moe_runner_backend.is_auto():
             if self.is_deepgemm_moe_runner_backend_enabled():
                 moe_runner_backend = MoeRunnerBackend.DEEP_GEMM
             elif (

@@ -94,8 +94,57 @@ def _admit_fp8_block_weights(quant_info: MoeLoraFp8QuantInfo) -> None:
             )
 
 
+class MoeLoraMxFp4QuantInfo(msgspec.Struct, kw_only=True):
+    """Two E2M1 weights per byte with DeepGEMM's packed UE8M0 scales."""
+
+    w13_weight: torch.Tensor
+    w13_scale: torch.Tensor
+    w2_weight: torch.Tensor
+    w2_scale: torch.Tensor
+    num_local_experts: int
+    intermediate_size: int
+    hidden_size: int
+
+    @classmethod
+    def from_layer(cls, base_layer: FusedMoE) -> MoeLoraMxFp4QuantInfo:
+        if base_layer.params_dtype != torch.bfloat16:
+            raise NotImplementedError("MXFP4 MoE LoRA requires BF16 activations.")
+        for name in ("w13", "w2"):
+            weight = getattr(base_layer, f"{name}_weight")
+            scale = getattr(base_layer, f"{name}_weight_scale_inv")
+            if (
+                weight.ndim != 3
+                or weight.dtype != torch.int8
+                or not weight.is_contiguous()
+            ):
+                raise ValueError(
+                    f"MXFP4 {name} requires contiguous packed int8 weights"
+                )
+            experts, rows, packed_k = weight.shape
+            if rows % 128 or packed_k % 64 or not rows or not packed_k:
+                raise ValueError(f"MXFP4 {name} requires dimensions divisible by 128")
+            if (
+                not getattr(scale, "format_ue8m0", False)
+                or scale.dtype != torch.int32
+                or scale.shape != (experts, rows, packed_k // 64)
+                or scale.stride(1) != 1
+            ):
+                raise ValueError(f"MXFP4 {name} requires DeepGEMM UE8M0 scales")
+        return cls(
+            w13_weight=base_layer.w13_weight,
+            w13_scale=base_layer.w13_weight_scale_inv,
+            w2_weight=base_layer.w2_weight,
+            w2_scale=base_layer.w2_weight_scale_inv,
+            num_local_experts=int(base_layer.num_local_experts),
+            intermediate_size=base_layer.w2_weight.shape[2] * 2,
+            hidden_size=base_layer.w2_weight.shape[1],
+        )
+
+
 # Marlin's packed weights do not use the standard row-domain layout.
-StandardLayoutQuantInfo = MoeLoraBf16QuantInfo | MoeLoraFp8QuantInfo
+StandardLayoutQuantInfo = (
+    MoeLoraBf16QuantInfo | MoeLoraFp8QuantInfo | MoeLoraMxFp4QuantInfo
+)
 
 
 class MoeLoraNvFp4MarlinQuantInfo(msgspec.Struct, kw_only=True):

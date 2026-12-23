@@ -218,6 +218,8 @@ class MoeLoraRunner:
         if isinstance(quant_method, Fp8MoEMethod):
             if base_layer.params_dtype != torch.bfloat16:
                 raise NotImplementedError("FP8 MoE LoRA requires BF16 activations.")
+            if getattr(quant_method, "is_fp4_expert", False):
+                return "mxfp4"
             if not quant_method.block_quant or getattr(
                 quant_method, "use_mxfp8", False
             ):
@@ -238,7 +240,7 @@ class MoeLoraRunner:
         if isinstance(quant_method, ModelOptNvFp4FusedMoEMethod):
             return "nvfp4"
         raise NotImplementedError(
-            "MoE LoRA supports unquantized BF16, 128-block FP8, and NVFP4 "
+            "MoE LoRA supports unquantized BF16, 128-block FP8, MXFP4, and NVFP4 "
             f"MoE; this layer's quant method is {type(quant_method).__name__}"
         )
 
@@ -260,6 +262,8 @@ class MoeLoraRunner:
                 "tcgen05 (SM100) kernels, and no other architecture implements "
                 "either -- SM120 included, despite reporting a higher major."
             )
+        if family == "mxfp4" and major != 10:
+            raise NotImplementedError("MXFP4 MoE LoRA requires SM100 or SM103")
         if base_layer.dispatcher.skip_local_expert_mapping:
             raise NotImplementedError(
                 "MoE LoRA requires EP-local expert IDs at the runner "

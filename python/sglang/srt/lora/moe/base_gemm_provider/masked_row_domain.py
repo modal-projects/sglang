@@ -40,6 +40,8 @@ class MaskedRowState(msgspec.Struct, kw_only=True):
 
 
 class MaskedRowDomainProvider(MoeBaseProvider):
+    _m_alignment = 8
+
     def __init__(self, quant_info: StandardLayoutQuantInfo):
         self.quant_info = quant_info
         self._gate_up_slices = admit_weight_layout(quant_info)
@@ -65,7 +67,7 @@ class MaskedRowDomainProvider(MoeBaseProvider):
     ) -> MaskedRowState:
         num_experts = self.quant_info.num_local_experts
         num_pairs = topk_ids.numel()
-        m_max = masked_m_max(hidden_states.size(0))
+        m_max = masked_m_max(hidden_states.size(0), alignment=self._m_alignment)
         device = hidden_states.device
         masked_m = prepare_buffer(
             workspace,

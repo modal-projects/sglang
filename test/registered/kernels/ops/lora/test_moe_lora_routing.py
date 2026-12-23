@@ -204,6 +204,21 @@ class TestMoeLoraRouting(CustomTestCase):
             routes[0].sorted_pair_ids.data_ptr(), routes[1].sorted_pair_ids.data_ptr()
         )
 
+    def test_large_route_across_ragged_prefill_sizes(self):
+        # Cross both the pair alignment and single-label-program boundaries.
+        for rows in (512, 520, 16384, 16392):
+            with self.subTest(rows=rows):
+                slots, groups = self._inputs(rows, 8, 1, 16, torch.int32)
+                expected = self._expected(slots, groups, 1, 16)
+                route = build_route(
+                    slots.to(self.device),
+                    group_ids=groups.to(self.device),
+                    max_loras=16,
+                    block_size=64,
+                    capacity=rows,
+                )
+                self._assert_layout(_tensors(route), expected, 64, sentinel_last=True)
+
     def test_large_graph_resets_shared_and_per_expert_scratch(self):
         rows, width, experts, max_loras, block_size = 768, 8, 384, 32, 16
         host_slots, host_groups = self._inputs(

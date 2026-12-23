@@ -28,7 +28,7 @@ def _load(name, source):
 
 _VIEW = _load("_route_view", "sglang/kernels/ops/lora/common/route_view.py")
 _TRITON = SimpleNamespace(
-    jit=lambda function: function,
+    jit=lambda function=None, **kwargs: function or (lambda f: f),
     cdiv=lambda value, divisor: (value + divisor - 1) // divisor,
     language=SimpleNamespace(),
 )

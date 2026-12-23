@@ -17,6 +17,7 @@ from fastapi import Request
 from fastapi.responses import ORJSONResponse
 from PIL import Image
 
+from sglang.srt.entrypoints.openai.serving_chat import untrusted_chat_template_error
 from sglang.srt.entrypoints.openai.serving_decisions import (
     EncodedQuestion,
     OpenAIServingDecisions,
@@ -76,6 +77,9 @@ class SystemOneServing(OpenAIServingDecisions):
         return "systemone-"
 
     def _validate_request(self, request: SystemOneRequest) -> Optional[str]:
+        error = untrusted_chat_template_error(request.chat_template_kwargs)
+        if error is not None:
+            return error
         if self.joint_head_config is not None:
             return self._validate_joint_schema_request(request)
         return (

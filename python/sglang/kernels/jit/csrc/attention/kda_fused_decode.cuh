@@ -146,7 +146,7 @@ constexpr int kNumChunks = kDimV / kChunkV;
 constexpr int kRowsPerWarp = kChunkV / kWarps;
 
 SGL_DEVICE float bf16_load(const __nv_bfloat16* ptr, int idx) {
-  return __bfloat162float(ptr[idx]);
+  return __bfloat162float(__ldca(ptr + idx));
 }
 
 SGL_DEVICE __nv_bfloat16 bf16_store(float value) {
@@ -452,7 +452,7 @@ __global__ __launch_bounds__(kThreads, 2) void kda_decode_fusion_many_heads_kern
     }
     i_h = i_hv;
     bos = i_n;
-    slot = ssm_state_indices == nullptr ? i_n : ssm_state_indices[i_n];
+    slot = ssm_state_indices == nullptr ? i_n : __ldca(ssm_state_indices + i_n);
   } else {
     const int nhv = blockIdx.x;
     i_n = nhv / HV;
@@ -460,13 +460,13 @@ __global__ __launch_bounds__(kThreads, 2) void kda_decode_fusion_many_heads_kern
     const int hv_per_h = HV / H;
     i_h = i_hv / hv_per_h;
 
-    bos = cu_seqlens == nullptr ? i_n : cu_seqlens[i_n];
-    const int eos = cu_seqlens == nullptr ? i_n + 1 : cu_seqlens[i_n + 1];
+    bos = cu_seqlens == nullptr ? i_n : __ldca(cu_seqlens + i_n);
+    const int eos = cu_seqlens == nullptr ? i_n + 1 : __ldca(cu_seqlens + i_n + 1);
     if (eos <= bos) {
       device::PDLTriggerSecondary<kUsePDL>();
       return;
     }
-    slot = ssm_state_indices == nullptr ? i_n : ssm_state_indices[i_n];
+    slot = ssm_state_indices == nullptr ? i_n : __ldca(ssm_state_indices + i_n);
   }
 
   if (slot < 0) {
@@ -549,8 +549,8 @@ __global__ __launch_bounds__(kThreads, 2) void kda_decode_fusion_many_heads_kern
           k_shift1 = k_state;
         }
       }
-      const __nv_bfloat16 q_new = x_q[xq_idx];
-      const __nv_bfloat16 k_new = x_k[xq_idx];
+      const __nv_bfloat16 q_new = __ldca(x_q + xq_idx);
+      const __nv_bfloat16 k_new = __ldca(x_k + xq_idx);
       q_acc += __bfloat162float(q_new) * fp32_at(w_q_t, (kKernelWidth - 1) * hkv_dim + hk);
       k_acc += __bfloat162float(k_new) * fp32_at(w_k_t, (kKernelWidth - 1) * hkv_dim + hk);
 
@@ -620,7 +620,7 @@ __global__ __launch_bounds__(kThreads, 2) void kda_decode_fusion_many_heads_kern
           v_shift1 = v_state;
         }
       }
-      const __nv_bfloat16 v_new = x_v[xv_idx];
+      const __nv_bfloat16 v_new = __ldca(x_v + xv_idx);
       v_acc += __bfloat162float(v_new) * fp32_at(w_v_t, (kKernelWidth - 1) * hvv_dim + hvv);
       cs_v[cs_base + 0] = v_shift0;
       cs_v[cs_base + cs_w_stride] = v_shift1;

@@ -383,6 +383,20 @@ def _build_video_config(request: ChatCompletionRequest) -> dict[str, Any] | None
     return config or None
 
 
+def untrusted_chat_template_error(chat_template_kwargs: dict | None) -> str | None:
+    """Error for a client-supplied ``chat_template`` the server does not accept."""
+    if (
+        chat_template_kwargs
+        and "chat_template" in chat_template_kwargs
+        and not get_serving().trust_request_chat_template
+    ):
+        return (
+            "Request-supplied chat_template is not allowed. Start the server "
+            "with --trust-request-chat-template to permit it."
+        )
+    return None
+
+
 class OpenAIServingChat(OpenAIServingBase):
     """Handler for /v1/chat/completions requests"""
 
@@ -1740,6 +1754,10 @@ class OpenAIServingChat(OpenAIServingBase):
         output_constrained: bool = False,
     ) -> MessageProcessingResult:
         """Process chat messages and apply chat template"""
+        # Only what the client sent, before server defaults are merged in.
+        error = untrusted_chat_template_error(request.chat_template_kwargs)
+        if error is not None:
+            raise ValueError(error)
         if self.is_minimax_m3:
             # Settle the request's own thinking and effort first; server defaults
             # only fill what it left unset.

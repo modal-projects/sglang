@@ -26,7 +26,7 @@ from sglang.srt.mem_cache.allocation_sizing import (
     get_alloc_reserve_per_decode,
     page_aligned_decode_alloc_lens,
 )
-from sglang.srt.runtime_context import get_spec
+from sglang.srt.runtime_context import get_exec, get_spec
 from sglang.srt.speculative.spec_sampling_mask import SpeculativeSamplingMaskCapture
 from sglang.srt.utils import (
     is_cpu,
@@ -858,7 +858,8 @@ def eagle_sample(
         mask_output = SpeculativeSamplingMaskCapture(
             target_probs=captured_target_probs,
             batch_indices=sampling_info.sampling_mask_batch_indices,
-            max_top_k=max(sampling_info.sampling_mask_top_ks),
+            # FlashInfer retains cutoff ties, so top_k can be smaller than the realized support.
+            max_top_k=get_exec().features.sampling_mask_max_tokens,
             greedy_mask=greedy_mask,
             support_capture_indices=sampling_info.sampling_support_logprobs_capture_indices,
         ).build_output(

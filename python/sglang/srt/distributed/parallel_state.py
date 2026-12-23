@@ -713,6 +713,17 @@ class GroupCoordinator:
             inplace_all_reduce(input_, group_name=self.unique_name)
             return input_
 
+        if (
+            input_.dtype == torch.bfloat16
+            and self.use_custom_allreduce
+            and envs.SGLANG_CUSTOM_ALL_REDUCE_V2_ORDERED_BF16.get()
+        ):
+            return outplace_all_reduce(
+                input_,
+                group_name=self.unique_name,
+                outplace_all_reduce_method="ordered",
+            )
+
         if torch.compiler.is_compiling():
             if self._can_use_flashinfer_allreduce(input_):
                 return flashinfer_allreduce(input_, group_name=self.unique_name)
@@ -1018,6 +1029,16 @@ class GroupCoordinator:
     def _all_reduce_out_place(
         self, input_: torch.Tensor, outplace_all_reduce_method: str
     ) -> torch.Tensor:
+        if outplace_all_reduce_method == "ordered":
+            comm = self.ca_comm
+            if not getattr(comm, "ordered_bf16", False) or not comm.should_custom_ar(
+                input_
+            ):
+                raise RuntimeError(
+                    "Ordered BF16 all-reduce requires custom all-reduce v2 and a "
+                    f"contiguous, 16-byte aligned input within its workspace, got {tuple(input_.shape)}."
+                )
+            return comm.custom_all_reduce(input_)
         if outplace_all_reduce_method == "auto":
             outplace_all_reduce_method = self._resolve_outplace_all_reduce_method(
                 input_

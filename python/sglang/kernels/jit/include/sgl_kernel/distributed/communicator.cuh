@@ -68,9 +68,21 @@ struct alignas(128) Semaphore {
     ptx::multimem_red_add_release(&m_flag, 1);
   }
 
+  // Keep arrivals from different staging phases separate even when a peer runs ahead.
+  SGL_DEVICE void arrive_staged(uint32_t phase, uint32_t world_size, bool local) {
+    ptx::red_add_release_sys(&m_staged[phase], 1);
+    if (local) {
+      const auto start = m_staged_counter[phase].inc(world_size);
+      while (ptx::load_acquire_sys(&m_staged[phase]) - start < world_size)
+        ;
+    }
+  }
+
  private:
   uint32_t m_flag;
   Counter m_counter;
+  uint32_t m_staged[4];
+  Counter m_staged_counter[4];
 };
 static_assert(sizeof(Semaphore) == 128, "must match _SEMAPHORE_BYTES in custom_all_reduce_v2.py");
 

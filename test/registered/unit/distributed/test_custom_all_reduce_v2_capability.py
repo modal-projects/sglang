@@ -1,9 +1,19 @@
-from unittest.mock import Mock
+import os
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
 
+from sglang.srt.arg_groups.attention_hook import handle_deterministic_inference
+from sglang.srt.arg_groups.overrides import resolved_view
 from sglang.srt.distributed.device_communicators import custom_all_reduce_v2
+from sglang.srt.distributed.device_communicators.configs.custom_all_reduce_v2 import (
+    _sm100_configs,
+)
+from sglang.srt.distributed.parallel_state import GroupCoordinator
+from sglang.srt.environ import envs
+from sglang.srt.runtime_context import override_platform
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
@@ -110,6 +120,62 @@ def test_supports_push(disabled, has_multicast, nbytes, num_blocks, expected):
         comm.max_push_size = 1024
         comm._push_counter = torch.zeros(4)
     assert comm.supports_push(nbytes=nbytes, num_blocks=num_blocks) is expected
+
+
+@pytest.mark.parametrize(
+    ("ordered", "disabled"), [(False, False), (True, False), (True, True)]
+)
+def test_deterministic_tp_custom_all_reduce(ordered: bool, disabled: bool) -> None:
+    args = ServerArgs(
+        model_path="dummy",
+        enable_deterministic_inference=True,
+        attention_backend="triton",
+        tp_size=8,
+        disable_custom_all_reduce=disabled,
+    )
+    with (
+        patch.dict(os.environ),
+        override_platform(is_cuda=True, is_hip=False),
+        envs.SGLANG_CUSTOM_ALL_REDUCE_V2_ORDERED_BF16.override(ordered),
+    ):
+        if ordered and disabled:
+            with pytest.raises(ValueError, match="--disable-custom-all-reduce"):
+                handle_deterministic_inference(args)
+            return
+        handle_deterministic_inference(args)
+        cfg = resolved_view(args)
+        assert cfg.disable_custom_all_reduce is (not ordered)
+        assert not cfg.enable_torch_symm_mem
+        assert os.environ["NCCL_ALGO"] == "allreduce:tree"
+        assert os.environ["NCCL_MIN_NCHANNELS"] == os.environ["NCCL_MAX_NCHANNELS"]
+
+
+@pytest.mark.parametrize("graph", [False, True])
+def test_ordered_bf16_avoids_multicast_and_respects_capacity(graph: bool) -> None:
+    comm = object.__new__(custom_all_reduce_v2.CustomAllReduceV2)
+    comm.disabled = False
+    comm.ordered_bf16 = True
+    comm.config = _sm100_configs(148)[8]
+    comm.max_pull_size = 64 << 20
+    plan = comm._pick_config(comm.max_pull_size, graph, torch.bfloat16)
+    assert plan is not None and not plan.use_multicast and plan.use_graph == graph
+    assert comm._pick_config(comm.max_pull_size + 16, graph, torch.bfloat16) is None
+    fp16_plan = comm._pick_config(comm.max_pull_size, graph, torch.float16)
+    assert fp16_plan is not None and fp16_plan.use_multicast
+
+
+@pytest.mark.parametrize("available", [False, True])
+def test_ordered_all_reduce_rejects_missing_or_unaligned_input(available: bool) -> None:
+    group = object.__new__(GroupCoordinator)
+    group.ca_comm = None
+    if available:
+        comm = object.__new__(custom_all_reduce_v2.CustomAllReduceV2)
+        comm.disabled = False
+        comm.ordered_bf16 = True
+        group.ca_comm = comm
+    unaligned = torch.empty(17, dtype=torch.bfloat16)[1:]
+    with pytest.raises(RuntimeError, match="Ordered BF16 all-reduce"):
+        group._all_reduce_out_place(unaligned, "ordered")
 
 
 if __name__ == "__main__":

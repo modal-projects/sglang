@@ -37,6 +37,7 @@ from sglang.srt.distributed.comm_cleanup import register_comm_cleanup
 from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
     CustomAllReduceV2,
 )
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.utils import multigpu_pytest_main
@@ -291,6 +292,55 @@ def test_custom_all_reduce_tuned_eager(size: int, dtype: torch.dtype) -> None:
         torch.testing.assert_close(
             out_ref, _eager_all_reduce(comm, inp), atol=0, rtol=0
         )
+
+
+@torch.inference_mode()
+def test_large_bf16_pull_preserves_rank_order(request: pytest.FixtureRequest) -> None:
+    group = _init_cpu_group_once()
+    if dist.get_world_size(group) != 8:
+        pytest.skip("The staged BF16 pull requires exactly 8 ranks")
+    world = get_parallel().world_group
+    device = world.device
+    with envs.SGLANG_CUSTOM_ALL_REDUCE_V2_ORDERED_BF16.override(True):
+        ones = torch.ones(8, device=device, dtype=torch.bfloat16)
+        assert world.all_reduce(ones).tolist() == [8] * 8
+        tp = ps.init_model_parallel_group(
+            [list(range(8))],
+            world.local_rank,
+            "nccl",
+            use_pynccl=False,
+            use_custom_allreduce=True,
+            group_name="tp",
+        )
+        request.addfinalizer(tp.destroy)
+        assert isinstance(tp.ca_comm, CustomAllReduceV2)
+        request.addfinalizer(tp.ca_comm.close)
+        _check_ordered_bf16(tp)
+
+
+def _check_ordered_bf16(tp: ps.GroupCoordinator) -> None:
+    device = tp.device
+    rank = tp.rank_in_group
+    # FP32 rank order loses the first unit at 2**26 and preserves the second at 256.
+    terms = (2**26, 1, -(2**26), 256, 1, -256, 0)
+    rng = torch.Generator(device=device).manual_seed(42)
+    boundary = 16 << 20
+    errors = []
+    for size in (
+        128,
+        boundary - 16,
+        boundary - 8,
+        boundary + 8,
+        *(boundary, 48 << 20) * 32,
+    ):
+        x = torch.randint(
+            -64, 64, (size + 8,), generator=rng, dtype=torch.bfloat16, device=device
+        )[8:]
+        expected = x + 1
+        if rank < len(terms):
+            x.fill_(terms[rank])
+        errors.append((tp.all_reduce(x) != expected).sum())
+    assert torch.stack(errors).tolist() == [0] * len(errors)
 
 
 @torch.inference_mode()

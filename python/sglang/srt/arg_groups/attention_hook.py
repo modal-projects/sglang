@@ -672,16 +672,20 @@ def handle_deterministic_inference(server_args: Any):
                 run_post_process_pass(server_args, _deterministic_rocm_rccl_check)
                 logger.info("AMD/ROCm: Using 1-stage all-reduce kernel (deterministic)")
             else:
+                ordered_bf16 = envs.SGLANG_CUSTOM_ALL_REDUCE_V2_ORDERED_BF16.get()
+                if ordered_bf16 and cfg.disable_custom_all_reduce:
+                    raise ValueError(
+                        "Ordered BF16 all-reduce requires custom all-reduce v2. "
+                        "Remove --disable-custom-all-reduce."
+                    )
                 # CUDA: use NCCL tree algorithm
                 os.environ["NCCL_ALGO"] = "allreduce:tree"
-                # Not declared: set_default_server_args() writes this field
-                # too, through its `args` parameter, so a declaration here
-                # would be a second source for one field.
-                declare_resolution(
-                    server_args,
-                    "_handle_deterministic_inference",
-                    disable_custom_all_reduce=True,
-                )
+                if not ordered_bf16:
+                    declare_resolution(
+                        server_args,
+                        "_handle_deterministic_inference",
+                        disable_custom_all_reduce=True,
+                    )
                 # should_torch_symm_mem_allreduce() takes the
                 # symmetric-memory path only below a byte threshold, so
                 # which reduce runs would follow the token count.
@@ -697,5 +701,7 @@ def handle_deterministic_inference(server_args: Any):
                 os.environ["NCCL_MIN_NCHANNELS"] = nchannels
                 os.environ["NCCL_MAX_NCHANNELS"] = nchannels
                 logger.warning(
-                    "NCCL_ALGO is set to 'allreduce:tree', the NCCL channel count is pinned, and custom and symmetric-memory all reduce are disabled for deterministic inference when TP size > 1."
+                    "Deterministic TP uses NCCL trees with a fixed channel count "
+                    "and disables symmetric-memory all-reduce. Custom all-reduce is %s.",
+                    "enabled for ordered BF16" if ordered_bf16 else "disabled",
                 )

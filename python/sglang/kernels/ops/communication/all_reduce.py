@@ -207,8 +207,10 @@ class IPCManager(tvm_ffi.Object):
 
 
 @cache_once
-def get_all_reduce_module(dtype: torch.dtype, world_size: int) -> Module:
-    args = make_cpp_args(dtype, world_size, is_arch_support_pdl())
+def get_all_reduce_module(
+    dtype: torch.dtype, world_size: int, *, stage_pull: bool = False
+) -> Module:
+    args = make_cpp_args(dtype, world_size, is_arch_support_pdl(), stage_pull)
     return load_jit(
         "custom_all_reduce",
         *args,
@@ -225,8 +227,9 @@ def custom_all_reduce(
     *,
     graph_params: torch.Tensor | None = None,
     use_multicast: bool = False,
+    stage_pull: bool = False,
 ) -> torch.Tensor:
-    module = get_all_reduce_module(input.dtype, comm.world_size)
+    module = get_all_reduce_module(input.dtype, comm.world_size, stage_pull=stage_pull)
     result = module.all_reduce(comm, input, algo.algo_name, graph_params, use_multicast)
     # Already a torch.Tensor once tvm-ffi loads torch's DLPack exchange API;
     # re-wrapping it is a pure round trip (~15 us per call on GB300).

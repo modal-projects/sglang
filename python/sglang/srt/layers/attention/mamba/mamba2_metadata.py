@@ -73,7 +73,7 @@ class ForwardMetadata:
     is_target_verify: bool = False
     draft_token_num: int = 1
 
-    # KDA fused-accept: the [N, T] slot-indexed scratch rows and the per-request
+    # KDA fused-accept: the [N, T] request-indexed scratch rows and the per-request
     # accept length that seed the verify kernel. Every KDA layer of a forward
     # sees the same slots and draft window, so these are built once and shared:
     # a cuda-graph capture then holds one build instead of one per layer.

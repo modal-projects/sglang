@@ -549,7 +549,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
         # Fused-accept spec path (flashinfer recurrent_kda): the next verify
         # seeds itself in-kernel from the accepted checkpoint slot
         # (num_accepted_tokens), so the per-round SSM commit scatter is skipped.
-        # accept_lens_pool holds last round's accept length per mamba slot;
+        # accept_lens_pool holds last round's accept length per request row;
         # extend stages fresh requests with 1 (read slot 0). Its presence is the
         # signal that switches the post-verify commit to conv-only.
         if self._can_fuse_accept_state(verify_backend):
@@ -579,8 +579,11 @@ class KDAAttnBackend(MambaAttnBackendBase):
         """
         if not verify_backend.is_flashinfer():
             return False  # only recurrent_kda takes num_accepted_tokens
-        if get_spec().speculative_algorithm is None:
+        spec = get_spec()
+        if spec.speculative_algorithm is None:
             return False  # no verify round, and no intermediate scratch
+        if spec.speculative_adaptive:
+            return False  # a narrower draft window can exclude the accepted checkpoint
         if not get_memory().disable_radix_cache:
             return False  # mamba radix tracking snapshots `temporal`
         if get_exec().mamba.enable_linear_replayssm_spec:
@@ -589,20 +592,27 @@ class KDAAttnBackend(MambaAttnBackendBase):
             return False  # the PD hand-off transfers `temporal`
         return True
 
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
+        # Warmup may have populated the cache before graph capture.
+        if self.accept_lens_pool is not None and self.forward_metadata is not None:
+            self.forward_metadata.fused_accept_state_indices = None
+            self.forward_metadata.fused_accept_num_accepted = None
+
     def _fused_accept_indices(
         self,
         *,
+        scratch_rows: torch.Tensor,
         cache_indices: torch.Tensor,
         query_start_loc: torch.Tensor,
         intermediate_state_cache: torch.Tensor,
         draft_token_num: int,
-    ):
-        """Slot-indexed verify rows + accept lengths for this forward.
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Request-indexed verify rows + accept lengths for this forward.
 
         Every KDA layer of a forward verifies the same requests over the same
         draft window, so the build is hoisted onto the shared forward metadata:
         layer 0 builds, the rest reuse. Under cuda graph the capture then holds
-        a single build reading the static slot buffer, instead of one per layer.
+        a single build reading the static request and slot buffers.
         """
         metadata = self.forward_metadata
         if metadata.fused_accept_state_indices is None:
@@ -611,6 +621,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 metadata.fused_accept_state_indices,
                 metadata.fused_accept_num_accepted,
             ) = build_fused_accept_indices(
+                scratch_rows=scratch_rows[:batch_size],
                 slots=cache_indices[:batch_size],
                 scratch_steps=intermediate_state_cache.shape[1],
                 draft_token_num=draft_token_num,
@@ -1207,10 +1218,15 @@ class KDAAttnBackend(MambaAttnBackendBase):
             # committed state; copy it into scratch slot 0 and reset the accept
             # length to 1 so the first verify reads slot 0. Runs once per KDA
             # layer (the nat write is idempotent; the scratch copy is per-layer).
-            slots = cache_indices.to(torch.int64)
+            rows = torch.where(
+                cache_indices >= 0,
+                forward_batch.req_pool_indices[: len(cache_indices)],
+                0,
+            ).long()
+            slots = cache_indices.clamp_min(0).long()
             intermediate_ssm = mamba_cache_params.intermediate_ssm
-            intermediate_ssm[slots, 0] = ssm_states[slots].to(intermediate_ssm.dtype)
-            self.accept_lens_pool[slots] = 1
+            intermediate_ssm[rows, 0] = ssm_states[slots].to(intermediate_ssm.dtype)
+            self.accept_lens_pool[rows] = 1
 
         return core_attn_out
 
@@ -1450,6 +1466,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
                     zip(
                         ("fused_accept_state_indices", "fused_accept_num_accepted"),
                         self._fused_accept_indices(
+                            scratch_rows=forward_batch.req_pool_indices,
                             cache_indices=cache_indices,
                             query_start_loc=query_start_loc,
                             intermediate_state_cache=intermediate_state_cache,

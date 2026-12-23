@@ -68,7 +68,7 @@ class MambaAttnBackendBase(AttentionBackend):
                 "declares MIS support."
             )
 
-    # Per-slot accept lengths for the KDA fused-accept spec path; allocated only
+    # Per-request accept lengths for the KDA fused-accept spec path; allocated only
     # by KDAAttnBackend where `_can_fuse_accept_state` holds. None everywhere
     # else — update_mamba_state_after_mtp_verify keys the fused branch on it.
     accept_lens_pool: Optional[torch.Tensor] = None
@@ -1593,7 +1593,11 @@ class HybridLinearAttnBackend(AttentionBackend):
                     last_correct_step_indices,
                     src_indices_raw,
                 )
-            accept_lens_pool[state_indices_tensor.to(torch.int64)] = (
+            assert req_pool_indices is not None, "fused-accept requires request rows"
+            rows = torch.where(
+                state_indices_tensor >= 0, req_pool_indices[:request_number], 0
+            )
+            accept_lens_pool[rows.long()] = (
                 last_correct_step_indices.to(torch.int32) + 1
             )
             return

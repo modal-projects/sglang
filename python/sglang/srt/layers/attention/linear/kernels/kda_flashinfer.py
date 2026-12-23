@@ -60,28 +60,24 @@ def _get_flashinfer_kda_kernel():
 
 def build_fused_accept_indices(
     *,
+    scratch_rows: torch.Tensor,
     slots: torch.Tensor,
     scratch_steps: int,
     draft_token_num: int,
     accept_lens_pool: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Slot-indexed verify indices + accept lengths for fused-accept mode.
+    """Use stable request rows for both checkpoints and accept lengths.
 
-    Row n of the returned ``[N, T]`` index tensor addresses the scratch slots of
-    the request holding mamba slot ``slots[n]``. A padded row (``slots[n] < 0``)
-    yields ONLY negative indices (``-scratch_steps + step`` with
-    ``step < scratch_steps``), which recurrent_kda treats as inactive — the
-    padding contract must survive any refactor of this arithmetic. The nat
-    gather clamps padded slots to row 0 of the pool; their value is never
-    consumed (inactive rows). All ops are device-side and capture-safe.
+    Row zero is padding. A negative mamba slot also marks a padded graph row.
+    All steps of an inactive request must have negative FlashInfer indices.
     """
+    valid = (scratch_rows > 0) & (slots >= 0)
+    rows = torch.where(valid, scratch_rows.to(torch.int32), -1)
     step = torch.arange(draft_token_num, device=slots.device, dtype=torch.int32)
-    ssm_state_indices = (
-        slots.to(torch.int32)[:, None] * scratch_steps + step[None, :]
-    ).contiguous()  # [N, T]
+    ssm_state_indices = rows[:, None] * scratch_steps + step[None, :]
     num_accepted_tokens = accept_lens_pool.index_select(
-        0, slots.clamp(min=0).to(torch.int64)
-    )
+        0, rows.clamp(min=0).to(torch.int64)
+    ).clamp_(1, draft_token_num)
     return ssm_state_indices, num_accepted_tokens
 
 
@@ -299,7 +295,7 @@ class FlashInferKDAKernel(LinearAttnKernelBase):
             )
 
         if fused_accept_state_indices is not None:
-            # Fused-accept mode: rows are the requests' mamba SLOTS (stable for
+            # Fused-accept mode: rows are the requests' scratch rows (stable for
             # the request lifetime, unlike batch positions), so last round's
             # checkpoints are addressable this round. The kernel seeds each row
             # from slot[nat - 1] (nat = last round's accept length, gathered

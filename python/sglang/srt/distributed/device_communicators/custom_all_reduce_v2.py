@@ -111,7 +111,7 @@ class CustomAllReduceV2:
         self,
         group: ProcessGroup,
         device: torch.device,
-        max_size: int = _DEFAULT_MAX_SIZE,
+        max_size: int | None = None,
         *,
         max_pull_size: Optional[int] = None,
         max_push_size: Optional[int] = None,
@@ -123,6 +123,7 @@ class CustomAllReduceV2:
                          sized to what the tuned config wants, clipped to
                          this bound. Defaults to
                          ``SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB`` (16 MB).
+                         Ordered BF16 uses 128 MB for pull unless capped.
         :param max_pull_size: explicit pull buffer size; overrides both
                               the tuned size and ``max_size``. ``0`` builds a
                               push-only instance.
@@ -136,6 +137,7 @@ class CustomAllReduceV2:
         priority and override all of the size parameters above.
         """
         self.disabled = True
+        self.ordered_bf16 = envs.SGLANG_CUSTOM_ALL_REDUCE_V2_ORDERED_BF16.get()
         if not can_use_custom_all_reduce_v2(group=group, device=device):
             return
 
@@ -144,10 +146,20 @@ class CustomAllReduceV2:
         self.rank = dist.get_rank(group=self.group)
         self.world_size = dist.get_world_size(group=self.group)
         base_config = get_all_reduce_config(self.world_size)
+        cap = _DEFAULT_MAX_SIZE if max_size is None else max_size
         if max_pull_size is None:
-            max_pull_size = min(base_config.max_pull_bytes, max_size)
+            if (
+                self.ordered_bf16
+                and max_size is None
+                and not envs.SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB.is_set()
+            ):
+                max_pull_size = 128 * MB
+            else:
+                max_pull_size = (
+                    cap if self.ordered_bf16 else min(base_config.max_pull_bytes, cap)
+                )
         if max_push_size is None:
-            max_push_size = min(base_config.max_push_bytes(self.world_size), max_size)
+            max_push_size = min(base_config.max_push_bytes(self.world_size), cap)
         if _FORCE_PULL_SIZE_KB is not None:
             max_pull_size = int(_FORCE_PULL_SIZE_KB) * 1024
         if _FORCE_PUSH_SIZE_KB is not None:
@@ -382,7 +394,9 @@ class CustomAllReduceV2:
             and torch.cuda.is_current_stream_capturing()
         )
 
-    def _pick_config(self, nbytes: int, can_use_graph: bool) -> AllReduceConfig | None:
+    def _pick_config(
+        self, nbytes: int, can_use_graph: bool, dtype: torch.dtype | None = None
+    ) -> AllReduceConfig | None:
         # TODO: refactor this along with the config file
         heuristic = self.config.graph if can_use_graph else self.config.eager
         can_use_multicast = self.config.num_mc_blocks is not None
@@ -392,6 +406,10 @@ class CustomAllReduceV2:
             return AllReduceConfig(AllReduceAlgo.TWO_SHOT_PUSH)
         if nbytes <= heuristic.one_shot_pull_threshold:
             return AllReduceConfig(AllReduceAlgo.ONE_SHOT_PULL, use_graph=can_use_graph)
+        if dtype == torch.bfloat16 and self.ordered_bf16:
+            if nbytes > self.max_pull_size:
+                return None
+            return AllReduceConfig(AllReduceAlgo.TWO_SHOT_PULL, use_graph=can_use_graph)
         if can_use_multicast and heuristic.mc.contains(nbytes):
             return AllReduceConfig(AllReduceAlgo.TWO_SHOT_PULL, use_multicast=True)
         if nbytes <= heuristic.two_shot_pull_threshold:
@@ -403,6 +421,12 @@ class CustomAllReduceV2:
         if self.disabled:
             return False
         inp_size = inp.numel() * inp.element_size()
+        if (
+            self.ordered_bf16
+            and inp.dtype == torch.bfloat16
+            and (not inp.is_contiguous() or inp.data_ptr() % 16)
+        ):
+            return False
         # custom allreduce requires input byte size to be multiples of 16
         if inp_size % 16 != 0:
             return False
@@ -412,7 +436,7 @@ class CustomAllReduceV2:
             return inp_size <= self.max_size
         if not self._graph_mode_allowed:
             return self._eager_plan(inp_size, inp.dtype) is not None
-        return self._pick_config(inp_size, self._can_use_graph()) is not None
+        return self._pick_config(inp_size, self._can_use_graph(), inp.dtype) is not None
 
     def _eager_plan(self, nbytes: int, dtype: torch.dtype):
         """The launch an eager all-reduce of this size takes, resolved once."""
@@ -420,12 +444,16 @@ class CustomAllReduceV2:
             self._eager_plans, self._eager_plans_config = {}, self.config
         key = (nbytes, dtype)
         if key not in self._eager_plans:
-            config = self._pick_config(nbytes, False)
+            config = self._pick_config(nbytes, False, dtype)
             self._eager_plans[key] = (
                 None
                 if config is None
                 else (
-                    get_all_reduce_module(dtype, self.world_size),
+                    get_all_reduce_module(
+                        dtype,
+                        self.world_size,
+                        stage_pull=self.ordered_bf16 and dtype == torch.bfloat16,
+                    ),
                     config.algo.algo_name,
                     config.use_multicast,
                 )
@@ -471,7 +499,7 @@ class CustomAllReduceV2:
             use_graph = self._can_use_graph() and not algo.is_push()
             use_multicast = False
         else:
-            config = self._pick_config(nbytes, self._can_use_graph())
+            config = self._pick_config(nbytes, self._can_use_graph(), input.dtype)
             assert config is not None, f"No config for {nbytes = }"
             algo, use_graph, use_multicast = config
         graph_params = self._allocate_graph_row(input, nbytes) if use_graph else None
@@ -481,6 +509,7 @@ class CustomAllReduceV2:
             algo=algo,
             graph_params=graph_params,
             use_multicast=use_multicast,
+            stage_pull=self.ordered_bf16 and input.dtype == torch.bfloat16,
         )
 
     def _allocate_graph_row(self, input: torch.Tensor, nbytes: int) -> torch.Tensor:

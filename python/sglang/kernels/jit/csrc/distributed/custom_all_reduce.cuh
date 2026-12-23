@@ -38,6 +38,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <type_traits>
 
 namespace sglang {
 
@@ -382,6 +383,58 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_pull_kernel(const __grid_constant__ AllR
   barrier.arrive_rel_acq(/*n=*/1);
 }
 
+// Stage each shard directly on its owner and pull the rounded result into the output.
+template <typename T, uint32_t kWorldSize, bool kUsePDL>
+__global__ __launch_bounds__(512, 1) void all_reduce_staged_pull_kernel(
+    const __grid_constant__ AllReducePullParams<kWorldSize> params, const void* input) {
+  using namespace device;
+  using vec_t = AlignedVector<packed_t<T>, 16 / (sizeof(T) * 2)>;
+  const auto rank = params.rank;
+  const auto& peers = params.ws.workspaces;
+  const auto width = params.num_vecs / kWorldSize;
+  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const auto stride = blockDim.x * gridDim.x;
+  const auto barrier = [&](uint32_t phase) {
+    __syncthreads();
+    if (threadIdx.x < kWorldSize) {
+      params.ws.semaphores[threadIdx.x][blockIdx.x].arrive_staged(phase, kWorldSize, threadIdx.x == rank);
+    }
+    __syncthreads();
+  };
+
+  PDLWaitPrimary<kUsePDL>();
+  barrier(0);
+  for (auto v = tid; v < width; v += stride) {
+    vec_t values[kWorldSize];
+#pragma unroll
+    for (uint32_t i = 0; i < kWorldSize; ++i)
+      values[i].load(input, i * width + v);
+#pragma unroll
+    for (uint32_t i = 0; i < kWorldSize; ++i)
+      values[i].store(peers[i], rank * width + v);
+  }
+  barrier(1);
+  for (auto v = tid; v < width; v += stride) {
+    vec_t values[kWorldSize];
+#pragma unroll
+    for (uint32_t i = 0; i < kWorldSize; ++i)
+      values[i].load(peers[rank], i * width + v);
+    reduce_vec(values).store(peers[rank], rank * width + v);
+  }
+  barrier(2);
+  for (auto v = tid; v < width; v += stride) {
+    vec_t values[kWorldSize];
+#pragma unroll
+    for (uint32_t i = 0; i < kWorldSize; ++i)
+      values[i].load(peers[i], i * width + v);
+#pragma unroll
+    for (uint32_t i = 0; i < kWorldSize; ++i)
+      values[i].store(params.output, i * width + v);
+  }
+  barrier(3);
+  PDLTriggerSecondary<kUsePDL>();
+}
+
 template <uint32_t N>
 __global__ void memcpy_kernel(void* __restrict__ dst, const void* __restrict__ src, uint32_t num_vecs) {
   static_assert(N % 4 == 0, "at least 4-bytes aligned for uint32_t load/store");
@@ -408,7 +461,7 @@ inline auto choose_block_size(uint32_t num_threads) -> uint32_t {
   return 1024u;
 }
 
-template <typename T, uint32_t kWorldSize, bool kUsePDL>
+template <typename T, uint32_t kWorldSize, bool kUsePDL, bool kStagePull>
 struct AllReduceKernel {
  private:
   using Tensor = tvm::ffi::Tensor;
@@ -485,7 +538,8 @@ struct AllReduceKernel {
       if constexpr (SGL_ARCH_HOPPER_OR_GREATER) {  // PDL memcpy is faster
         // based on micro benchmark, only enable when batch size is small + aligned
         constexpr int64_t threshold_MB = SGL_ARCH_BLACKWELL_OR_GREATER ? 1024 : 8;
-        if (nbytes % device::kMaxVecBytes == 0 && nbytes <= threshold_MB * 1024 * 1024) {
+        if (nbytes % device::kMaxVecBytes == 0 && reinterpret_cast<uintptr_t>(src) % device::kMaxVecBytes == 0 &&
+            nbytes <= threshold_MB * 1024 * 1024) {
           const auto copy_kernel = memcpy_kernel<device::kMaxVecBytes>;
           const uint32_t num_copy_vecs = nbytes / device::kMaxVecBytes;
           const uint32_t num_copy_threads = 128u;
@@ -514,6 +568,13 @@ struct AllReduceKernel {
       LaunchKernel(num_blocks, choose_block_size(num_vecs), stream)  //
           .enable_pdl(kUsePDL)(kernel, params);
     } else /* algo == "2shot_pull" */ {
+      if constexpr (kStagePull && SGL_ARCH_BLACKWELL_OR_GREATER && kWorldSize == 8 && std::is_same_v<T, bf16_t>) {
+        if (!use_graph && !use_multicast && nbytes >= 32 * 1024 * 1024 && num_vecs % kWorldSize == 0) {
+          const auto kernel = all_reduce_staged_pull_kernel<T, kWorldSize, kUsePDL>;
+          LaunchKernel(num_blocks, 512u, stream).enable_pdl(kUsePDL)(kernel, params, in.data_ptr());
+          return out;
+        }
+      }
       const uint32_t avg_vecs = div_ceil(num_vecs, kWorldSize);
       // first copy to the workspace
       if (!use_graph) cuda_memcpy(local_workspace, in.data_ptr());

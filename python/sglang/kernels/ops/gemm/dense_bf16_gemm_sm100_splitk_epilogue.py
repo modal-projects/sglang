@@ -35,13 +35,13 @@ _CTA_K = 128
 #: Kernel-M tiles; 64 increases CTA count for low-M decode shapes.
 _SUPPORTED_MMA_M = (64, 128)
 
-#: Kernel-N carries public M, which is limited to 32.
-_SUPPORTED_MMA_N = (8, 16, 32)
+#: Kernel-N carries public M; the tiles above 32 serve callers with their own tactic.
+_SUPPORTED_MMA_N = (8, 16, 32, 64)
 
 #: Physical cluster-K sizes; split 1 compiles out the DSMEM path.
 _SUPPORTED_SPLIT_K = (1, 2, 3, 4, 8, 16)
 
-#: Largest public M this low-M policy serves.
+#: Largest public M ``default_tactic`` serves.
 _MAX_M = 32
 
 #: Bytes per FP32 partial exchanged through DSMEM.
@@ -147,8 +147,8 @@ def validate_tactic(
             f"ab_stages must be in [{_MIN_AB_STAGES}, {_MAX_AB_STAGES}], "
             f"got {tactic.ab_stages}"
         )
-    if not 1 <= m <= _MAX_M:
-        raise ValueError(f"this low-M policy requires 1 <= M <= {_MAX_M}, got {m}")
+    if m <= 0:
+        raise ValueError(f"M must be positive, got {m}")
     if n <= 0:
         raise ValueError(f"N must be positive, got {n}")
     if k <= 0 or k % _CTA_K or (k // _CTA_K) % tactic.split_k:
@@ -167,6 +167,8 @@ def validate_tactic(
 
 def default_tactic(m: int, n: int, k: int) -> SplitKTactic:
     """Choose the default occupancy-oriented tactic."""
+    if not 1 <= m <= _MAX_M:
+        raise ValueError(f"this low-M policy requires 1 <= M <= {_MAX_M}, got {m}")
     if n <= 512:
         mma_m = 64
         mma_n = 16 if n == 512 and m > 24 else 8
@@ -237,6 +239,18 @@ def _map_shared_rank(
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
         )
+    )
+
+
+def _tcgen05_fence(*, before: bool) -> None:
+    llvm.inline_asm(
+        None,
+        [],
+        f"tcgen05.fence::{'before' if before else 'after'}_thread_sync;",
+        "",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
     )
 
 
@@ -609,7 +623,7 @@ class SplitKDenseGemmKernel:
         is_a: cutlass.Constexpr,
     ):
         stages = self.num_ab_stage
-        if cutlass.const_expr(not is_a and self.use_pdl):
+        if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
 
         empty_phase = cutlass.Int32(1)
@@ -700,8 +714,11 @@ class SplitKDenseGemmKernel:
 
         with cute.arch.elect_one():
             tcgen05.commit(bar_mma_epilog, None, self.cta_group)
+        # A premature release arrival could satisfy the allocation phase instead.
+        cute.arch.mbarrier_wait(bar_tmem_alloc, 0)
         cute.arch.mbarrier_arrive(bar_tmem_alloc)
         cute.arch.mbarrier_wait(bar_tmem_alloc, 1)
+        _tcgen05_fence(before=False)
         cute.arch.dealloc_tmem(tmem_ptr, num_tmem_cols, is_two_cta=False)
 
     @cute.experimental.jit
@@ -795,6 +812,7 @@ class SplitKDenseGemmKernel:
         cute_ext.partition_and_copy(thr_t2r, acc_view, rAcc)
         # Make tcgen05.ld visible before TMEM release and RMEM use.
         cute.arch.fence_view_async_tmem_load()
+        _tcgen05_fence(before=True)
         cute.arch.mbarrier_arrive(bar_tmem_alloc)
 
         # Peers publish FP32 partials; only rank 0 reduces and stores.
@@ -988,15 +1006,17 @@ def _make_compile_repr_tensors(
     b_leading: int,
     c_leading: int,
     epilogue_mode: str = "none",
+    out_dtype: _torch.dtype | None = None,
 ):
     m, n, k, batch = 64, 8, _CTA_K, 1
     tensors = tuple(
         _from_dlpack_dynamic(
-            _make_layout_tensor(shape, dtype, leading_dim), leading_dim
+            _make_layout_tensor(shape, tensor_dtype, leading_dim), leading_dim
         )
-        for shape, leading_dim in zip(
+        for shape, leading_dim, tensor_dtype in zip(
             ((batch, n, k), (batch, k, m), (batch, n, m)),
             (a_leading, b_leading, c_leading),
+            (dtype, dtype, out_dtype or dtype),
             strict=True,
         )
     )
@@ -1061,9 +1081,11 @@ def _get_compiled_splitk_kernel(
     epilogue_mode: str = "none",
     epilogue_scale: float = 1.0,
     epilogue_group: int = 1,
+    out_dtype: _torch.dtype | None = None,
 ):
     key = (
         dtype,
+        out_dtype or dtype,
         tactic,
         use_pdl,
         has_bias,
@@ -1090,7 +1112,11 @@ def _get_compiled_splitk_kernel(
         epilogue_group=epilogue_group,
     )
     compile_tensors = _make_compile_repr_tensors(
-        dtype, has_bias, *leading_dims, epilogue_mode=epilogue_mode
+        dtype,
+        has_bias,
+        *leading_dims,
+        epilogue_mode=epilogue_mode,
+        out_dtype=out_dtype,
     )
     stream = _cuda.CUstream(_torch.cuda.current_stream().cuda_stream)
     if epilogue_mode == "gate":
@@ -1103,7 +1129,14 @@ def _get_compiled_splitk_kernel(
     return compiled
 
 
-def _validate_runtime_tensors(a, b, bias, out) -> tuple[int, int, int]:
+def _validate_runtime_tensors(
+    a: _torch.Tensor,
+    b: _torch.Tensor,
+    bias: _torch.Tensor | None,
+    out: _torch.Tensor,
+    *,
+    allow_fp32_out: bool = False,
+) -> tuple[int, int, int]:
     tensors = (a, b, out) + ((bias,) if bias is not None else ())
     if any(not isinstance(tensor, _torch.Tensor) for tensor in tensors):
         raise ValueError("a, b, out, and bias must be torch tensors")
@@ -1111,10 +1144,14 @@ def _validate_runtime_tensors(a, b, bias, out) -> tuple[int, int, int]:
         raise ValueError("split-K dense GEMM accepts only 2D tensors")
     if a.device.type != "cuda" or any(tensor.device != a.device for tensor in tensors):
         raise ValueError("all tensors must be on the same CUDA device")
-    if a.dtype not in _SUPPORTED_TORCH_DTYPES or any(
-        tensor.dtype != a.dtype for tensor in tensors
+    if (
+        a.dtype not in _SUPPORTED_TORCH_DTYPES
+        or b.dtype != a.dtype
+        or (bias is not None and bias.dtype != a.dtype)
     ):
-        raise ValueError("a, b, out, and bias must share BF16 or FP16 dtype")
+        raise ValueError("a, b, and bias must share BF16 or FP16 dtype")
+    if out.dtype != a.dtype and not (allow_fp32_out and out.dtype == _torch.float32):
+        raise ValueError(f"unsupported output dtype {out.dtype} for {a.dtype} inputs")
 
     def _is_dense_2d(tensor: _torch.Tensor) -> bool:
         rows, cols = tensor.shape
@@ -1157,8 +1194,10 @@ def run_splitk_dense(
     pdl: bool,
     tactic: SplitKTactic,
 ):
-    """Run ``A[M,K] @ B[K,N]`` with the ``mm_bf16`` layouts."""
-    validate_tactic(tactic, *_validate_runtime_tensors(a, b, bias, out))
+    """Run ``A[M,K] @ B[K,N]`` with the ``mm_bf16`` layouts; ``out`` may be FP32."""
+    validate_tactic(
+        tactic, *_validate_runtime_tensors(a, b, bias, out, allow_fp32_out=True)
+    )
     has_bias = bias is not None
     cute_tensors = _to_cute_swap(a, b, out, bias)
     compiled = _get_compiled_splitk_kernel(
@@ -1167,6 +1206,7 @@ def run_splitk_dense(
         use_pdl=pdl,
         has_bias=has_bias,
         leading_dims=cute_tensors[4],
+        out_dtype=out.dtype,
     )
     stream = _cuda.CUstream(_torch.cuda.current_stream(a.device).cuda_stream)
     if has_bias:

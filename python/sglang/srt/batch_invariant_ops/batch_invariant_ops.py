@@ -9,6 +9,10 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.gemm.fixed_order_gemm import (
+    fixed_order_gemm,
+    supports_fixed_order_gemm,
+)
 from sglang.srt.layers.deep_gemm_wrapper.configurer import ENABLE_JIT_DEEPGEMM
 from sglang.srt.utils import is_npu
 from sglang.srt.utils.common import (
@@ -16,6 +20,7 @@ from sglang.srt.utils.common import (
     get_bool_env_var,
     get_device_core_count,
     get_dispatch_device_backend,
+    print_warning_once,
 )
 
 _is_npu = is_npu()
@@ -25,6 +30,9 @@ if _is_npu:
 if ENABLE_JIT_DEEPGEMM:
     import deep_gemm
 
+_ENABLE_FIXED_ORDER_GEMM = get_bool_env_var(
+    "SGLANG_BATCH_INVARIANT_OPS_ENABLE_FIXED_ORDER_GEMM", "0"
+)
 _ENABLE_MM_DEEPGEMM = get_bool_env_var(
     "SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM", "1"
 )
@@ -285,6 +293,19 @@ def _matmul_persistent_deepgemm(
     return out
 
 
+def _use_fixed_order_gemm(
+    x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor | None = None
+) -> bool:
+    if supports_fixed_order_gemm(x, weight, out):
+        return True
+    if x.dtype == weight.dtype == torch.bfloat16:
+        print_warning_once(
+            "Fixed-order BF16 GEMM does not support this input or output. "
+            "Falling back to a GEMM that may use a different reduction order."
+        )
+    return False
+
+
 def matmul_persistent(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -293,6 +314,14 @@ def matmul_persistent(
 ):
     K, N = b.shape
     out_dtype = out_dtype or a.dtype
+
+    if (
+        _ENABLE_FIXED_ORDER_GEMM
+        and bias is None
+        and out_dtype in (torch.bfloat16, torch.float32)
+        and _use_fixed_order_gemm(a, b.T)
+    ):
+        return fixed_order_gemm(a, b.T, out_dtype=out_dtype)
 
     # DeepGEMM has minimum dimension requirements for TMA descriptors
     MIN_DEEPGEMM_DIM = 16
@@ -767,6 +796,9 @@ def bmm_batch_invariant(a, b, *, out=None):
         N = b.shape[2]
         dtype = a.dtype
 
+        if _ENABLE_FIXED_ORDER_GEMM and _use_fixed_order_gemm(a, b.mT, out):
+            return fixed_order_gemm(a, b.mT, out=out)
+
         # Allocate output
         if out is None:
             c = torch.empty((B, M, N), device=a.device, dtype=dtype)
@@ -994,7 +1026,15 @@ def _rms_norm_aten_compat(input, normalized_shape, weight=None, eps=None):
     return rms_norm_batch_invariant(input, weight, eps=eps)
 
 
-def _mm_dtype_compat(self, mat2, out_dtype):
+def _mm_dtype_compat(
+    self: torch.Tensor, mat2: torch.Tensor, out_dtype: torch.dtype
+) -> torch.Tensor:
+    if (
+        _ENABLE_FIXED_ORDER_GEMM
+        and out_dtype in (torch.bfloat16, torch.float32)
+        and _use_fixed_order_gemm(self, mat2.T)
+    ):
+        return fixed_order_gemm(self, mat2.T, out_dtype=out_dtype)
     return matmul_persistent(self.contiguous(), mat2.contiguous(), out_dtype=out_dtype)
 
 

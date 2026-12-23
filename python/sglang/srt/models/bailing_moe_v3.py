@@ -573,7 +573,9 @@ class BailingMoE(nn.Module):
             hidden_size=self.hidden_size,
             intermediate_size=self.intermediate_size,
             quant_config=quant_config,
-            routed_scaling_factor=self.routed_scaling_factor,
+            routed_scaling_factor=(
+                None if self._enable_a2a_moe else self.routed_scaling_factor
+            ),
             prefix=f"{prefix}.experts",
             gemm1_clamp_limit=self.expert_swiglu_limit,
         )

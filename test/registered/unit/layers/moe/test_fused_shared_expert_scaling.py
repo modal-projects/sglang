@@ -13,12 +13,20 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.kernels.ops.moe import ep_moe_kernels
 from sglang.srt.batch_overlap.operations import _StateDict
 from sglang.srt.layers.moe import topk as topk_module
-from sglang.srt.layers.moe.topk import TopK, TopKConfig
-from sglang.srt.layers.moe.utils import MoeA2ABackend
+from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.moe.moe_runner.deep_gemm import (
+    DeepGemmRunnerOutput,
+    post_permute_deep_gemm_to_flashinfer,
+)
+from sglang.srt.layers.moe.topk import StandardTopKOutput, TopK, TopKConfig
+from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
 from sglang.srt.model_executor.model_runner_components import moe_ep_setup
+from sglang.srt.models import bailing_moe_v3
 from sglang.srt.models import deepseek_v2 as deepseek_v2_module
+from sglang.srt.models import glm4_moe
 from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
 from sglang.srt.runtime_context import get_context, get_flags, get_parallel
 from sglang.test.test_utils import CustomTestCase
@@ -168,21 +176,17 @@ class TestFusedSharedExpertScaling(CustomTestCase):
                         expected = expected + shared
                     torch.testing.assert_close(state.hidden_states_mlp_output, expected)
 
-    def _build_deepseek_moe(
-        self,
-        *,
-        folded_in_topk,
-        use_aiter,
-        correction_bias=True,
-        deepseek_v4=False,
-        hash_layer=False,
-        fused_shared=0,
-        ep_size=1,
-    ):
-        config = SimpleNamespace(
+    def _moe_config(
+        self, fused_shared: int = 0, deepseek_v4: bool = False, hash_layer: bool = False
+    ) -> SimpleNamespace:
+        return SimpleNamespace(
             routed_scaling_factor=self.ROUTED_SCALING_FACTOR,
             n_shared_experts=fused_shared or None,
             n_routed_experts=16,
+            num_experts=16,
+            topk_method="noaux_tc",
+            moe_router_enable_expert_bias=True,
+            router_fp32=True,
             num_experts_per_tok=2,
             hidden_act="silu",
             hidden_size=8,
@@ -194,6 +198,19 @@ class TestFusedSharedExpertScaling(CustomTestCase):
             num_hash_layers=1 if hash_layer else 0,
             vocab_size=4,
         )
+
+    def _build_deepseek_moe(
+        self,
+        *,
+        folded_in_topk,
+        use_aiter,
+        correction_bias=True,
+        deepseek_v4=False,
+        hash_layer=False,
+        fused_shared=0,
+        ep_size=1,
+    ):
+        config = self._moe_config(fused_shared, deepseek_v4, hash_layer)
         gate = SimpleNamespace(
             e_score_correction_bias=torch.zeros(16) if correction_bias else None
         )
@@ -235,6 +252,106 @@ class TestFusedSharedExpertScaling(CustomTestCase):
             return module.DeepseekV2MoE(
                 config=config, layer_id=0, is_deepseek_v4=deepseek_v4
             )
+
+    @torch.inference_mode()
+    def test_flashinfer_all_to_all_scales_routed_experts_once(self) -> None:
+        """Toggle the expert runner's request to fold the scale into TopK weights.
+
+        Unit expert outputs and a CPU gather stand in for GEMM and the Triton kernel.
+        """
+        config = self._moe_config()
+
+        def gather(
+            rows: torch.Tensor,
+            output: torch.Tensor,
+            src2dst: torch.Tensor,
+            ids: torch.Tensor,
+            weights: torch.Tensor,
+            top_k: int,
+            tokens: int,
+            width: int,
+            scale: float,
+        ) -> None:
+            selected = rows[src2dst].view(tokens, top_k, width)
+            output.copy_((selected * weights.unsqueeze(-1)).sum(1) * scale)
+
+        class UnitExperts:
+            runner_backend = MoeRunnerBackend.DEEP_GEMM
+            routing_method_type = None
+            should_fuse_routed_scaling_factor_in_topk = False
+
+            def __init__(
+                self, top_k: int, routed_scaling_factor: float | None, **kwargs: object
+            ) -> None:
+                self.config = MoeRunnerConfig(
+                    top_k=top_k, routed_scaling_factor=routed_scaling_factor
+                )
+
+            def __call__(
+                self, hidden_states: torch.Tensor, topk_output: StandardTopKOutput
+            ) -> torch.Tensor:
+                pairs = topk_output.topk_ids.numel()
+                return post_permute_deep_gemm_to_flashinfer(
+                    DeepGemmRunnerOutput(
+                        hidden_states.new_ones((pairs, hidden_states.size(1)))
+                    ),
+                    None,
+                    self.config,
+                    dict(
+                        hidden_states_shape=hidden_states.shape,
+                        hidden_states_dtype=hidden_states.dtype,
+                        hidden_states_device=hidden_states.device,
+                        topk_ids=topk_output.topk_ids,
+                        topk_weights=topk_output.topk_weights,
+                        src2dst=torch.arange(pairs, dtype=torch.int32),
+                    ),
+                ).hidden_states
+
+        hidden = torch.ones(1, config.hidden_size, dtype=torch.bfloat16)
+        with (
+            get_context().override_server_args(),
+            get_parallel().override(
+                tp_size=1, moe_ep_size=1, moe_tp_size=1, tp_group=None
+            ),
+            get_flags().moe.override(a2a_backend=MoeA2ABackend.FLASHINFER),
+            patch.object(
+                topk_module, "biased_grouped_topk", topk_module.biased_grouped_topk_impl
+            ),
+            patch.object(ep_moe_kernels, "post_reorder_deepgemm", gather),
+        ):
+            for module, block in (
+                (deepseek_v2_module, DeepseekV2MoE),
+                (glm4_moe, glm4_moe.Glm4MoeSparseMoeBlock),
+                (bailing_moe_v3, bailing_moe_v3.BailingMoE),
+            ):
+                with (
+                    self.subTest(model=block.__name__),
+                    patch.object(
+                        module, "get_moe_impl_class", return_value=UnitExperts
+                    ),
+                    patch.object(
+                        block, "_forward_shared_experts", side_effect=torch.ones_like
+                    ),
+                ):
+                    with get_flags().moe.override(a2a_backend=MoeA2ABackend.NONE):
+                        local = block(config=config, layer_id=0)
+                        self.assertEqual(
+                            local.experts.config.routed_scaling_factor,
+                            self.ROUTED_SCALING_FACTOR,
+                        )
+                    for folded in (False, True):
+                        with self.subTest(folded=folded):
+                            UnitExperts.should_fuse_routed_scaling_factor_in_topk = (
+                                folded
+                            )
+                            moe = block(config=config, layer_id=0)
+                            for param in moe.gate.parameters():
+                                param.zero_()
+                            output = moe.forward_deepep(hidden, SimpleNamespace())
+                            torch.testing.assert_close(
+                                output,
+                                torch.full_like(hidden, self.ROUTED_SCALING_FACTOR + 1),
+                            )
 
     def test_deepseek_moe_takes_the_fold_from_the_router_it_builds(self):
         """The MoE epilogue must follow the constructed router's folding policy."""

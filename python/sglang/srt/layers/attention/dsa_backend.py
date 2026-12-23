@@ -28,6 +28,8 @@ from sglang.srt.runtime_context import (
 logger = logging.getLogger(__name__)
 from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
     concat_cast_kv_fp8_pad,
+    dequant_selected,
+    dequant_selected_chunk_size,
     dequantize_k_cache_paged_dsa,
     gather_cast_kv_fp8_pad_paged,
     gather_dequant_requant_fp8_paged_dsa,
@@ -2452,6 +2454,20 @@ class DeepseekSparseAttnBackend(
 
             if q_rope is not None:
                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)
+            if (
+                topk_transform_method != TopkTransformMethod.RAGGED
+                and self.dsa_kv_cache_store_fp8
+            ):
+                return self._forward_sparse_mla_packed_fp8(
+                    q_all=q_all,
+                    kv_cache=kv_cache,
+                    page_table_1=page_table_1,
+                    sm_scale=layer.scaling,
+                    v_head_dim=layer.v_head_dim,
+                    topk_length=metadata.dsa_cache_seqlens_int32,
+                    attn_sink=attn_sink,
+                    use_triton=(dsa_impl == "triton_sparse_mla"),
+                )
             if dsa_impl == "triton_sparse_mla":
                 return self._forward_triton_sparse_mla(
                     q_all=q_all,
@@ -2639,6 +2655,16 @@ class DeepseekSparseAttnBackend(
         if dsa_impl == "flashmla_sparse":
             if q_rope is not None:
                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)
+            if self.dsa_kv_cache_store_fp8:
+                return self._forward_sparse_mla_packed_fp8(
+                    q_all=q_all,
+                    kv_cache=kv_cache,
+                    page_table_1=page_table_1,
+                    sm_scale=layer.scaling,
+                    v_head_dim=layer.v_head_dim,
+                    topk_length=metadata.dsa_cache_seqlens_int32,
+                    attn_sink=attn_sink,
+                )
             return self._forward_flashmla_sparse(
                 q_all=q_all,
                 kv_cache=kv_cache,
@@ -2801,6 +2827,61 @@ class DeepseekSparseAttnBackend(
             num_splits=self.num_splits,
         )
         return o  # type: ignore
+
+    def _forward_sparse_mla_packed_fp8(
+        self,
+        q_all: torch.Tensor,
+        kv_cache: torch.Tensor,
+        v_head_dim: int,
+        page_table_1: torch.Tensor,
+        sm_scale: float,
+        topk_length: Optional[torch.Tensor] = None,
+        attn_sink: Optional[torch.Tensor] = None,
+        use_triton: bool = False,
+    ) -> torch.Tensor:
+        def _run_chunk(
+            q_chunk: torch.Tensor,
+            slots_chunk: torch.Tensor,
+            topk_len_chunk: Optional[torch.Tensor],
+        ) -> torch.Tensor:
+            chunk_kv, chunk_indices = dequant_selected(kv_cache, slots_chunk)
+            if use_triton:
+                return self._forward_triton_sparse_mla(
+                    q_all=q_chunk,
+                    kv_cache=chunk_kv,
+                    page_table_1=chunk_indices,
+                    sm_scale=sm_scale,
+                    v_head_dim=v_head_dim,
+                    topk_length=topk_len_chunk,
+                )
+            return self._forward_flashmla_sparse(
+                q_all=q_chunk,
+                kv_cache=chunk_kv,
+                page_table_1=chunk_indices,
+                sm_scale=sm_scale,
+                v_head_dim=v_head_dim,
+                topk_length=topk_len_chunk,
+                attn_sink=attn_sink,
+            )
+
+        num_tokens = q_all.shape[0]
+        topk = page_table_1.shape[-1]
+        chunk_size = dequant_selected_chunk_size(num_tokens, topk)
+        if chunk_size >= num_tokens:
+            return _run_chunk(q_all, page_table_1, topk_length)
+
+        if topk_length is not None and topk_length.shape[0] != num_tokens:
+            topk_length = None
+
+        out = q_all.new_empty((num_tokens, q_all.shape[1], v_head_dim))
+        for start in range(0, num_tokens, chunk_size):
+            end = min(start + chunk_size, num_tokens)
+            out[start:end] = _run_chunk(
+                q_all[start:end],
+                page_table_1[start:end],
+                None if topk_length is None else topk_length[start:end],
+            )
+        return out
 
     def _forward_flashmla_sparse(
         self,

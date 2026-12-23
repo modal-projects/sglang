@@ -755,6 +755,15 @@ class DeepseekV2MoE(nn.Module):
         num_redundant_experts = (
             get_exec().moe.ep_num_redundant_experts if uses_expert_location else 0
         )
+        self._enable_a2a_moe = (
+            get_moe_a2a_backend().is_deepep()
+            or get_moe_a2a_backend().is_mooncake()
+            or get_moe_a2a_backend().is_nixl()
+            or get_moe_a2a_backend().is_mori()
+            or get_moe_a2a_backend().is_ascend_fuseep()
+            or get_moe_a2a_backend().is_flashinfer()
+            or get_moe_a2a_backend().is_deepep_v2()
+        )
         self.experts = get_moe_impl_class(quant_config)(
             num_experts=num_experts_for_moe + num_redundant_experts,
             num_fused_shared_experts=self.num_fused_shared_experts,
@@ -763,7 +772,10 @@ class DeepseekV2MoE(nn.Module):
             intermediate_size=config.moe_intermediate_size,
             layer_id=self.layer_id,
             quant_config=quant_config,
-            routed_scaling_factor=self.routed_scaling_factor,
+            # All-to-all scales routed rows in TopK or after combine.
+            routed_scaling_factor=(
+                None if self._enable_a2a_moe else self.routed_scaling_factor
+            ),
             routing_method_type=getattr(
                 config, "routing_method_type", RoutingMethodType.DeepSeekV3
             ),
@@ -999,15 +1011,6 @@ class DeepseekV2MoE(nn.Module):
                 else None
             )
 
-        self._enable_a2a_moe = (
-            get_moe_a2a_backend().is_deepep()
-            or get_moe_a2a_backend().is_mooncake()
-            or get_moe_a2a_backend().is_nixl()
-            or get_moe_a2a_backend().is_mori()
-            or get_moe_a2a_backend().is_ascend_fuseep()
-            or get_moe_a2a_backend().is_flashinfer()
-            or get_moe_a2a_backend().is_deepep_v2()
-        )
         self._fuse_shared_experts_inside_sbo = SboFlags.fuse_shared_experts_inside_sbo()
         # SGLANG_OPT_MOE_QUANT_ONCE eligibility, resolved lazily on first
         # forward (weights and runner are final by then). None = undecided.

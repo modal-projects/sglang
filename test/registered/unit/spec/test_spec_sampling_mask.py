@@ -183,3 +183,28 @@ def test_cuda_mixed_batch_captures_complete_policy(ties, top_p):
         commit_lens=torch.tensor([3, 1], device="cuda"),
     )
     assert (overflow.statuses == SamplingMaskStatus.OVERFLOW).all()
+
+
+@pytest.mark.parametrize("capacity", [64, 72, 4096])
+def test_eagle_capture_with_inclusive_cutoff(capacity):
+    logits = torch.full((2, 128), -20.0)
+    logits[:, :72] = 0.0
+    probs = _inclusive_top_k(logits.softmax(-1), torch.tensor([64, 64]))
+    capture = SpeculativeSamplingMaskCapture(
+        target_probs=probs.view(1, 2, -1),
+        batch_indices=torch.tensor([0]),
+        max_top_k=capacity,
+        support_capture_indices=torch.tensor([0]),
+    )
+    output = capture.build_output(
+        out_tokens=torch.tensor([71, 0]),
+        commit_lens=torch.tensor([2]),
+        accept_index=torch.tensor([[1, 0]]),
+    )
+    if capacity < 72:
+        assert (output.statuses == SamplingMaskStatus.OVERFLOW).all()
+        return
+    assert (output.statuses == SamplingMaskStatus.OK).all()
+    assert output.lengths.tolist() == [[72, 72]]
+    assert sorted(output.token_ids[0, 1, :72].tolist()) == list(range(72))
+    torch.testing.assert_close(output.support_logprobs.exp().sum(-1), torch.ones(1, 2))

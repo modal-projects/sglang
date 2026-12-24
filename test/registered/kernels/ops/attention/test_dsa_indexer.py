@@ -728,6 +728,7 @@ class TestDSAIndexer(CustomTestCase):
         topk_transform_method: TopkTransformMethod,
         with_row_starts: bool,
         query_lens: Optional[List[int]] = None,
+        compressed: bool = False,
     ):
         num_rows = sum(query_lens) if query_lens is not None else batch_size
         # Shifted PAGED rows use global score offsets and request-local page tables.
@@ -755,6 +756,8 @@ class TestDSAIndexer(CustomTestCase):
                         output_size=num_rows,
                     )
                 row_starts = cu_seqlens_k[:-1][row_to_batch]
+                if compressed:
+                    row_starts = torch.zeros_like(row_starts)
                 seq_lens_expanded = torch.randint(
                     topk + 1,
                     packed_row_size + 1,
@@ -908,14 +911,14 @@ class TestDSAIndexer(CustomTestCase):
             else:
                 self.assertTrue(torch.equal(call_kwargs["row_starts"], row_starts))
                 self.assertIsNotNone(call_kwargs["row_to_batch"])
-                expected_page_table_row_starts = (
-                    row_starts - cu_seqlens_k[:-1][call_kwargs["row_to_batch"]]
-                )
-                self.assertTrue(
-                    torch.equal(
-                        call_kwargs["page_table_row_starts"],
-                        expected_page_table_row_starts,
-                    )
+                self._assert_paged_topk_exact(
+                    out_flashinfer,
+                    logits,
+                    row_starts,
+                    seq_lens_expanded,
+                    call_kwargs["row_to_batch"],
+                    page_table_1,
+                    topk,
                 )
 
         if query_lens is not None:
@@ -1377,6 +1380,17 @@ class TestDSAIndexer(CustomTestCase):
                         with_row_starts=True,
                         query_lens=[1, 2, 3, 1, 2, 1, 3, 2],
                     )
+
+    def test_compressed_paged_prefill(self):
+        self._run_fused_topk_backend_equivalence_test(
+            batch_size=3,
+            max_score_len=8192,
+            topk=2048,
+            topk_transform_method=TopkTransformMethod.PAGED,
+            with_row_starts=True,
+            query_lens=[2, 4, 1],
+            compressed=True,
+        )
 
     def _assert_paged_topk_exact(
         self,

@@ -540,6 +540,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 ),
                 **k_norm_eps_kwargs,
             )
+        # A separate cache keeps MLA's first bf16 cast out of the indexer's MRoPE table.
+        indexer_cache_dtype = torch.float32 if uses_mrope else None
         self.rotary_emb = (
             None
             if self.skip_rope
@@ -550,6 +552,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 base=rope_theta,  # type: ignore
                 rope_scaling=rope_scaling,
                 is_neox_style=is_neox_style,
+                dtype=indexer_cache_dtype,
                 device=get_device().device,
             )
         )

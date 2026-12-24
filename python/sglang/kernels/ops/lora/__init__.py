@@ -46,6 +46,7 @@ for _mod, _fn in (
     ("moe.dispatch_masked", "dispatch_fill_masked_bf16"),
     ("moe.dispatch_masked", "dispatch_fill_masked_fp8"),
     ("moe.dispatch_masked_small", "small_masked_prepare"),
+    ("moe.dispatch_masked_small", "small_masked_mxfp8_prepare"),
     ("moe.finalize", "invoke_shared_token_delta_reduce"),
     ("moe.finalize", "invoke_shared_token_delta_tail"),
     ("moe.finalize", "invoke_shared_one_pass"),

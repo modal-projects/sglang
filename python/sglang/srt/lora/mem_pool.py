@@ -1032,6 +1032,15 @@ class LoRAMemoryPool:
                     tensor[buffer_id].zero_()
         self._clear_embedding_slot(buffer_id)
 
+    def _clear_dense_rank_tails(self, buffer_id: int, rank: int) -> None:
+        for name, buffers in self.A_buffer.items():
+            packed_a_rows = rank * get_stacked_multiply(name, self.base_model)
+            for a, b in zip(buffers, self.B_buffer[name]):
+                is_dense = a is not None and a.ndim == 3
+                if is_dense:
+                    a[buffer_id, packed_a_rows:].zero_()
+                    b[buffer_id, :, rank:].zero_()
+
     def _clear_embedding_slot(self, buffer_id: int) -> None:
         for buffers in (
             self.embedding_A_buffer,
@@ -1139,13 +1148,19 @@ class LoRAMemoryPool:
             else:
                 logger.warning(msg)
 
-        if self.max_rank_spaced_layout:
-            # The kernels contract over the full max_lora_rank, so rank tails left
-            # by an evicted higher-rank adapter must not survive into this slot.
-            self._clear_buffer_slot_for_base(buffer_id)
-        else:
-            # Skipped embedding and lm_head weights leave no copy to clear their slot.
-            self._clear_embedding_slot(buffer_id)
+        strict_model = self.strict_loading and getattr(
+            self.base_model, "prepare_strict_lora_weights", None
+        )
+        if not validate_only:
+            if self.max_rank_spaced_layout:
+                # The kernels contract over the full max_lora_rank, so rank tails left
+                # by an evicted higher-rank adapter must not survive into this slot.
+                self._clear_buffer_slot_for_base(buffer_id)
+            else:
+                # Skipped embedding and lm_head weights leave no copy to clear their slot.
+                self._clear_embedding_slot(buffer_id)
+                if strict_model and lora_rank < self.max_lora_rank:
+                    self._clear_dense_rank_tails(buffer_id, lora_rank)
 
         for layer_id in range(self.num_layer):
             layer = lora_adapter.layers[layer_id]

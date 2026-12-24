@@ -21,6 +21,7 @@ from typing import Dict, Iterable, List, Optional, Sequence
 
 import torch
 
+from sglang.srt.configs.glm_loop import is_glm_loop_config
 from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import AutoConfig
@@ -79,6 +80,8 @@ logger = logging.getLogger(__name__)
 
 
 class LoRAManager:
+    _prepare_strict_lora_weights = None
+
     def __init__(
         self,
         base_model: torch.nn.Module,
@@ -150,6 +153,15 @@ class LoRAManager:
             device=self.device,
             server_args=server_args,
         )
+        if envs.SGLANG_OPT_GLM_LOOP_BATCH_INVARIANT.get() and (
+            is_glm_loop_config(base_hf_config)
+            or is_glm_loop_config(self.base_hf_config)
+        ):
+            self.lora_backend.batch_invariant_plans = True
+            if self.lora_strict_loading:
+                self._prepare_strict_lora_weights = getattr(
+                    base_model, "prepare_strict_lora_weights", None
+                )
         if self.attn_dp_enabled and not self.lora_backend.supports_dp_attention:
             raise ValueError(
                 f"LoRA backend {lora_backend!r} does not support DP attention"
@@ -413,7 +425,15 @@ class LoRAManager:
         source = DefaultModelLoader.Source(
             lora_path, revision=None, fall_back_to_pt=True
         )
-        return dict(loader._get_weights_iterator(source))
+        weights = loader._get_weights_iterator(source)
+        if not self._prepare_strict_lora_weights:
+            return dict(weights)
+        tensors = {}
+        for name, weight in weights:
+            if name in tensors:
+                raise ValueError(f"Duplicate LoRA weight {name!r}")
+            tensors[name] = weight
+        return tensors
 
     def validate_new_adapter(
         self,
@@ -834,6 +854,10 @@ class LoRAManager:
             max_lora_rank=max_lora_rank,
             target_modules=target_modules,
         )
+        if self._prepare_strict_lora_weights and any(
+            config.r > self.max_lora_rank for config in self.configs.values()
+        ):
+            raise ValueError("Initial adapter rank exceeds --max-lora-rank")
         if self.target_modules & DSV41_ATTN_LORA_NAMES:
             # Mega consumes packed projections and CP reorders the token rows.
             if (
@@ -867,6 +891,10 @@ class LoRAManager:
             )
 
         self.init_lora_modules()
+        if self._prepare_strict_lora_weights:
+            self.base_model.validate_strict_lora_modules(
+                self.target_modules, self.lora_modules
+            )
         self.init_memory_pool()
         self.update_lora_info()
 
@@ -1100,6 +1128,11 @@ class LoRAManager:
         """
         Load the weights of a LoRA adapter to CPU memory and conducts post-loading validation.
         """
+        if self._prepare_strict_lora_weights:
+            self.load_lora_weights_from_tensors(
+                lora_ref, self._read_adapter_tensors(lora_ref.lora_path)
+            )
+            return
         lora_adapter = LoRAAdapter(
             lora_ref.lora_id,
             self.configs[lora_ref.lora_id],
@@ -1123,7 +1156,10 @@ class LoRAManager:
         )
 
     def _create_lora_adapter_from_tensors(
-        self, lora_ref: LoRARef, config: LoRAConfig, tensors: Dict[str, torch.Tensor]
+        self,
+        lora_ref: LoRARef,
+        config: LoRAConfig,
+        tensors: Optional[Dict[str, torch.Tensor]],
     ) -> LoRAAdapter:
         """Build and initialize a LoRAAdapter without touching served state,
         so callers can stage it and commit only after every fallible step."""
@@ -1136,6 +1172,10 @@ class LoRAManager:
             base_model=self.base_model,
             keep_weights_on_device=self.lora_no_cpu_backup,
         )
+        if self._prepare_strict_lora_weights:
+            tensors = self._prepare_strict_lora_weights(
+                config, tensors, self.dtype, self.lora_no_cpu_backup
+            )
         lora_adapter.initialize_weights_from_tensors(tensors)
         self._validate_lora_weights(lora_ref, lora_adapter)
         return lora_adapter
@@ -1160,6 +1200,10 @@ class LoRAManager:
     ) -> LoRAUpdateOutput:
         """Create-or-refresh an adapter's identity and config; re-registration
         re-zeroes — a slot's new tenant must not serve its predecessor's weights."""
+        if self._prepare_strict_lora_weights:
+            return self._load_lora_adapter_from_tensors(
+                lora_ref, tensors=None, config_dict=config_dict, upsert=True
+            )
         return self.load_lora_adapter_from_tensors(
             lora_ref, tensors={}, config_dict=config_dict, upsert=True
         )
@@ -1194,6 +1238,10 @@ class LoRAManager:
         added_tokens_config: Optional[Dict] = None,
         upsert: bool = False,
     ) -> LoRAUpdateOutput:
+        if tensors is None and self._prepare_strict_lora_weights:
+            return self.create_lora_update_result(
+                success=False, error_message="Expected LoRA tensors"
+            )
         logger.info(f"LoRA adapter loading from tensors starts: {lora_ref}.")
         result = self._load_lora_adapter_from_tensors(
             lora_ref, tensors, config_dict, added_tokens_config, upsert=upsert
@@ -1204,7 +1252,7 @@ class LoRAManager:
     def _load_lora_adapter_from_tensors(
         self,
         lora_ref: LoRARef,
-        tensors: Dict[str, torch.Tensor],
+        tensors: Optional[Dict[str, torch.Tensor]],
         config_dict: Dict,
         added_tokens_config: Optional[Dict] = None,
         upsert: bool = False,

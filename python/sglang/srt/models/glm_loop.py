@@ -51,6 +51,7 @@ from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.linear import LinearBase
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecisionConfig
+from sglang.srt.lora.lora_config import LoRAConfig
 from sglang.srt.lora.utils import get_default_hidden_dim
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.models.glm5_next import (
@@ -1137,6 +1138,131 @@ class GlmLoopForConditionalGeneration(Glm5NextForConditionalGeneration):
     def get_lora_layer_slots(self, layer_id: int) -> Tuple[int, ...]:
         """Adapters name checkpoint layers; a loop layer's acts in every cycle."""
         return self.loop_layout.slots_of_physical(layer_id)
+
+    def validate_strict_lora_modules(
+        self, targets: set[str], modules: list[dict[str, nn.Module]]
+    ) -> None:
+        """Require local decoder slots to consume every configured projection."""
+        attention = {"fused_qkv_a_proj_with_mqa", "q_b_proj", "o_proj"} & targets
+        mlp = {"gate_up_proj", "down_proj"} & targets
+        start = getattr(self.model, "start_layer", 0)
+        end = getattr(self.model, "end_layer", len(modules))
+        for slot in range(start, end):
+            prefix = f"model.layers.{slot}."
+            required = {f"{prefix}self_attn.{name}" for name in attention}
+            if mlp and self.config.mlp_layer_types[slot] == "sparse":
+                required.add(f"{prefix}mlp.experts")
+                required.update(f"{prefix}mlp.shared_experts.{name}" for name in mlp)
+            else:
+                required.update(f"{prefix}mlp.{name}" for name in mlp)
+            if missing := required - modules[slot].keys():
+                raise ValueError(f"Missing GLM LoopLM LoRA module {min(missing)!r}")
+
+    def _strict_lora_shapes(self, config: LoRAConfig) -> dict[str, tuple[int, ...]]:
+        c = self.config
+        hidden, rank = c.hidden_size, config.r
+        attention = {
+            "q_a_proj": (hidden, c.q_lora_rank),
+            "kv_a_proj_with_mqa": (hidden, c.kv_lora_rank + c.qk_rope_head_dim),
+            "q_b_proj": self.get_hidden_dim("q_b_proj", 0),
+            "o_proj": self.get_hidden_dim("o_proj", 0),
+        }
+        mlp = {"gate_proj", "up_proj", "down_proj"}
+        targets = config.target_modules
+        if (
+            not isinstance(targets, list)
+            or set(targets) not in (set(attention), mlp, mlp.union(attention))
+            or len(set(targets)) != len(targets)
+        ):
+            raise ValueError(
+                f"Expected GLM LoopLM attention, MLP or both, got {targets!r}"
+            )
+        if (
+            type(rank) is not int
+            or rank <= 0
+            or type(config.lora_alpha) not in (float, int)
+            or not abs(config.lora_alpha) <= torch.finfo(torch.float32).max * rank
+        ):
+            raise ValueError("Invalid GLM LoopLM LoRA rank or scaling")
+
+        for option in ("use_rslora", "rank_pattern", "alpha_pattern"):
+            if config.hf_config.get(option):
+                raise ValueError(f"GLM batch-invariant LoRA does not support {option}")
+
+        expected: dict[str, tuple[int, ...]] = {}
+        for layer in range(self.loop_layout.physical_layers):
+            prefix = f"base_model.model.model.language_model.layers.{layer}."
+            if "q_a_proj" in targets:
+                for name, (inputs, outputs) in attention.items():
+                    key = f"{prefix}self_attn.{name}"
+                    expected[f"{key}.lora_A.weight"] = (rank, inputs)
+                    expected[f"{key}.lora_B.weight"] = (outputs, rank)
+            if "gate_proj" not in targets:
+                continue
+            slot = self.get_lora_layer_slots(layer)[0]
+            width, _ = self.get_hidden_dim("down_proj", slot)
+            groups = {"": width}
+            if c.mlp_layer_types[slot] == "sparse":
+                groups = {"shared_experts.": width, "experts.": c.moe_intermediate_size}
+            for group, inter in groups.items():
+                routed = group == "experts."
+                outer = (1,) if routed else ()
+                inner = (c.n_routed_experts,) if routed else ()
+                key = f"{prefix}mlp.{group}"
+                for name in ("gate_proj", "up_proj"):
+                    expected[f"{key}{name}.lora_A.weight"] = (*outer, rank, hidden)
+                    expected[f"{key}{name}.lora_B.weight"] = (*inner, inter, rank)
+                expected[f"{key}down_proj.lora_A.weight"] = (*inner, rank, inter)
+                expected[f"{key}down_proj.lora_B.weight"] = (*outer, hidden, rank)
+
+        return expected
+
+    def prepare_strict_lora_weights(
+        self,
+        config: LoRAConfig,
+        tensors: Optional[dict[str, torch.Tensor]],
+        dtype: torch.dtype,
+        keep_on_device: bool,
+    ) -> dict[str, torch.Tensor]:
+        """Check the physical PEFT layout before fusion, padding or TP/EP slicing.
+
+        ``None`` registers an empty adapter. An upload must include every factor.
+        """
+        expected = self._strict_lora_shapes(config)
+        if tensors is None:
+            return {}
+        if extra := tensors.keys() - expected.keys():
+            raise ValueError(f"Unexpected GLM LoopLM LoRA weight {min(extra)!r}")
+        if missing := expected.keys() - tensors.keys():
+            raise ValueError(f"Missing GLM LoopLM LoRA weight {min(missing)!r}")
+        staged = {}
+        checks = {}
+        for name, shape in expected.items():
+            weight = tensors[name].detach()
+            if weight.shape != shape or weight.dtype not in (
+                torch.bfloat16,
+                torch.float16,
+                torch.float32,
+            ):
+                raise ValueError(
+                    f"Expected floating LoRA weight {name!r} of shape {shape}, got {weight.shape} {weight.dtype}"
+                )
+            # IPC views live only until install. A retained CPU backup must own its storage.
+            if not (keep_on_device and weight.is_cuda):
+                weight = weight.to("cpu", copy=True)
+            staged[name] = weight
+            bounds = torch.stack(torch.aminmax(weight))
+            if ".experts." in name and ".lora_B." in name:
+                bounds = bounds * (config.lora_alpha / config.r)
+            checks.setdefault(weight.device, {})[name] = torch.isfinite(
+                bounds.to(dtype)
+            ).all()
+        for device_checks in checks.values():
+            valid = torch.stack(list(device_checks.values())).tolist()
+            if not all(valid):
+                name = list(device_checks)[valid.index(False)]
+                raise ValueError(f"Non-finite GLM LoopLM LoRA weight {name!r}")
+        return staged
 
     def post_load_weights(self, is_nextn: bool = False, weight_names=None) -> None:
         # Recorded so the quantization postprocess can re-derive the MLA

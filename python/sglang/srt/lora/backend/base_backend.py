@@ -40,6 +40,7 @@ class BaseLoRABackend(LoRABackendLmHeadMixing):
     uses_max_rank_spaced_lora_layout: bool = False
     # Supporting backends implement grouped_sgemm_batch_infos().
     supports_grouped_lora: bool = False
+    batch_invariant_plans: bool = False
 
     def __init__(self, max_device_loras: int, device: torch.device):
         self.max_device_loras = max_device_loras

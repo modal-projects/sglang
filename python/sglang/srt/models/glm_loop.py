@@ -1025,7 +1025,7 @@ class GlmLoopModel(Glm5NextModel):
                 attn.attn_mqa.loop_prefix_layer_id = layout.first_cycle_start + offset
                 attn.attn_mqa.loop_window = self.config.loop_swa_window
                 attn.attn_mqa.loop_current_bank = self.loop_state.current_bank
-        if self._uses_index_share():
+        if self._uses_index_share() or envs.SGLANG_OPT_GLM_LOOP_CUDNN_ATTENTION.get():
             self._force_mla_on_every_slot()
         if invariant:
             _enable_ordered_bf16()

@@ -108,6 +108,7 @@ from sglang.srt.layers.attention.dsa.kpool_plan import (
     KPoolExtendPlan,
     KPoolWritePlan,
 )
+from sglang.srt.layers.attention.dsa.loop_cudnn import LoopCudnnAttention
 from sglang.srt.layers.attention.dsa.prims_ts import (
     PrimsTSSparseMLA,
     check_prims_ts_sparse_mla_support,
@@ -986,6 +987,7 @@ class DeepseekSparseAttnBackend(
     draft_decode_len: int = 0
     dsa_kv_cache_store_fp4: bool = False
     loop_fused_fp4_decode: Optional[bool] = False
+    loop_cudnn: Optional[LoopCudnnAttention] = None
 
     def _call_flash_mla_sparse_fwd_small_heads(self, *args):
         from sglang.kernels.ops.attention.flash_mla_interface import (
@@ -1533,6 +1535,11 @@ class DeepseekSparseAttnBackend(
             )
         else:
             self.workspace_buffer = None
+
+        if envs.SGLANG_OPT_GLM_LOOP_CUDNN_ATTENTION.get() and is_glm_loop_config(
+            hf_config
+        ):
+            self.loop_cudnn = LoopCudnnAttention.create(self, model_runner)
 
     def _make_aiter_dsa_decode_metadata_buffer(
         self,
@@ -6071,6 +6078,16 @@ class DeepseekSparseAttnBackend(
         page_table_1, sparse_mla_top_k = self._pad_trtllm_sparse_page_table(
             page_table_1
         )
+        if self.loop_cudnn is not None:
+            out = self.loop_cudnn.forward(
+                layer=layer,
+                forward_batch=forward_batch,
+                query=q_all,
+                slots=page_table_1,
+                selection=shared_topk_indices,
+                scale=k_scale * layer.scaling,
+            )
+            return _restore_live_rows(out.unsqueeze(1), row_plan)
         if split_query is not None:
             num_rows = q_all.shape[0]
             q_nope, q_pe = split_query

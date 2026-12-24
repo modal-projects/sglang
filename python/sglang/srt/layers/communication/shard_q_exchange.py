@@ -3,8 +3,10 @@
 One workspace per head-sharded group: a q buffer that receives every rank's
 heads of this rank's row block, and an output buffer that receives this rank's
 heads of every row. Peers push straight into them (kernels/ops/communication/
-shard_q_push.py); a barrier before a push keeps a peer from overwriting rows
-its owner still reads, and one after it publishes the writes.
+shard_q_push.py), and a barrier after each push publishes the writes.
+
+Calls alternate, ``exchange_q`` then ``exchange_out``, so one buffer's barrier also
+follows every rank's last read of the other: no push needs a barrier before it.
 """
 
 from __future__ import annotations
@@ -43,6 +45,14 @@ class ShardQExchange:
             self._buffers[name] = entry
         return entry
 
+    def reserve(
+        self, rows: int, q_bytes: int, out_bytes: int, device: torch.device
+    ) -> None:
+        """Keep graph addresses stable through subsequent eager calls of up to rows."""
+        padded = -(-rows // self.world) * self.world
+        self._buffer("q", padded * q_bytes, device)
+        self._buffer("out", rows * out_bytes, device)
+
     def exchange_q(
         self, q: torch.Tensor, bounds: torch.Tensor, *, max_count: int, count: int
     ) -> torch.Tensor:
@@ -54,7 +64,6 @@ class ShardQExchange:
         storage, handle, ptrs = self._buffer(
             "q", max(max_count, 1) * self.world * row_bytes, q.device
         )
-        handle.barrier(channel=0)
         push_rows_to_peers(
             q.contiguous(),
             ptrs,
@@ -73,12 +82,11 @@ class ShardQExchange:
     def exchange_out(self, out: torch.Tensor, *, row0: int, rows: int) -> torch.Tensor:
         """This rank's ``[count, world * H, Dv]`` rows, starting at batch row
         ``row0`` -> its heads of every row, ``[rows, H, Dv]`` (a view of the
-        buffer, valid until the next call)."""
+        buffer, valid until the next ``exchange_q``)."""
         count, all_heads, dim = out.shape
         heads = all_heads // self.world
         row_bytes = heads * dim * out.element_size()
         storage, handle, ptrs = self._buffer("out", rows * row_bytes, out.device)
-        handle.barrier(channel=0)
         push_cols_to_peers(out.view(count, self.world, heads, dim), ptrs, row0=row0)
         handle.barrier(channel=0)
         return storage[: rows * row_bytes].view(out.dtype).view(rows, heads, dim)

@@ -208,6 +208,7 @@ def differing(actual: torch.Tensor, expected: torch.Tensor) -> int:
 def check(name: str, route: Route, outputs, query) -> None:
     for dual, out in enumerate(outputs):
         expected = route.batch.reference(query, dual=bool(dual))[:, route.mine]
+        expected[route.batch.forward_batch.out_cache_loc == 0] = 0
         wrong = torch.tensor(differing(out.contiguous(), expected.contiguous())).cuda()
         dist.all_reduce(wrong)
         assert wrong.item() == 0, f"{name}, banks={dual + 1}: {wrong.item()} values"
@@ -251,8 +252,9 @@ def check_prefill(group, exchanges) -> None:
 
 
 def check_decode(group, exchange) -> None:
-    for rows in (1, 8, 32):
-        lengths = [(3000, 40, 9000, 2100)[i % 4] + i for i in range(rows)]
+    contexts = (3000, 1, 63, 64, 65, 127, 128, 129, 2047, 2048, 2049, 9000)
+    for rows in (1, 4, 8, 16, 17, 32, 64, 96, 128):
+        lengths = [contexts[i % len(contexts)] for i in range(rows)]
         batch = Batch(lengths, [1] * rows, decode=True)
         route = Route(batch, group, exchange)
         slots = shuffled(batch, 1)
@@ -265,13 +267,22 @@ def check_decode(group, exchange) -> None:
             torch.cuda.graph(graph, stream=capture.stream),
         ):
             outputs = [route.cudnn(i, slots).clone() for i in (0, 1)]
-        for step in (2, 3):
+        locations = batch.forward_batch.out_cache_loc.clone()
+        sizes = (13, 14, 15, 16) if rows == 16 else (rows, rows)
+        for step, live in enumerate(sizes, start=2):
+            batch.forward_batch.out_cache_loc.copy_(locations)
+            batch.forward_batch.out_cache_loc[live:] = 0
             query = batch.query.roll(step, 1)
             route.query.copy_(query[:, route.mine])
             slots.copy_(shuffled(batch, step))
             route.attention._slot_position[batch.forward_batch.out_cache_loc.long()] = 0
             graph.replay()
-            check(f"replayed decode, {rows} rows, step {step}", route, outputs, query)
+            check(
+                f"replayed decode, {live}/{rows} rows, step {step}",
+                route,
+                outputs,
+                query,
+            )
 
 
 def timed(call, repeats: int) -> float:

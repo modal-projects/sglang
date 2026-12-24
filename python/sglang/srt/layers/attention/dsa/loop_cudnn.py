@@ -11,7 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""GLM LoopLM sparse MLA on cuDNN's 64-head kernel.
+"""GLM LoopLM sparse MLA matching cuDNN's 64-head kernel.
 
 The kernel rounds as it walks the key list, and it rescales the running softmax
 of 32 heads together. A head's bits therefore depend on the order of the keys
@@ -33,6 +33,8 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 from torch.utils.weak import WeakIdKeyDictionary
 
 from sglang.srt.configs.glm_loop import resolve_glm_loop_layout
@@ -42,6 +44,7 @@ from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa import dsa_loop
+from sglang.srt.layers.attention.dsa.loop_decode import decode_attention
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.communication.shard_q_exchange import get_shard_q_exchange
 from sglang.srt.model_executor.cuda_graph_config import (
@@ -69,6 +72,7 @@ CUDNN_FRONTEND_VERSION = "1.35.1"
 NUM_HEADS = 64
 KEY_BLOCK = 128
 REPLICATED_MAX_ROWS = 128
+TRITON_DECODE_MAX_ROWS = 13
 # Bounds the exchange buffers, whose size grows with the rows of one call.
 SPLIT_MAX_ROWS = 4096
 _PADDING_SLOT = -1
@@ -174,6 +178,47 @@ def _check_supported(
         )
 
 
+@triton.jit
+def _sort_slots_by_position(Slots, Position, Padding, Out, STRIDE: tl.constexpr):
+    row = tl.program_id(0)
+    lane = tl.arange(0, 2048)
+    pad = tl.load(Padding + row)
+    slot = tl.load(Slots + row * STRIDE + lane)
+    valid = (slot >= 0) & (pad == 0)
+    pos = tl.load(Position + slot, valid, 0x7FFFFFFF)
+    pair = (pos.to(tl.int64) << 32) | tl.where(valid, slot, -1).to(tl.uint32).to(
+        tl.int64
+    )
+    tl.store(Out + row * 2048 + lane, tl.sort(pair).to(tl.int32))
+
+
+def _ordered_slots(
+    slots: torch.Tensor, positions: torch.Tensor, padding: torch.Tensor
+) -> torch.Tensor:
+    rows, width = slots.shape
+    if (
+        slots.is_cuda
+        and positions.device == padding.device == slots.device
+        and width == 2048
+        and 0 < rows <= 128
+        and slots.stride(1) == 1
+        and slots.dtype == torch.int32
+        and positions.is_contiguous()
+        and positions.dtype == torch.int32
+        and padding.is_contiguous()
+        and padding.shape == (rows, 1)
+        and padding.dtype == torch.bool
+    ):
+        out = torch.empty_like(slots, memory_format=torch.contiguous_format)
+        _sort_slots_by_position[(rows,)](
+            slots, positions, padding, out, slots.stride(0), num_warps=16
+        )
+        return out
+    top = slots.masked_fill(padding, _PADDING_SLOT)
+    order = positions[top.long()].argsort(dim=1)
+    return pad_keys(top.gather(1, order))
+
+
 class LoopCudnnAttention:
     def __init__(
         self,
@@ -241,7 +286,8 @@ class LoopCudnnAttention:
             1.0,
         )
         logger.info(
-            "GLM LoopLM attention runs on cuDNN frontend %s with CuTe DSL %s; "
+            "GLM LoopLM attention uses cuDNN frontend %s with CuTe DSL %s "
+            "and Triton for small decode batches; "
             "query exchange: %s",
             CUDNN_FRONTEND_VERSION,
             importlib.metadata.version("nvidia-cutlass-dsl"),
@@ -285,6 +331,14 @@ class LoopCudnnAttention:
 
         def attend(all_heads: torch.Tensor, block: slice) -> torch.Tensor:
             keys = self._keys(selection, slots, block, banks)
+            if (
+                forward_batch.forward_mode.is_decode()
+                and all_heads.is_cuda
+                and 0 < all_heads.shape[0] <= TRITON_DECODE_MAX_ROWS
+                and keys.shape[1] in (2048, 2176)
+                and all_heads.dtype == torch.bfloat16
+            ):
+                return decode_attention(all_heads, kv, keys, scale)
             return sparse_attention(all_heads, kv, keys, self._sinks, scale)
 
         even_split = (
@@ -384,9 +438,9 @@ class LoopCudnnAttention:
         keys, which is what a padding row gets."""
         lists = self._ordered.setdefault(selection, {})
         if (block.start, None) not in lists:
-            top = slots[block].masked_fill(self._padding_rows[block], _PADDING_SLOT)
-            order = self._slot_position[top.long()].argsort(dim=1)
-            lists[block.start, None] = pad_keys(top.gather(1, order))
+            lists[block.start, None] = _ordered_slots(
+                slots[block], self._slot_position, self._padding_rows[block]
+            )
         if banks is None:
             return lists[block.start, None]
         prefix_start, window_start = banks

@@ -106,6 +106,7 @@ class DSATopKBackend(Enum):
         packed_extend_topk: bool = False,
         row_slice: Optional[slice] = None,
         return_raw_indices: bool = False,
+        sort_by_position: bool = False,
     ) -> torch.Tensor:
         if not envs.SGLANG_DSA_FUSE_TOPK.get() or force_unfused_topk:
             result = self.topk_func(logits, lengths, topk, row_starts=row_starts)
@@ -275,14 +276,24 @@ class DSATopKBackend(Enum):
                     if row_slice is not None
                     else attn_metadata.page_table_1
                 )
+                tie_break = _flashinfer_tie_break_value()
+                unordered = (
+                    sort_by_position
+                    and tie_break == 1
+                    and not return_raw_indices
+                    and row_starts is None
+                    and topk == 2048
+                    and logits.shape[0] <= 64
+                )
                 result = flashinfer.top_k_page_table_transform(
                     logits.contiguous(),
                     page_table_1.contiguous(),
                     lengths.contiguous(),
                     topk,
                     row_to_batch=row_to_batch,
-                    deterministic=envs.SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC.get(),
-                    tie_break=_flashinfer_tie_break_value(),
+                    deterministic=not unordered
+                    and envs.SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC.get(),
+                    tie_break=tie_break,
                     dsa_graph_safe=True,
                     row_starts=packed_score_starts,
                     page_table_row_starts=request_page_starts,

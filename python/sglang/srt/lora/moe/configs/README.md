@@ -9,9 +9,11 @@ including SM120, are unsupported.
 
 `SGLANG_LORA_MOE_CONFIG_DIR` supplies override files before packaged files.
 With `SGLANG_OPT_GLM_LOOP_BATCH_INVARIANT=1` on a GLM LoopLM model,
-shared-outer decode keeps the packaged prefill kernels and reduction order.
-On `sm100`, tuned MXFP8 CuTeDSL plans with pool rank up to 32 run each
-LoRA A projection alongside its base GEMM during decode. An explicit
+shared-outer decode keeps the prefill reduction order.
+On `sm100`, MXFP8 CuTeDSL plans with pool rank up to 32 use masked rows
+for decode. They build routes beside the gate/up GEMM, overlap the down LoRA
+shrink, rank reduction, and expand with the down base GEMM, and use
+16-row decode tiles up to 128 tokens. An explicit
 `<arch>.plans.json` in `SGLANG_LORA_MOE_CONFIG_DIR` takes precedence.
 Tables are process-cached; use a fresh server to evaluate an override.
 

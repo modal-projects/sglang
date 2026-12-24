@@ -30,8 +30,12 @@ from sglang.srt.lora.dense.plan import (
 from sglang.srt.lora.layers import FusedMoEWithLoRA
 from sglang.srt.lora.lora_manager import LoRAManager
 from sglang.srt.lora.moe import plan as moe_plan
+from sglang.srt.lora.moe.base_gemm_provider.cutedsl_blockscaled import (
+    CuteDslMxfp8MaskedProvider,
+)
 from sglang.srt.lora.moe.runner import MoeLoraRunner
 from sglang.srt.lora.utils import Phase
+from sglang.srt.lora.workspace import MoeStageGroup
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -172,6 +176,7 @@ def _resolve_glm_moe(
     shared: bool = True,
     batch_invariant: bool = False,
     quant_family: str = "mxfp8",
+    num_local_experts: int = 32,
 ) -> dict[Phase, moe_plan.SelectedPlan]:
     return moe_plan.resolve_plans(
         architecture="sm100",
@@ -179,14 +184,14 @@ def _resolve_glm_moe(
         physical_rank=rank,
         activation=ActivationFn.SILU,
         hidden_size=6144,
-        num_local_experts=32,
+        num_local_experts=num_local_experts,
         quant_family=quant_family,
         vendor="cutedsl",
         batch_invariant=batch_invariant,
     )
 
 
-@pytest.mark.parametrize("rank", (16, 32))
+@pytest.mark.parametrize("rank", (16, 17, 32))
 def test_moe_batch_invariant_shared_outer_keeps_prefill_math(rank: int) -> None:
     stock = _resolve_glm_moe(rank, shared=True, batch_invariant=False)
     invariant = _resolve_glm_moe(rank, shared=True, batch_invariant=True)
@@ -199,19 +204,51 @@ def test_moe_batch_invariant_shared_outer_keeps_prefill_math(rank: int) -> None:
     decode = replace(
         prefill,
         gate_up_overlap=moe_plan.GateUpOverlap.GATE_UP_A,
-        down_overlap=moe_plan.DownOverlap.DOWN_A,
+        down_overlap=moe_plan.DownOverlap.DOWN_A_B,
+        route_builder=moe_plan.RouteBuilderFamily.BESIDE_BASE,
+        force_beside_base=True,
     )
     assert prefill.gate_up_overlap is moe_plan.GateUpOverlap.NONE
     assert prefill.down_overlap is moe_plan.DownOverlap.NONE
     assert invariant[Phase.DECODE].plan == decode
     assert invariant[Phase.PREFILL].plan == prefill
+    assert not CuteDslMxfp8MaskedProvider.routes_beside_base
+    assert not stock[Phase.DECODE].plan.force_beside_base
     for phase in Phase:
-        assert invariant[phase].base_gemm_rows == stock[Phase.PREFILL].base_gemm_rows
-        assert invariant[phase].tiles.bounds == stock[Phase.PREFILL].tiles.bounds
-        for num_tokens in (*_DECODE_TOKENS, *_PREFILL_TOKENS):
-            assert invariant[phase].tiles.config_for(num_tokens) == stock[
-                Phase.PREFILL
-            ].tiles.config_for(num_tokens)
+        assert invariant[phase].base_gemm_rows == stock[phase].base_gemm_rows
+    assert invariant[Phase.PREFILL].tiles.bounds == stock[Phase.PREFILL].tiles.bounds
+    for num_tokens in (*_DECODE_TOKENS, *_PREFILL_TOKENS):
+        assert invariant[Phase.PREFILL].tiles.config_for(num_tokens) == stock[
+            Phase.PREFILL
+        ].tiles.config_for(num_tokens)
+
+    assert invariant[Phase.DECODE].tiles.bounds == (4, 16, 32, 128, 1 << 30)
+    expected_act_k = 16 if rank <= 16 else 32
+    for num_tokens, act_w, down_b_n, tail_h in (
+        (1, 32, 64, 128),
+        (4, 32, 64, 128),
+        (16, 64, 128, 256),
+        (17, 64, 128, 256),
+        (32, 64, 128, 256),
+        (64, 128, 128, 512),
+        (96, 128, 128, 512),
+        (128, 128, 128, 512),
+    ):
+        cfg = invariant[Phase.DECODE].tiles.config_for(num_tokens)
+        assert cfg.routing_block_size == 16
+        assert cfg.gate_up_a.get("SPLIT_K", 1) == 1
+        assert cfg.down_a.get("SPLIT_K", 1) == 1
+        assert cfg.down_gemm_first == (num_tokens > 16)
+        assert cfg.b_activation["BLOCK_SIZE_K"] == expected_act_k
+        assert cfg.b_activation["BLOCK_SIZE_W"] == act_w
+        assert cfg.b_activation["BLOCK_SIZE_W"] % 32 == 0
+        assert cfg.down_b["BLOCK_SIZE_N"] == down_b_n
+        assert cfg.shared_token_delta["reduce"]["BLOCK_SIZE_T"] == 1
+        assert cfg.shared_token_delta["tail"]["BLOCK_SIZE_H"] == tail_h
+    for num_tokens in (129, 512, 4096):
+        assert invariant[Phase.DECODE].tiles.config_for(num_tokens) == stock[
+            Phase.PREFILL
+        ].tiles.config_for(num_tokens)
 
     # Per-expert layouts stay on their stock plans even when batch_invariant=True.
     stock_pe = _resolve_glm_moe(rank, shared=False, batch_invariant=False)
@@ -221,10 +258,51 @@ def test_moe_batch_invariant_shared_outer_keeps_prefill_math(rank: int) -> None:
         assert inv_pe[phase].plan == stock_pe[phase].plan
 
 
-@pytest.mark.parametrize("rank,quant", [(64, "mxfp8"), (32, "mxfp4")])
-def test_moe_other_targets_keep_prefill_schedule(rank: int, quant: str) -> None:
-    invariant = _resolve_glm_moe(rank, batch_invariant=True, quant_family=quant)
+@pytest.mark.parametrize(
+    "rank,quant,experts", [(33, "mxfp8", 32), (32, "mxfp4", 32), (32, "mxfp8", 513)]
+)
+def test_moe_other_targets_keep_prefill_schedule(
+    rank: int, quant: str, experts: int
+) -> None:
+    invariant = _resolve_glm_moe(
+        rank, batch_invariant=True, quant_family=quant, num_local_experts=experts
+    )
+    assert (
+        invariant[Phase.DECODE].base_gemm_rows
+        == invariant[Phase.PREFILL].base_gemm_rows
+    )
     assert invariant[Phase.DECODE].plan == invariant[Phase.PREFILL].plan
+    assert invariant[Phase.DECODE].tiles.bounds == invariant[Phase.PREFILL].tiles.bounds
+
+
+def test_shared_token_delta_lifetime_tracks_down_overlap() -> None:
+    stock = _resolve_glm_moe(32, shared=True, batch_invariant=False)
+    with pytest.raises(ValueError, match="down_a_b overlap requires"):
+        replace(stock[Phase.DECODE].plan, down_overlap=moe_plan.DownOverlap.DOWN_A_B)
+
+    invariant = _resolve_glm_moe(32, shared=True, batch_invariant=True)
+    provider = _StubProvider(_StubQuantInfo())
+    runner = MoeLoraRunner(
+        providers={"route_major": provider, "expert_major": provider},
+        top_k=8,
+        routed_scaling_factor=2.5,
+        activation=ActivationFn.SILU,
+    )
+    for phase, group in (
+        (Phase.DECODE, MoeStageGroup.DOWN),
+        (Phase.PREFILL, MoeStageGroup.TAIL),
+    ):
+        specs = runner._stage_specs(
+            provider,
+            invariant[phase],
+            16,
+            max_loras=6,
+            gate_up_bridge=64,
+            down_bridge=32,
+        )
+        groups = {spec.name: spec.group for spec in specs}
+        assert groups["finalize:shared_token_rank"] is group
+        assert groups["finalize:shared_token_delta"] is group
 
 
 def test_moe_override_dir_takes_precedence_over_batch_invariant(
@@ -235,13 +313,15 @@ def test_moe_override_dir_takes_precedence_over_batch_invariant(
     monkeypatch.setenv("SGLANG_LORA_MOE_CONFIG_DIR", str(tmp_path))
     moe_plan._load_plans.cache_clear()
     fallback = _resolve_glm_moe(32, shared=True, batch_invariant=True)
-    assert fallback[Phase.DECODE].base_gemm_rows == "route_major"
+    assert fallback[Phase.DECODE].name == "prefill.shared"
+    assert fallback[Phase.DECODE].base_gemm_rows == "expert_major"
 
     # An explicit sm100.plans.json in SGLANG_LORA_MOE_CONFIG_DIR beats invariant mode.
     packaged = (Path(moe_plan._CONFIG_DIR) / "sm100.plans.json").read_text()
     (tmp_path / "sm100.plans.json").write_text(packaged)
     moe_plan._load_plans.cache_clear()
     overridden = _resolve_glm_moe(32, shared=True, batch_invariant=True)
+    assert not overridden[Phase.DECODE].plan.force_beside_base
     assert overridden[Phase.DECODE].name == "decode.shared"
     assert overridden[Phase.DECODE].base_gemm_rows == "expert_major"
 
@@ -422,7 +502,9 @@ def test_lora_manager_scopes_batch_invariant_plans_to_glm_loop(
         for layer in attention_only, moe_layer:
             runner = layer._moe_lora_runner
             assert set(runner.providers) == (
-                {"route_major"} if expected else {"route_major", "expert_major"}
+                {"route_major"}
+                if expected and layer is attention_only
+                else {"route_major", "expert_major"}
             )
             for prefill in (True, False):
                 assert (
@@ -434,7 +516,7 @@ def test_lora_manager_scopes_batch_invariant_plans_to_glm_loop(
                 assert torch.equal(output.hidden_states, request.hidden_states)
 
     moe_plans = moe_layer._moe_lora_runner.plans
-    assert (moe_plans[Phase.DECODE].base_gemm_rows == "route_major") is expected
+    assert moe_plans[Phase.DECODE].base_gemm_rows == "expert_major"
     resolved = _resolve_glm_moe(32, batch_invariant=expected)
     for phase in Phase:
         assert moe_plans[phase].plan == resolved[phase].plan

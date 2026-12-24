@@ -397,6 +397,13 @@ class MoeLoraRunner:
         topk_output = dispatch_output.topk_output
         assert TopKOutputChecker.format_is_standard(topk_output)
 
+        if (
+            selected.plan.finalize.family is not FinalizeFamily.MATERIALIZED
+            and topk_output.topk_weights.dtype != torch.float32
+        ):
+            raise TypeError(
+                "topk_weights must stay FP32 until the finalize applies them"
+            )
         num_tokens = hidden_states.shape[0]
         if (
             batch.token_lora_mapping.ndim != 1
@@ -479,6 +486,7 @@ class MoeLoraRunner:
             base_gemm_state,
             act_out,
             act_pairs,
+            topk_output.topk_weights,
             batch,
         )
         return self._run_finalize(
@@ -724,12 +732,13 @@ class MoeLoraRunner:
                 (pairs, hidden),
             )
         if plan.finalize.family is FinalizeFamily.SHARED_TOKEN_DELTA:
-            add(
-                MoeStageGroup.TAIL,
-                "finalize:shared_token_rank",
-                (num_tokens, down_bridge),
+            finalize_group = (
+                MoeStageGroup.DOWN
+                if plan.down_overlap is DownOverlap.DOWN_A_B
+                else MoeStageGroup.TAIL
             )
-            add(MoeStageGroup.TAIL, "finalize:shared_token_delta", (num_tokens, hidden))
+            add(finalize_group, "finalize:shared_token_rank", (num_tokens, down_bridge))
+            add(finalize_group, "finalize:shared_token_delta", (num_tokens, hidden))
         return specs
 
     def _run_a(
@@ -886,7 +895,7 @@ class MoeLoraRunner:
         if (
             plan.route_builder is RouteBuilderFamily.BESIDE_BASE
             and plan.gate_up_overlap is not GateUpOverlap.NONE
-            and provider.routes_beside_base
+            and (plan.force_beside_base or provider.routes_beside_base)
         ):
             a_routes, other_routes = _beside_base_routes(plan)
         else:
@@ -1052,6 +1061,7 @@ class MoeLoraRunner:
         base_gemm_state,
         act_out: torch.Tensor,
         act_pairs: torch.Tensor | None,
+        topk_weights: torch.Tensor,
         batch: MoeLoraBatch,
     ) -> tuple[
         torch.Tensor,
@@ -1149,14 +1159,25 @@ class MoeLoraRunner:
 
             def down_a_b() -> None:
                 down_a()
-                down_b()
+                if plan.down_b is not None:
+                    down_b()
+                else:
+                    state.delta = provider.shared_token_delta(
+                        bridge=state.rank,
+                        b_down=batch.down_lora_b.flatten(0, 1),
+                        routing=routes.raw(plan.finalize.is_shared_outer),
+                        topk_weights=topk_weights,
+                        launch_config=launch_config,
+                        workspace=self.workspace,
+                        token_route=routes.shared_token,
+                    )
 
             down_out = self.workspace.run_parallel(
                 name=plan.down_overlap.value,
                 device=act_out.device,
                 compute=base,
                 side=down_a_b,
-                compute_first=provider.down_gemm_first,
+                compute_first=provider.down_gemm_first or launch_config.down_gemm_first,
             )
 
         return down_out, state.rank, state.delta
@@ -1244,5 +1265,6 @@ class MoeLoraRunner:
             launch_config=launch_config,
             workspace=self.workspace,
             token_route=routes.shared_token,
+            token_delta=down_delta,
         )
         return output

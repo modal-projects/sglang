@@ -18,6 +18,7 @@ from sglang.srt.utils.device import (
     get_device_core_count,
     get_dispatch_device_backend,
     is_blackwell_supported,
+    is_sm100_supported,
 )
 
 from .flashinfer_support import flashinfer_bi_supported
@@ -282,6 +283,7 @@ _SMALL_LOGITS_CONFIG = {
     "num_stages": 8,
     "num_warps": 2,
 }
+_SM100_LOGITS_CONFIG = {**_SMALL_LOGITS_CONFIG, "BLOCK_SIZE_K": 1024, "num_stages": 3}
 
 
 def _invariant_logits_config(rows: int, columns: int) -> dict[str, int] | None:
@@ -293,7 +295,7 @@ def _invariant_logits_config(rows: int, columns: int) -> dict[str, int] | None:
         columns, _SMALL_LOGITS_CONFIG["BLOCK_SIZE_N"]
     )
     if is_blackwell_supported() and tiles <= get_device_core_count():
-        return _SMALL_LOGITS_CONFIG
+        return _SM100_LOGITS_CONFIG if is_sm100_supported() else _SMALL_LOGITS_CONFIG
     return None
 
 

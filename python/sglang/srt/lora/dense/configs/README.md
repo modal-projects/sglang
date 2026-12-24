@@ -15,7 +15,8 @@ windowed Inkling sink-down site cannot use an all-slots shrink.
 With `SGLANG_OPT_GLM_LOOP_BATCH_INVARIANT=1` on a GLM LoopLM model, `linear`
 layers use grouped A/B (`overlap="a"`, `SPLIT_K=1`) unless an override file
 exists for that architecture. On `sm100`, decode uses 16-row blocks for up to
-32 tokens and pool ranks up to 32. Other batches use 64-row blocks.
+128 tokens and pool ranks up to 32, with longer A tiles for inputs of at least
+1024 columns. Other batches use 64-row blocks.
 Missing files or unmatched queries use the defaults in `../plan.py`. Tables
 are cached within the process; use a fresh server to evaluate a changed file.
 Malformed tables fail loading, including invalid rows that the current model

@@ -1,5 +1,7 @@
 import unittest
+from dataclasses import replace
 from itertools import product
+from types import SimpleNamespace
 from typing import List, Optional, Tuple
 from unittest.mock import MagicMock, patch
 
@@ -13,6 +15,7 @@ _parallel_override = get_parallel().override(attn_tp_size=1)
 _parallel_override.__enter__()
 
 from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.layers.attention.dsa import loop_cudnn
 from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer, rotate_activation
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import (
     BaseIndexerMetadata,
@@ -1910,6 +1913,64 @@ class TestDSAIndexer(CustomTestCase):
             self.assertTrue(torch.equal(g_out, ref_g))
         finally:
             reset_mqa_logits_scratch_pools()
+
+    def test_glm_loop_selection_in_position_order(self):
+        rows = 16
+        rng = torch.Generator(device="cuda").manual_seed(54)
+        # FlashInfer uses different selectors on opposite sides of 16K.
+        for width in (8192, 32768):
+            with self.subTest(width=width):
+                table = torch.randperm(
+                    rows * width, generator=rng, device="cuda", dtype=torch.int32
+                ).view(rows, width)
+                positions = torch.empty(
+                    rows * width + 1, device="cuda", dtype=torch.int32
+                )
+                positions[table.long()] = torch.arange(
+                    width, device="cuda", dtype=torch.int32
+                )
+                positions[-1] = torch.iinfo(torch.int32).max
+                lengths = torch.full(
+                    (rows,), width - 37, device="cuda", dtype=torch.int32
+                )
+                lengths[0], lengths[1], lengths[-1] = 63, 2047, 1
+                padding = torch.zeros((rows, 1), device="cuda", dtype=torch.bool)
+                padding[-1] = True
+                scores = torch.randn(
+                    (rows, width), generator=rng, device="cuda"
+                ).round_()
+                scores[2].zero_()
+                scores[2, ::2] = -0.0
+                params = SimpleNamespace(
+                    page_table_1=table,
+                    real_page_table=None,
+                    token_to_batch_idx=None,
+                    cu_seqlens_q=torch.arange(
+                        rows + 1, device="cuda", dtype=torch.int32
+                    ),
+                    topk_indices_offset=None,
+                    dsa_seqlens_expanded=lengths,
+                )
+                meta = DSAIndexerMetadata(
+                    attn_metadata=params,
+                    topk_transform_method=TopkTransformMethod.PAGED,
+                    topk_backend=DSATopKBackend.FLASHINFER,
+                )
+                with (
+                    envs.SGLANG_DSA_FUSE_TOPK.override(True),
+                    envs.SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC.override(True),
+                    envs.SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK.override("small"),
+                ):
+                    reference = meta.topk_transform(scores, 2048).masked_fill(
+                        padding, -1
+                    )
+                    meta = replace(meta, sort_by_position=True)
+                    selected = meta.topk_transform(scores, 2048)
+                order = positions[reference.long()].argsort(dim=1)
+                expected = reference.gather(1, order)
+                actual = loop_cudnn._ordered_slots(selected, positions, padding)
+                self.assertTrue(torch.equal(actual, expected))
+                self.assertTrue(torch.all(actual[-1] == -1))
 
 
 if __name__ == "__main__":

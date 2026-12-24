@@ -6777,6 +6777,8 @@ class DeepseekSparseAttnBackend(
             paged_mqa_ctx_lens_2d=self.forward_metadata.paged_mqa_ctx_lens_2d,
             force_unfused_topk=force_unfused,
             packed_extend_topk=self.dsa_packed_extend_topk,
+            sort_by_position=self.loop_cudnn is not None
+            and forward_batch.forward_mode.is_decode(),
             dcp_size=1 if self.dsa_shards_index_k else self.attn_dcp_size,
         )
 

@@ -349,7 +349,9 @@ def _mxfp8_outputs(residual):
     )
 
 
-def _residual_norm_mxfp8_fake(world_size, partial, residual, norm_weight, eps):
+def _residual_norm_mxfp8_fake(
+    world_size, partial, residual, norm_weight, eps, ordered=False
+):
     return _mxfp8_outputs(residual)
 
 
@@ -376,6 +378,7 @@ def all_reduce_residual_norm_mxfp8(
     residual: torch.Tensor,
     norm_weight: torch.Tensor,
     eps: float,
+    ordered: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     num_tokens, hidden_size = partial.shape
     return _flat(
@@ -389,6 +392,7 @@ def all_reduce_residual_norm_mxfp8(
             two_shot=_two_shot(world_size, num_tokens),
             residual_out=torch.empty_like(residual),
             mxfp8_quant=True,
+            ordered=ordered,
         )
     )
 

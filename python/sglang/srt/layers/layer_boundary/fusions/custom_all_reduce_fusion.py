@@ -215,19 +215,23 @@ class CustomAllReduceFusion:
         multinode_max_rows: Optional[int] = None,
         max_finalize_rows: Optional[int] = None,
         attn_input_fp8_min_rows: Optional[int] = None,
+        ordered_mxfp8: bool = False,
     ) -> None:
         """``max_rows`` / ``max_finalize_rows``: row caps for the plain and the
         finalize kernels, past which the default fusion takes the boundary.
         ``multinode_max_rows``: overrides ``max_rows`` when the TP push plane
         spans multiple nodes. ``attn_input_fp8_min_rows``: above this many rows
         the attention-input kernels also write the 1x128 FP8 quant (see
-        take_attn_input_fp8)."""
+        take_attn_input_fp8). ``ordered_mxfp8``: the plain MXFP8 kernels return the
+        bits of the ordered all-reduce and the unfused norm, so GLM LoopLM batch
+        invariance keeps them."""
         self.hidden_size = int(hidden_size)
         self.defers_finalize = defers_finalize
         self.max_rows = max_rows
         self.multinode_max_rows = multinode_max_rows
         self.max_finalize_rows = max_finalize_rows
         self.attn_input_fp8_min_rows = attn_input_fp8_min_rows
+        self.ordered_mxfp8 = ordered_mxfp8
         self.attn_input_mxfp8: bool = False
         self.ffn_input_mxfp8: bool = False
         self.final_norm_eps: Optional[float] = None
@@ -329,7 +333,18 @@ class CustomAllReduceFusion:
         )
 
     def can_defer_all_reduce(self, plan, forward_batch: ForwardBatch) -> bool:
-        return False
+        return (
+            self.ordered_mxfp8
+            and self.attn_input_mxfp8
+            and forward_batch.forward_mode.is_decode()
+            and self._eligible(
+                plan,
+                forward_batch,
+                forward_batch.input_ids.shape[0],
+                self._plain_max_rows(),
+                ordered=True,
+            )
+        )
 
     def can_defer_finalize(self, plan, forward_batch: ForwardBatch) -> bool:
         m = forward_batch.input_ids.shape[0]
@@ -400,7 +415,13 @@ class CustomAllReduceFusion:
             or residual.dtype != torch.bfloat16
             or owed.partial.dtype != torch.bfloat16
             or owed.group.ranks != get_parallel().tp_group.ranks
-            or not self._eligible(plan, forward_batch, m, self._plain_max_rows())
+            or not self._eligible(
+                plan,
+                forward_batch,
+                m,
+                self._plain_max_rows(),
+                ordered=self.ordered_mxfp8 and self.attn_input_mxfp8,
+            )
         ):
             return None
         if post_residual_addition is not None:
@@ -413,6 +434,7 @@ class CustomAllReduceFusion:
                     residual=residual,
                     norm_weight=gamma,
                     eps=plan.norm.variance_epsilon,
+                    ordered=self.ordered_mxfp8,
                 )
             )
         op = (
@@ -462,7 +484,11 @@ class CustomAllReduceFusion:
             or residual.dtype != torch.bfloat16
             or hidden_states.dtype != torch.bfloat16
             or not self._eligible(
-                plan, forward_batch, int(hidden_states.shape[0]), self._plain_max_rows()
+                plan,
+                forward_batch,
+                int(hidden_states.shape[0]),
+                self._plain_max_rows(),
+                ordered=self.ordered_mxfp8 and self.ffn_input_mxfp8,
             )
         ):
             if pushed:
@@ -501,6 +527,7 @@ class CustomAllReduceFusion:
                     residual=residual,
                     norm_weight=gamma,
                     eps=plan.norm.variance_epsilon,
+                    ordered=self.ordered_mxfp8,
                 )
             )
         return ar_fusion.all_reduce_residual_norm(
@@ -533,7 +560,13 @@ class CustomAllReduceFusion:
         )
 
     def _eligible(
-        self, plan, forward_batch: ForwardBatch, m: int, cap: Optional[int] = None
+        self,
+        plan,
+        forward_batch: ForwardBatch,
+        m: int,
+        cap: Optional[int] = None,
+        *,
+        ordered: bool = False,
     ) -> bool:
         from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
@@ -548,9 +581,10 @@ class CustomAllReduceFusion:
             and _bf16_norm_gamma(plan.norm) is not None
             and not forward_batch.can_run_tbo
             and not is_in_breakable_cuda_graph()
-            # The norm's reduction order changes with the launch geometry.
+            # The norm's reduction order changes with the launch geometry, except
+            # in the ordered kernel.
             and not is_batch_invariant_mode_enabled()
-            and not envs.SGLANG_OPT_GLM_LOOP_BATCH_INVARIANT.get()
+            and (ordered or not envs.SGLANG_OPT_GLM_LOOP_BATCH_INVARIANT.get())
             and not get_attn_tp_context().input_scattered
             and not get_exec().comm.enable_quant_communications
             and TokenAxis.ATTN_TP not in plan.fused_input_rows(forward_batch).sharded

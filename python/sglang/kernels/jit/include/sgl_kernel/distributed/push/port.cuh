@@ -14,19 +14,19 @@
 
 namespace sglang::device::distributed::push {
 
-/// Pushes this rank's vector `vid` into the slot at byte `offset` of the workspaces `dst[0, kNumDst)`, its +0 words
-/// remapped to -0 so that no word looks empty.
-template <typename T, uint32_t kNumDst>
+/// Pushes this rank's vector `vid` into the slot at byte `offset` of the workspaces `dst[0, kNumDst)`, encoded by
+/// `LamportT` so that no word looks empty (by default its +0 words are remapped to -0).
+template <typename T, uint32_t kNumDst, typename LamportT = VecLamport<T>>
 struct PushPort {
  public:
   using Vec = VecStorage<T>;
-  using Lamport = VecLamport<T>;
+  using Lamport = LamportT;
 
   SGL_DEVICE PushPort(uint8_t* const* dst, uint32_t offset) : m_dst(dst), m_offset(offset) {}
 
   SGL_DEVICE void store(uint32_t vid, const Vec& vec) const {
     auto v = vec;
-    Lamport::clear_pos_zero(v.data());
+    Lamport::encode(v.data());
 #pragma unroll
     for (uint32_t i = 0; i < kNumDst; ++i) {
       this->put(i, vid, v);
@@ -35,13 +35,13 @@ struct PushPort {
 
   SGL_DEVICE void store(uint32_t dst, uint32_t vid, const Vec& vec) const {
     auto v = vec;
-    Lamport::clear_pos_zero(v.data());
+    Lamport::encode(v.data());
     this->put(dst, vid, v);
   }
 
   SGL_DEVICE void store_except(uint32_t skip, uint32_t vid, const Vec& vec) const {
     auto v = vec;
-    Lamport::clear_pos_zero(v.data());
+    Lamport::encode(v.data());
 #pragma unroll
     for (uint32_t i = 0; i < kNumDst; ++i) {
       if (i != skip) this->put(i, vid, v);
@@ -58,18 +58,18 @@ struct PushPort {
 };
 
 /// Pushes this rank's vector `vid` into the slot at byte `offset` of every rank's workspace with one multicast store
-/// to the workspaces' multicast VA `mc`, its +0 words remapped to -0 as `PushPort`'s.
-template <typename T>
+/// to the workspaces' multicast VA `mc`, encoded as `PushPort`'s.
+template <typename T, typename LamportT = VecLamport<T>>
 struct MulticastPushPort {
  public:
   using Vec = VecStorage<T>;
-  using Lamport = VecLamport<T>;
+  using Lamport = LamportT;
 
   SGL_DEVICE MulticastPushPort(uint8_t* mc, uint32_t offset) : m_dst(mc + offset) {}
 
   SGL_DEVICE void store(uint32_t vid, const Vec& vec) const {
     auto v = vec;
-    Lamport::clear_pos_zero(v.data());
+    Lamport::encode(v.data());
     ptx::st_multimem_16B(v, m_dst, vid);
   }
 
@@ -78,11 +78,11 @@ struct MulticastPushPort {
 };
 
 /// This rank's `kWorldSize` slots of one round: rank `src`'s vector `vid` lands in slot `src` at `round + src * slot`.
-template <typename T, uint32_t kWorldSize>
+template <typename T, uint32_t kWorldSize, typename LamportT = VecLamport<T>>
 struct PollPort {
  public:
   using Vec = VecStorage<T>;
-  using Lamport = VecLamport<T>;
+  using Lamport = LamportT;
 
   SGL_DEVICE PollPort(uint8_t* round, uint32_t slot_bytes) : m_round(round), m_slot_bytes(slot_bytes) {}
 
@@ -99,6 +99,7 @@ struct PollPort {
         pending |= Lamport::has_pos_zero(vec[i].data());
       }
     } while (pending);
+    decode(vec);
     return reduce_rank_order(vec);
   }
 
@@ -118,11 +119,12 @@ struct PollPort {
         }
       }
     } while (pending);
+    decode(vec);
     return reduce_rank_order(vec);
   }
 
   /// Spins until vector `vid` of rank `src` has arrived in its slot (2-shot: the owner's reduced vector).
-  SGL_DEVICE Vec wait(uint32_t src, uint32_t vid) const {
+  SGL_DEVICE Vec wait_encoded(uint32_t src, uint32_t vid) const {
     Vec vec;
     do {
       ptx::ld_relaxed_16B(vec, m_round + src * m_slot_bytes, vid);
@@ -158,6 +160,13 @@ struct PollPort {
   }
 
  private:
+  SGL_DEVICE static void decode(Vec (&vec)[kWorldSize]) {
+#pragma unroll
+    for (uint32_t i = 0; i < kWorldSize; ++i) {
+      Lamport::decode(vec[i].data());
+    }
+  }
+
   SGL_DEVICE static Vec reduce_rank_order(const Vec (&vec)[kWorldSize]) {
     Vec out;
 #pragma unroll

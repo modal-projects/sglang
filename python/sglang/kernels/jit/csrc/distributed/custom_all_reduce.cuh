@@ -146,14 +146,20 @@ struct MultiCastImpl {
   V* m_multicast_ptr;
 };
 
+template <typename T, bool kSignedZero>
+using PushLamport = std::conditional_t<
+    kSignedZero,
+    device::distributed::SignedZeroLamportTrait<16 / sizeof(T)>,
+    device::distributed::LamportTrait<T, 16 / sizeof(T), /*kAtom=*/4>>;
+
 #define ALL_REDUCE_KERNEL __global__ __launch_bounds__(1024, 1)
 
-template <typename T, uint32_t kWorldSize, bool kUsePDL>
+template <typename T, uint32_t kWorldSize, bool kUsePDL, bool kSignedZero>
 ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllReducePushParams<kWorldSize> params) {
   using namespace device;
   constexpr uint32_t kVecSize = 16 / (sizeof(T) * 2);
   using vec_t = AlignedVector<packed_t<T>, kVecSize>;
-  using Lamport = distributed::LamportTrait<T, kVecSize * 2, /*kAtom=*/4>;
+  using Lamport = PushLamport<T, kSignedZero>;
   const auto r = params.rank;
   const auto num_vecs = params.num_vecs;
   const auto num_threads = blockDim.x * gridDim.x;
@@ -180,7 +186,7 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllR
   for (auto vid = global_tid; vid < num_vecs; vid += num_threads) {
     vec_t vec;
     vec.load(params.input, vid);
-    Lamport::clear_pos_zero(vec.data());
+    Lamport::encode(vec.data());
 #pragma unroll
     for (uint32_t i = 0; i < kWorldSize; ++i) {
       ptx::st_relaxed_16B(vec, push_ptrs[i], vid);
@@ -210,6 +216,10 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllR
       }
       if (!has_zero) break;
     } while (true);
+#pragma unroll
+    for (uint32_t i = 0; i < kWorldSize; ++i) {
+      Lamport::decode(vec[i].data());
+    }
     const auto out_vec = reduce_vec(vec);
     out_vec.store(params.output, vid);
 #pragma unroll
@@ -227,13 +237,13 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllR
 /// `chunk_vecs` halves: [0, chunk) takes src's partial of chunk dst, and
 /// [chunk, 2 * chunk) takes src's reduced chunk src. The (r, r) slot is unused:
 /// the owner reads its own partial straight from the input.
-template <typename T, uint32_t kWorldSize, bool kUsePDL>
+template <typename T, uint32_t kWorldSize, bool kUsePDL, bool kSignedZero>
 ALL_REDUCE_KERNEL void all_reduce_2shot_push_kernel(const __grid_constant__ AllReducePushParams<kWorldSize> params) {
   using namespace device;
   constexpr uint32_t kVecSize = 16 / (sizeof(T) * 2);
   constexpr uint32_t kFan = kWorldSize - 1;
   using vec_t = AlignedVector<packed_t<T>, kVecSize>;
-  using Lamport = distributed::LamportTrait<T, kVecSize * 2, /*kAtom=*/4>;
+  using Lamport = PushLamport<T, kSignedZero>;
   const auto r = params.rank;
   const auto num_vecs = params.num_vecs;
   const auto chunk_vecs = div_ceil(num_vecs, kWorldSize);
@@ -263,7 +273,7 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_push_kernel(const __grid_constant__ AllR
     for (auto j = group_tid; j < peer_len; j += group_stride) {
       vec_t vec;
       vec.load(params.input, peer * chunk_vecs + j);
-      Lamport::clear_pos_zero(vec.data());
+      Lamport::encode(vec.data());
       ptx::st_relaxed_16B(vec, push_ptr, j);
     }
   }
@@ -298,15 +308,20 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_push_kernel(const __grid_constant__ AllR
     } while (true);
 #pragma unroll
     for (uint32_t i = 0; i < kWorldSize; ++i) {
-      if (i == r) vec[i] = local_vec;
+      if (i == r) {
+        vec[i] = local_vec;
+      } else {
+        Lamport::decode(vec[i].data());
+      }
     }
     auto out_vec = reduce_vec(vec);
     // remap before the local store too, so every rank holds identical bits
-    Lamport::clear_pos_zero(out_vec.data());
+    Lamport::encode(out_vec.data());
 #pragma unroll
     for (uint32_t i = 0; i < kWorldSize; ++i) {
       if (i != r) ptx::st_relaxed_16B(out_vec, epoch.slot_ptr(/*dst=*/i, /*src=*/r), chunk_vecs + j);
     }
+    Lamport::decode(out_vec.data());
     out_vec.store(params.output, vid);
 #pragma unroll
     for (uint32_t i = 0; i < kWorldSize; ++i) {
@@ -322,6 +337,7 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_push_kernel(const __grid_constant__ AllR
       do {
         ptx::ld_relaxed_16B(vec, poll_ptr, chunk_vecs + j);
       } while (Lamport::has_pos_zero(vec.data()));
+      Lamport::decode(vec.data());
       vec.store(params.output, peer * chunk_vecs + j);
       ptx::st_global_16B(pos_zero_vec, poll_ptr, chunk_vecs + j);
     }
@@ -430,8 +446,10 @@ inline bool is_gfx1250() {
 }
 #endif
 
-template <typename T, uint32_t kWorldSize, bool kUsePDL>
+template <typename T, uint32_t kWorldSize, bool kUsePDL, bool kSignedZero = false>
 struct AllReduceKernel {
+  static_assert(!kSignedZero || std::is_same_v<T, bf16_t>);
+
  private:
   using Tensor = tvm::ffi::Tensor;
   using TensorView = tvm::ffi::TensorView;
@@ -473,14 +491,14 @@ struct AllReduceKernel {
           .rank = push.rank,
           .ws = push.get_workspace<kWorldSize>(two_shot ? int64_t{2} * chunk_vecs * 16 : nbytes),
       };
-      const auto kernel = two_shot ? all_reduce_2shot_push_kernel<T, kWorldSize, kUsePDL>
-                                   : all_reduce_1shot_push_kernel<T, kWorldSize, kUsePDL>;
+      const auto kernel = two_shot ? all_reduce_2shot_push_kernel<T, kWorldSize, kUsePDL, kSignedZero>
+                                   : all_reduce_1shot_push_kernel<T, kWorldSize, kUsePDL, kSignedZero>;
       auto block_size = choose_block_size(num_vecs);
 #ifdef USE_ROCM
       // MI350X: from 128 KB a full block per CU beats the narrower pick for
       // 1shot_push (TP4/6 -4..-8%, TP8 up to -22%); 2shot_push does not gain
       if (!two_shot && num_vecs >= 8192) block_size = 1024u;
-      if constexpr (kWorldSize <= 16) {
+      if constexpr (kWorldSize <= 16 && !kSignedZero) {
         // the unrolled kernel gives every peer a warp; smaller grids take the per-vector kernel
         const bool enough_warps = push.default_blocks * (kTwoShotPushThreads / device::kWarpThreads) >= kWorldSize - 1;
         if (two_shot && is_gfx1250() && enough_warps && nbytes >= kTwoShotPushUnrolledMinBytes<kWorldSize>) {

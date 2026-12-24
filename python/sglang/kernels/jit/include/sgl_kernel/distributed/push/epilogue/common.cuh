@@ -12,6 +12,18 @@
 
 namespace sglang::device::distributed::push {
 
+/// The empty-slot marker the partials travel with: `EpilogueT::Lamport` where an epilogue names one, else the -0 remap.
+template <typename EpilogueT>
+struct EpilogueLamport {
+  using type = VecLamport<bf16_t>;
+};
+
+template <typename EpilogueT>
+  requires requires { typename EpilogueT::Lamport; }
+struct EpilogueLamport<EpilogueT> {
+  using type = typename EpilogueT::Lamport;
+};
+
 /// The shared memory of an epilogue that reduces nothing over the row: nothing to set up.
 struct NoSmem {
   SGL_DEVICE void init() {}
@@ -23,6 +35,7 @@ struct NoSmem {
  *   - `Params`: its tensors, a member of the kernel's `__grid_constant__` parameters (held by reference);
  *   - `Smem<kClusterSize, kNumWarps>`: its `__shared__` state for a row held by a cluster of `kClusterSize` CTAs of
  *     `kNumWarps` warps, `NoSmem` or a `ClusterRowSum`; the kernel calls its `init()` at kernel start (every thread);
+ *     an optional `column()` replaces the default `col` of the calling thread;
  *   - `T{params, row, col, vid}` (`vid = row * kRowVecs + col`, as the prologue's): issues all work that does not
  *     depend on the sum: the input loads (residual, weights, mixes) and any output that no row writes (e.g.
  *     padding); the kernel constructs it after the push, so this overlaps the exchange;

@@ -129,6 +129,9 @@ def test_glm5_uses_push_ar_fusion_default_gates(
         ),
     ):
         assert glm5_next._uses_push_ar_fusion() is expected
+        assert glm5_next._uses_push_ar_fusion(ordered=True) is (
+            expected or disable_fi_ar
+        )
 
 
 if __name__ == "__main__":

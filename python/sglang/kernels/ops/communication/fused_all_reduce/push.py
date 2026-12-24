@@ -100,14 +100,19 @@ def all_reduce_residual_norm(
     residual_out: Optional[torch.Tensor] = None,
     fp8_quant: bool = False,
     mxfp8_quant: bool = False,
+    ordered: bool = False,
 ) -> tuple:
     """``residual_out = bf16(allreduce(partial) + residual)``, ``out = rmsnorm(residual_out)``.
 
     :returns: ``(out, residual_out)``; ``residual_out`` defaults to ``residual`` (updated in place). With
               ``fp8_quant``, ``(out, residual_out, (quantized, scales))``: ``out``'s 1x128 FP8 quant in DeepGEMM's
               packed UE8M0 activation layout (:func:`fp8_g128_outputs`).
+
+    ``ordered`` (hidden 6144 on 6 CTAs with ``mxfp8_quant``) returns the bits of the signed-zero all-reduce followed
+    by ``fused_add_rmsnorm_mxfp8_g32`` on its 192-thread schedule.
     """
     assert not (fp8_quant and mxfp8_quant)
+    assert mxfp8_quant or not ordered
     num_tokens, hidden_size = partial.shape
     out = torch.empty_like(partial)
     residual_out = residual if residual_out is None else residual_out
@@ -121,6 +126,8 @@ def all_reduce_residual_norm(
     if num_tokens == 0:
         return result
     extra = (fp8_quant, True) if mxfp8_quant else (fp8_quant,)
+    if ordered:
+        extra += (True,)
     _module(
         "residual_rms_norm",
         "all_reduce_residual_norm",

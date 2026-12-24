@@ -16,40 +16,71 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
-@pytest.mark.parametrize("offset,rows", [(0, 0), (0, 1), (8, 5), (1, 7)])
-def test_ordered_pull_keeps_tail_and_rank_local_input(
-    monkeypatch: pytest.MonkeyPatch, offset: int, rows: int
+_PUSH1, _PUSH2 = ar.AllReduceAlgo.ONE_SHOT_PUSH, ar.AllReduceAlgo.TWO_SHOT_PUSH
+_PULL1, _PULL2 = ar.AllReduceAlgo.ONE_SHOT_PULL, ar.AllReduceAlgo.TWO_SHOT_PULL
+
+
+@pytest.mark.parametrize(
+    "is_hip,offset,rows,algos",
+    [
+        (False, 0, 0, []),
+        (False, 0, 1, [_PUSH1]),
+        (False, 1, 2, [_PUSH2]),
+        (False, 0, 3, [_PULL1]),
+        (False, 8, 4, [_PULL2]),
+        (False, 1, 9, [_PULL2] * 3),
+        (True, 0, 1, [_PULL1]),
+    ],
+)
+def test_ordered_all_reduce_keeps_tail_and_rank_local_input(
+    monkeypatch: pytest.MonkeyPatch,
+    is_hip: bool,
+    offset: int,
+    rows: int,
+    algos: list[ar.AllReduceAlgo],
 ) -> None:
     comm = SimpleNamespace(
         disabled=False,
         _has_pull=True,
-        _max_pull_size=32,
+        _max_pull_size=64,
         obj=object(),
-        config=SimpleNamespace(eager=SimpleNamespace(one_shot_pull_threshold=16)),
+        config=SimpleNamespace(
+            eager=SimpleNamespace(
+                one_shot_push_threshold=16,
+                two_shot_push_threshold=32,
+                one_shot_pull_threshold=48,
+            )
+        ),
     )
+    calls = []
 
-    def pull(
+    def reduce(
         obj: object,
         x: torch.Tensor,
         algo: ar.AllReduceAlgo,
         *,
         use_multicast: bool = False,
         graph_params: torch.Tensor | None = None,
+        signed_zero: bool = False,
     ) -> torch.Tensor:
-        assert not algo.is_push() and not use_multicast and graph_params is None
+        assert not use_multicast and graph_params is None
+        assert signed_zero is not is_hip
         assert x.is_contiguous() and x.data_ptr() % 32 == 0
         assert 0 < x.nbytes <= comm._max_pull_size
+        calls.append(algo)
         return x + 1
 
-    monkeypatch.setattr(ar, "custom_all_reduce", pull)
+    monkeypatch.setattr(ar, "_is_hip", is_hip)
+    monkeypatch.setattr(ar, "custom_all_reduce", reduce)
     x = torch.arange(rows * 8 + offset, dtype=torch.bfloat16)[offset:].view(rows, 8)
     original = x.clone()
     result = ar.CustomAllReduceV2.ordered_bf16_all_reduce(comm, x)
     assert torch.equal(result, original + 1)
     assert torch.equal(x, original)
+    assert calls == algos
 
 
-def test_ordered_pull_fails_closed() -> None:
+def test_ordered_all_reduce_fails_closed() -> None:
     comm = SimpleNamespace(disabled=False, _has_pull=True)
     with pytest.raises(ValueError, match="16-byte"):
         ar.CustomAllReduceV2.ordered_bf16_all_reduce(

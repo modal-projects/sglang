@@ -32,6 +32,7 @@ import sglang.srt.distributed.parallel_state as ps
 from sglang.kernels.jit.utils import cache_once, get_ci_test_range
 from sglang.kernels.ops.communication.all_reduce import (
     AllReduceAlgo,
+    custom_all_reduce,
     get_all_reduce_module,
 )
 from sglang.srt.distributed.comm_cleanup import register_comm_cleanup
@@ -115,6 +116,8 @@ def _compile_one(dtype: torch.dtype, world_size: int) -> None:
     cached on disk by ``tvm_ffi``; torchrun children will reuse them.
     """
     get_all_reduce_module(dtype, world_size)
+    if dtype == torch.bfloat16:
+        get_all_reduce_module(dtype, world_size, signed_zero=True)
 
 
 def _precompile_kernels(num_gpus: List[int]) -> None:
@@ -291,6 +294,56 @@ def test_two_shot_push_single_block(
     _check_custom_all_reduce(
         size, dtype, AllReduceAlgo.TWO_SHOT_PUSH, use_graph, _init_comm_once(1)
     )
+
+
+@pytest.mark.parametrize("use_graph", USE_GRAPH_OPTIONS)
+@pytest.mark.parametrize("algo", TEST_ALGOS)
+@pytest.mark.parametrize("size", [8, 6144, 24 * 6144 + 8])
+@torch.inference_mode()
+def test_signed_zero_all_reduce(
+    size: int, algo: AllReduceAlgo, use_graph: bool
+) -> None:
+    comm = _init_comm_once()
+    device = torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
+    gen = torch.Generator(device=device).manual_seed(size)
+    shape = (comm.world_size, size)
+    scale = 2.0 ** torch.randint(-20, 20, shape, device=device, generator=gen)
+    partials = torch.randn(shape, device=device, generator=gen).mul_(scale).bfloat16()
+    partials[:, 0::8] = 0.0
+    partials[:, 1::8] = 0.0
+    partials[:, 2::8] = -0.0
+    partials[:, 3::8] = -0.0
+    marker_after_xor = 0x7F81
+    partials.view(torch.int16)[:, 4:6] = marker_after_xor
+    expected = partials[0].float()
+    for partial in partials[1:]:
+        expected += partial.float()
+    expected = expected.bfloat16()
+    x = partials[comm.rank].clone()
+
+    def run_both_epochs() -> list[torch.Tensor]:
+        outs = []
+        for _ in range(2):
+            custom_all_reduce(comm.obj, x, AllReduceAlgo.ONE_SHOT_PUSH)
+            outs.append(custom_all_reduce(comm.obj, x, algo, signed_zero=True))
+            custom_all_reduce(comm.obj, x, AllReduceAlgo.TWO_SHOT_PUSH)
+        return outs
+
+    outs = run_both_epochs()
+    if use_graph:
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with comm.capture(), torch.cuda.graph(graph):
+            outs = run_both_epochs()
+        for _ in range(3):
+            graph.replay()
+    torch.cuda.synchronize()
+    finite = ~expected.isnan()
+    for out in outs:
+        assert torch.equal(out.isnan(), expected.isnan())
+        assert torch.equal(
+            out[finite].view(torch.int16), expected[finite].view(torch.int16)
+        )
 
 
 @pytest.mark.parametrize("use_graph", USE_GRAPH_OPTIONS)

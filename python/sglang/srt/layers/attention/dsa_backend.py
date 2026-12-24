@@ -65,12 +65,15 @@ from sglang.kernels.ops.attention.utils import (
     mla_quantize_for_fp8_no_rope,
 )
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import quantize_k_cache
-from sglang.srt.configs.glm_loop import is_glm_loop_config, resolve_glm_loop_layout
+from sglang.srt.configs.glm_loop import resolve_glm_loop_layout
 from sglang.srt.configs.model_config import (
     get_dsa_index_kpool,
 )
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.base_attn_backend import (
+    AttentionBackend,
+    SharedReadEnds,
+)
 from sglang.srt.layers.attention.dsa import dsa_loop
 from sglang.srt.layers.attention.dsa.dsa_backend_kpool import (
     DeepseekSparseAttnBackendKPoolMixin,
@@ -1037,6 +1040,7 @@ class DeepseekSparseAttnBackend(
             1 if get_exec().deterministic.enable_deterministic_inference else 0
         )
         hf_config = model_runner.model_config.hf_config
+        self._loop_layout = resolve_glm_loop_layout(hf_config)
         self.use_dsa = is_deepseek_dsa(hf_config)
         assert self.use_dsa, "DSA backend only supports DeepSeek DSA"
         self.has_shared_kv_consumers = bool(dsa_shared_kv_providers(hf_config))
@@ -1102,11 +1106,8 @@ class DeepseekSparseAttnBackend(
         # HiSparse under GLM LoopLM: the cycle-0 slots a later cycle reads, and
         # the device-buffer slots each swapped in this forward.
         self._hisparse_loop_prefix_layers = (
-            frozenset(
-                cycle0_slot
-                for _, cycle0_slot in resolve_glm_loop_layout(hf_config).alias_pairs
-            )
-            if self.hisparse_coordinator is not None and is_glm_loop_config(hf_config)
+            frozenset(cycle0_slot for _, cycle0_slot in self._loop_layout.alias_pairs)
+            if self.hisparse_coordinator is not None and self._loop_layout is not None
             else frozenset()
         )
         self._hisparse_loop_prefix_slots: Dict[int, torch.Tensor] = {}
@@ -1298,7 +1299,7 @@ class DeepseekSparseAttnBackend(
         self.loop_packed_fp8_decode_workspace = SparseDecodeWorkspace()
         self.loop_fused_fp8_decode = envs.SGLANG_ENABLE_GLM_LOOP_FUSED_FP8_DECODE.get()
         self.loop_fused_h64_decode = envs.SGLANG_ENABLE_GLM_LOOP_FUSED_H64_DECODE.get()
-        if is_glm_loop_config(hf_config):
+        if self._loop_layout is not None:
             if self._prims_ts is not None:
                 self._prims_ts.pad_single_bank = True
             self.loop_split_decode_workspace.reserve(
@@ -1536,10 +1537,18 @@ class DeepseekSparseAttnBackend(
         else:
             self.workspace_buffer = None
 
-        if envs.SGLANG_OPT_GLM_LOOP_CUDNN_ATTENTION.get() and is_glm_loop_config(
-            hf_config
+        if (
+            envs.SGLANG_OPT_GLM_LOOP_CUDNN_ATTENTION.get()
+            and self._loop_layout is not None
         ):
             self.loop_cudnn = LoopCudnnAttention.create(self, model_runner)
+
+    def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
+        end = super().shared_read_ends(fm)
+        if self._loop_layout is not None and self._loop_layout.cycles > 1:
+            # A repeated layer reads the request table and SWA mapping after metadata prep.
+            return SharedReadEnds.max_of((end, SharedReadEnds.POST_REPLAY))
+        return end
 
     def _make_aiter_dsa_decode_metadata_buffer(
         self,

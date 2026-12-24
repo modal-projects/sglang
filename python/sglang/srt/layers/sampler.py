@@ -487,6 +487,7 @@ class Sampler(nn.Module):
                     positions,
                     return_filtered_probs=return_sampling_mask,
                     max_top_k=sampling_info.facts.max_top_k,
+                    need_top_p_sampling=sampling_info.facts.need_top_p,
                 )
                 if return_sampling_mask:
                     (
@@ -549,17 +550,17 @@ class Sampler(nn.Module):
         """Pack captured positive support into the fixed-cap device result."""
         batch_indices = sampling_mask_capture.batch_rows
         weights = sampling_mask_capture.weights
-        token_ids = sampling_mask_capture.token_ids
+        token_ids_by_weight = sampling_mask_capture.token_ids
         selected_weight = sampling_mask_capture.selected_weight
         sampled_tokens = batch_next_token_ids.index_select(0, batch_indices).view(-1, 1)
         sampled_tokens_int32 = sampled_tokens.to(torch.int32)
-        if token_ids is None:
+        if token_ids_by_weight is None:
             selected_from_weights = torch.gather(
                 weights, 1, sampled_tokens.long()
             ).squeeze(1)
             sampled_in_capture = selected_from_weights > 0
         else:
-            sampled_matches = token_ids == sampled_tokens_int32
+            sampled_matches = token_ids_by_weight == sampled_tokens_int32
             sampled_in_capture = sampled_matches.any(dim=-1)
             selected_positions = sampled_matches.to(torch.int32).argmax(
                 dim=-1, keepdim=True
@@ -571,18 +572,32 @@ class Sampler(nn.Module):
             selected_weight = selected_from_weights
 
         support = weights > 0
-        support_mass = torch.where(support, weights, torch.zeros_like(weights)).sum(
-            dim=-1, dtype=torch.float32
+        support_mass = weights.clamp_min(0).sum(dim=-1, dtype=torch.float64)
+        selected_weight = selected_weight.to(torch.float64)
+        selected_logprobs = (
+            torch.log(selected_weight / support_mass).clamp(max=0.0).to(torch.float32)
         )
-        selected_weight = selected_weight.float()
-        selected_logprobs = torch.log(selected_weight / support_mass)
+        realized_lengths = support.sum(dim=-1, dtype=torch.int32)
+        packed_size = min(self.sampling_mask_max_tokens, weights.shape[-1])
+        if token_ids_by_weight is None:
+            packed_weights, packed_positions = torch.topk(
+                weights, k=packed_size, dim=-1, largest=True, sorted=True
+            )
+            packed_token_ids = packed_positions.to(torch.int32)
+        else:
+            packed_token_ids = token_ids_by_weight[:, :packed_size].contiguous()
+            packed_weights = weights[:, :packed_size]
+        cols = torch.arange(packed_size, device=weights.device).unsqueeze(0)
+        in_prefix = cols < realized_lengths.clamp(max=packed_size).unsqueeze(-1)
+        prefix_has_nonpositive = (in_prefix & ~(packed_weights > 0)).any(dim=-1)
         invalid = ~(
             sampled_in_capture
             & (selected_weight > 0)
             & (support_mass > 0)
+            & torch.isfinite(support_mass)
             & torch.isfinite(selected_logprobs)
+            & ~prefix_has_nonpositive
         )
-        realized_lengths = support.sum(dim=-1, dtype=torch.int32)
         overflow = realized_lengths > self.sampling_mask_max_tokens
         statuses = torch.where(
             invalid,
@@ -608,22 +623,19 @@ class Sampler(nn.Module):
                     statuses, op=dist.ReduceOp.MAX, group=self.cp_sync_group
                 )
 
-        packed_size = min(self.sampling_mask_max_tokens, weights.shape[-1])
-        if token_ids is None:
-            packed_weights, packed_positions = torch.topk(
-                weights, k=packed_size, dim=-1, largest=True, sorted=True
-            )
-            packed_token_ids = packed_positions.to(torch.int32)
-        else:
-            # The PyTorch producer already sorts weights and IDs together.
-            packed_token_ids = token_ids[:, :packed_size].contiguous()
-            packed_weights = weights[:, :packed_size]
-
         support_logprobs = None
         if support_capture_indices is not None:
-            support_logprobs = torch.log(
-                packed_weights.index_select(0, support_capture_indices).float()
-                / support_mass.index_select(0, support_capture_indices).unsqueeze(-1)
+            support_logprobs = (
+                torch.log(
+                    packed_weights.index_select(0, support_capture_indices).to(
+                        torch.float64
+                    )
+                    / support_mass.index_select(0, support_capture_indices).unsqueeze(
+                        -1
+                    )
+                )
+                .clamp(max=0.0)
+                .to(torch.float32)
             )
 
         return SamplingMaskOutput(
@@ -827,19 +839,21 @@ def top_k_top_p_min_p_filter_sorted_probs_torch(
     top_ps: torch.Tensor,
     min_ps: torch.Tensor,
     need_min_p_sampling: bool,
+    need_top_p_sampling: bool = True,
 ) -> None:
     """Zero, in place, the entries of descending-sorted ``probs_sort`` that
     top-k, top-p, and min-p remove."""
-    probs_sum = torch.cumsum(probs_sort, dim=-1)
     probs_sort[
         torch.arange(0, probs_sort.shape[-1], device=probs_sort.device).view(1, -1)
         >= top_ks.view(-1, 1)
     ] = 0.0
-    # In-place: the top-k zeroing above means ``probs_sum`` now holds the prefix
-    # sum, i.e. exactly the operand the subtraction below used to allocate.
-    probs_sum.sub_(probs_sort)
-    probs_sort[probs_sum > top_ps.view(-1, 1)] = 0.0
-    del probs_sum
+    if need_top_p_sampling:
+        # Parallel float32 scans can dip below earlier sums; cummax keeps the cut a prefix.
+        probs_sum = torch.cumsum(probs_sort, dim=-1)
+        probs_sum.sub_(probs_sort)
+        excl_sum = probs_sum.cummax(dim=-1).values
+        probs_sort[(top_ps.view(-1, 1) < 1.0) & (excl_sum > top_ps.view(-1, 1))] = 0.0
+        del probs_sum, excl_sum
 
     if need_min_p_sampling:
         min_p_thresholds = probs_sort[:, 0] * min_ps
@@ -857,6 +871,7 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
     *,
     return_filtered_probs: bool = False,
     max_top_k: Optional[int] = None,
+    need_top_p_sampling: bool = True,
 ):
     """
     A top-k, top-p and min-p sampling implementation with native pytorch operations.
@@ -883,7 +898,12 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
     else:
         probs_sort, probs_idx = probs.sort(dim=-1, descending=True)
     top_k_top_p_min_p_filter_sorted_probs_torch(
-        probs_sort, top_ks, top_ps, min_ps, need_min_p_sampling
+        probs_sort,
+        top_ks,
+        top_ps,
+        min_ps,
+        need_min_p_sampling,
+        need_top_p_sampling=need_top_p_sampling,
     )
 
     if sampling_seeds is None:
@@ -978,7 +998,8 @@ def top_k_top_p_min_p_sampling_from_logits_ascend(
         probs_sort.masked_fill_(top_k_mask, 0.0)
 
         probs_sum = torch.cumsum(probs_sort, dim=-1)
-        top_p_mask = probs_sum - probs_sort > top_ps.view(-1, 1)
+        excl_sum = (probs_sum - probs_sort).cummax(dim=-1).values
+        top_p_mask = (top_ps.view(-1, 1) < 1.0) & (excl_sum > top_ps.view(-1, 1))
         probs_sort.masked_fill_(top_p_mask, 0.0)
 
         if need_min_p_sampling:
@@ -1087,6 +1108,7 @@ def top_p_normalize_probs_torch(
     # See also top_k_top_p_min_p_sampling_from_probs_torch
     probs_sort, probs_idx = probs.sort(dim=-1, descending=True)
     probs_sum = torch.cumsum(probs_sort, dim=-1)
-    probs_sort[(probs_sum - probs_sort) > top_ps.view(-1, 1)] = 0.0
+    excl_sum = (probs_sum - probs_sort).cummax(dim=-1).values
+    probs_sort[(top_ps.view(-1, 1) < 1.0) & (excl_sum > top_ps.view(-1, 1))] = 0.0
     probs_sort.div_(probs_sort.sum(dim=-1, keepdim=True))
     return torch.zeros_like(probs_sort).scatter_(-1, probs_idx, probs_sort)

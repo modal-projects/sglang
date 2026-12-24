@@ -202,7 +202,8 @@ def _reference_filter(probs_sort, top_ks, top_ps, min_ps, need_min_p):
         torch.arange(0, probs_sort.shape[-1], device=probs_sort.device).view(1, -1)
         >= top_ks.view(-1, 1)
     ] = 0.0
-    probs_sort[(probs_sum - probs_sort) > top_ps.view(-1, 1)] = 0.0
+    excl_sum = (probs_sum - probs_sort).cummax(dim=-1).values
+    probs_sort[(top_ps.view(-1, 1) < 1.0) & (excl_sum > top_ps.view(-1, 1))] = 0.0
     if need_min_p:
         min_p_thresholds = probs_sort[:, 0] * min_ps
         probs_sort[probs_sort < min_p_thresholds.view(-1, 1)] = 0.0
@@ -285,6 +286,211 @@ class TestSamplingTokenIdGather(CustomTestCase):
         self.assertEqual(plain.dtype, torch.int32)
         self.assertEqual(filtered.dtype, torch.int32)
         self.assertTrue(torch.equal(plain, filtered))
+
+
+class TestTopPNonMonotonicCumsum(CustomTestCase):
+    """Regression tests for float32 cumsum holes and support_logprobs accounting."""
+
+    @staticmethod
+    def _hillis_steele_4(x: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        assert dim in (-1, x.ndim - 1) and x.shape[-1] == 4
+        s1 = x.clone()
+        s1[..., 1:] = x[..., 1:] + x[..., :-1]
+        s2 = s1.clone()
+        s2[..., 2:] = s1[..., 2:] + s1[..., :-2]
+        return s2
+
+    @staticmethod
+    def _make_sampler(max_tokens: int = 8) -> Sampler:
+        sampler = Sampler.__new__(Sampler)
+        torch.nn.Module.__init__(sampler)
+        sampler.sampling_mask_max_tokens = max_tokens
+        sampler.tp_sync_group = None
+        sampler.cp_sync_group = None
+        return sampler
+
+    def test_hillis_steele_nonmonotonic_cumsum_no_holes(self):
+        from sglang.srt.layers.logits_processor import SamplingMaskStatus
+        from sglang.srt.layers.sampler import (
+            _SamplingMaskCapture,
+            top_p_normalize_probs_torch,
+        )
+
+        top_p_lt1 = float(torch.tensor(1.0 - 2.0**-23, dtype=torch.float32).item())
+        top_p_95 = float(torch.tensor(0.95, dtype=torch.float32).item())
+        cases = (
+            (
+                "top_p_1_skip",
+                torch.tensor(
+                    [[0.75, 0.25 + 2.0**-24, 2.0**-25, 2.0**-30]], dtype=torch.float32
+                ),
+                1.0,
+                False,
+                4,
+            ),
+            (
+                "top_p_1_mixed_batch",
+                torch.tensor(
+                    [[0.75, 0.25 + 2.0**-24, 2.0**-25, 2.0**-30]], dtype=torch.float32
+                ),
+                1.0,
+                True,
+                4,
+            ),
+            (
+                "top_p_lt_1",
+                torch.tensor(
+                    [[0.75, 0.25 - 2.0**-23 + 2.0**-25, 2.0**-26, 2.0**-31]],
+                    dtype=torch.float32,
+                ),
+                top_p_lt1,
+                True,
+                2,
+            ),
+            (
+                "top_p_0_95",
+                torch.tensor(
+                    [[0.5, 0.44999998807907104, 2.2351741790771484e-08, 2.0**-31]],
+                    dtype=torch.float32,
+                ),
+                top_p_95,
+                True,
+                2,
+            ),
+        )
+        sampler = self._make_sampler()
+
+        for name, probs, top_p, need_top_p, expected_len in cases:
+            with self.subTest(case=name):
+                raw_excl = self._hillis_steele_4(probs) - probs
+                self.assertGreater(raw_excl[0, 2].item(), top_p)
+                self.assertLessEqual(raw_excl[0, 3].item(), top_p)
+
+                top_ks = torch.tensor([4], dtype=torch.int32)
+                top_ps = torch.tensor([top_p], dtype=torch.float32)
+                min_ps = torch.zeros(1, dtype=torch.float32)
+                positions = torch.zeros(1, dtype=torch.int64)
+
+                with mock.patch(
+                    "sglang.srt.layers.sampler.torch.cumsum",
+                    side_effect=self._hillis_steele_4,
+                ) as cumsum_mock:
+                    sampled, filtered, token_ids, selected_w = (
+                        top_k_top_p_min_p_sampling_from_probs_torch(
+                            probs.clone(),
+                            top_ks,
+                            top_ps,
+                            min_ps,
+                            False,
+                            None,
+                            positions,
+                            return_filtered_probs=True,
+                            need_top_p_sampling=need_top_p,
+                        )
+                    )
+                    if not need_top_p:
+                        cumsum_mock.assert_not_called()
+
+                    normed = top_p_normalize_probs_torch(probs.clone(), top_ps)
+
+                self.assertTrue(bool((filtered[0, :expected_len] > 0).all().item()))
+                self.assertTrue(bool((filtered[0, expected_len:] == 0).all().item()))
+                self.assertTrue(bool((normed[0, :expected_len] > 0).all().item()))
+                self.assertTrue(bool((normed[0, expected_len:] == 0).all().item()))
+
+                capture = _SamplingMaskCapture(
+                    weights=filtered,
+                    token_ids=token_ids,
+                    selected_weight=selected_w,
+                    batch_rows=torch.tensor([0]),
+                )
+                out = sampler._build_sampling_mask_output(
+                    sampled,
+                    capture,
+                    support_capture_indices=torch.tensor([0]),
+                )
+                self.assertEqual(out.statuses.tolist(), [SamplingMaskStatus.OK])
+                self.assertEqual(out.lengths.tolist(), [expected_len])
+                lps = out.support_logprobs[0, :expected_len]
+                self.assertEqual(lps.dtype, torch.float32)
+                self.assertTrue(bool(torch.isfinite(lps).all().item()))
+                self.assertTrue(bool((lps <= 0.0).all().item()))
+                self.assertAlmostEqual(
+                    float(lps.double().exp().sum().item()), 1.0, places=6
+                )
+                self.assertEqual(out.selected_logprobs.dtype, torch.float32)
+                self.assertTrue(bool((out.selected_logprobs <= 0.0).all().item()))
+
+    def test_top_p_one_never_drops_positive_tokens_from_softmax_rounding(self):
+        # _probs(seed=5) produces float32 cumsum(p) - p > 1.0 on multiple rows.
+        probs = _probs(seed=5)
+        probs_sort = probs.sort(dim=-1, descending=True).values
+        raw_excl = probs_sort.cumsum(dim=-1) - probs_sort
+        self.assertTrue(bool(((raw_excl > 1.0) & (probs_sort > 0)).any().item()))
+
+        filtered = probs_sort.clone()
+        top_k_top_p_min_p_filter_sorted_probs_torch(
+            filtered,
+            top_ks=torch.full((BATCH_SIZE,), VOCAB_SIZE, dtype=torch.int32),
+            top_ps=torch.ones(BATCH_SIZE, dtype=torch.float32),
+            min_ps=torch.zeros(BATCH_SIZE, dtype=torch.float32),
+            need_min_p_sampling=False,
+            need_top_p_sampling=True,
+        )
+        self.assertTrue(torch.equal(filtered, probs_sort))
+
+    def test_build_sampling_mask_output_tiny_tail_and_invalid_inputs(self):
+        from sglang.srt.layers.logits_processor import SamplingMaskStatus
+        from sglang.srt.layers.sampler import _SamplingMaskCapture
+
+        sampler = self._make_sampler(max_tokens=4096)
+        weights = torch.full((1, 4096), 2.5e-8, dtype=torch.float32)
+        weights[0, 0] = 0.5
+        weights[0, 4095] = 2.0**-149  # float32 min positive subnormal
+        token_ids = torch.arange(4096, dtype=torch.int32).unsqueeze(0)
+        out = sampler._build_sampling_mask_output(
+            torch.tensor([4095]),
+            _SamplingMaskCapture(weights, token_ids, weights[:, 4095], torch.tensor([0])),
+            support_capture_indices=torch.tensor([0]),
+        )
+        self.assertEqual(out.statuses.tolist(), [SamplingMaskStatus.OK])
+        self.assertEqual(out.lengths.tolist(), [4096])
+        lps = out.support_logprobs[0, :4096]
+        self.assertTrue(bool(torch.isfinite(lps).all().item()))
+        self.assertTrue(bool((lps <= 0.0).all().item()))
+        self.assertAlmostEqual(float(lps.double().exp().sum().item()), 1.0, delta=1e-6)
+
+        sampler_small = self._make_sampler(max_tokens=4)
+        for name, bad_weights, bad_ids in (
+            (
+                "interior_zero_hole",
+                torch.tensor([[0.7, 0.0, 0.3, 0.0]], dtype=torch.float32),
+                torch.tensor([[0, 1, 2, 3]], dtype=torch.int32),
+            ),
+            (
+                "nan_sorted_capture",
+                torch.tensor([[float("nan"), 0.7, 0.3, 0.0]], dtype=torch.float32),
+                torch.tensor([[0, 1, 2, 3]], dtype=torch.int32),
+            ),
+            (
+                "nan_vocab_capture",
+                torch.tensor([[float("nan"), 0.7, 0.3, 0.0]], dtype=torch.float32),
+                None,
+            ),
+        ):
+            with self.subTest(case=name):
+                sampled_tok = 0 if name == "interior_zero_hole" else 1
+                bad_out = sampler_small._build_sampling_mask_output(
+                    torch.tensor([sampled_tok]),
+                    _SamplingMaskCapture(
+                        weights=bad_weights,
+                        token_ids=bad_ids,
+                        selected_weight=torch.tensor([0.7], dtype=torch.float32),
+                        batch_rows=torch.tensor([0]),
+                    ),
+                    support_capture_indices=torch.tensor([0]),
+                )
+                self.assertEqual(bad_out.statuses.tolist(), [SamplingMaskStatus.INVALID])
 
 
 if __name__ == "__main__":

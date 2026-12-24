@@ -709,7 +709,7 @@ struct FusedQIndexerRopeHadamardQuantParams {
   // weights_out[b, h] = weight[b, h] * weight_scale * q_scale[b, h].
   // q_scale is computed internally and not exposed -- the only consumer of
   // it is `weights_out`.
-  const void* __restrict__ weight;  // (B, num_heads) DType
+  const void* __restrict__ weight;  // (B, num_heads) WeightType
   float* __restrict__ weights_out;  // (B, num_heads) fp32 (== (B, H, 1) flat)
   float weight_scale;               // scalar c4_indexer.weight_scale
   // Template-dependent layout:
@@ -730,7 +730,8 @@ template <
     bool kUsePDL,
     bool kRopeFirst = false,
     bool kHadamard = true,
-    bool kNeoxStyle = false>
+    bool kNeoxStyle = false,
+    typename WeightType = DType>
 Q_KERNEL void fused_q_indexer_rope_hadamard_quant(const __grid_constant__ FusedQIndexerRopeHadamardQuantParams params) {
   static_assert(!kNeoxStyle || kRopeFirst, "NeoX rope is implemented for the leading-dim layout only");
   using namespace device;
@@ -764,13 +765,13 @@ Q_KERNEL void fused_q_indexer_rope_hadamard_quant(const __grid_constant__ FusedQ
   const auto rope_cache = params.rope_cache + position * kRopeDim;
 
   // Lane 0 prefetches the weight scalar for this (token, head) work item.
-  // Weight is (B, num_heads) DType; we need one scalar per warp -- offload
+  // Weight is (B, num_heads) WeightType; we need one scalar per warp -- offload
   // the load to lane 0 only. The multiply + store happens once the q_scale
   // is known (part 4).
   Float4 data, freq, freq_sin;
   const uint32_t head_id = work_id - batch_id * params.num_heads;
   const auto weight_val =
-      cast<float>(static_cast<const DType*>(params.weight)[batch_id * params.weight_stride_batch + head_id]);
+      cast<float>(static_cast<const WeightType*>(params.weight)[batch_id * params.weight_stride_batch + head_id]);
 
   // part 1: load (no norm). Each lane owns a 4-elem pack.
   {
@@ -865,11 +866,17 @@ Q_KERNEL void fused_q_indexer_rope_hadamard_quant(const __grid_constant__ FusedQ
   }
 }
 
-template <typename DType, bool kUsePDL, bool kRopeFirst = false, bool kHadamard = true, bool kNeoxStyle = false>
+template <
+    typename DType,
+    bool kUsePDL,
+    bool kRopeFirst = false,
+    bool kHadamard = true,
+    bool kNeoxStyle = false,
+    typename WeightType = DType>
 struct FusedQIndexerRopeHadamardQuantKernel {
   template <typename PosT>
   static constexpr auto kernel =
-      fused_q_indexer_rope_hadamard_quant<DType, PosT, kUsePDL, kRopeFirst, kHadamard, kNeoxStyle>;
+      fused_q_indexer_rope_hadamard_quant<DType, PosT, kUsePDL, kRopeFirst, kHadamard, kNeoxStyle, WeightType>;
 
   static void forward(
       const tvm::ffi::TensorView q_input,
@@ -903,7 +910,7 @@ struct FusedQIndexerRopeHadamardQuantKernel {
         .verify(q_fp8);
     TensorMatcher({B, H})  //
         .with_strides({-1, 1})
-        .with_dtype<DType>()
+        .with_dtype<WeightType>()
         .with_device(device_)
         .verify(weight);
     TensorMatcher({B, H, 1})  //

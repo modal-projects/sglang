@@ -5,6 +5,8 @@ from types import SimpleNamespace
 
 import torch
 
+from sglang.srt.configs.glm_loop import GlmLoopTextConfig
+from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -43,6 +45,57 @@ def _decode_logits(*, in_lm_head_dtype):
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
 class TestLogitsInLmHeadDtype(CustomTestCase):
+    @torch.inference_mode()
+    def test_glm_loop_suffix_matches_full_prompt(self) -> None:
+        config = GlmLoopTextConfig(vocab_size=154880 // 8)
+        generator = torch.Generator(device="cuda").manual_seed(54)
+        x = torch.empty(20, config.hidden_size, device="cuda", dtype=torch.bfloat16)
+        x.normal_(generator=generator)
+        weight = x.new_empty(config.vocab_size, config.hidden_size).normal_(
+            std=config.hidden_size**-0.5, generator=generator
+        )
+        ids = torch.arange(len(x), device=x.device)
+        head = SimpleNamespace(weight=weight)
+        with (
+            published_topology(enable_fp32_lm_head=True),
+            envs.SGLANG_OPT_GLM_LOOP_BATCH_INVARIANT.override(True),
+        ):
+            processor = LogitsProcessor(config)
+            scores = []
+            for start in (0, 15):
+                result = processor(
+                    ids,
+                    x,
+                    head,
+                    LogitsMetadata(
+                        forward_mode=ForwardMode.EXTEND,
+                        extend_return_logprob=True,
+                        extend_seq_lens_cpu=[len(x)],
+                        extend_logprob_start_lens_cpu=[start],
+                        extend_logprob_pruned_lens_cpu=[len(x) - start],
+                        extend_input_logprob_token_ids_gpu=ids[start:],
+                    ),
+                )
+                result.finalize_input_logprobs()
+                scores.append(result.input_token_logprobs)
+            self.assertTrue(torch.equal(scores[0][-5:-1], scores[1][:-1]))
+            full = result.next_token_logits
+            self.assertEqual(full.dtype, torch.float32)
+            for rows in (1, 16, 17):
+                with self.subTest(rows=rows):
+                    buffer = full.new_empty(rows, config.vocab_size)
+                    result = processor(
+                        ids[-rows:],
+                        x[-rows:],
+                        head,
+                        LogitsMetadata(
+                            forward_mode=ForwardMode.DECODE,
+                            next_token_logits_buffer=buffer,
+                        ),
+                    )
+                    self.assertIs(result.next_token_logits, buffer)
+                    self.assertTrue(torch.equal(buffer[-1:], full))
+
     def test_same_values_as_the_fp32_copy(self):
         """The reader must not depend on whether the forward copied the logits to fp32."""
         fp32_copy, _ = _decode_logits(in_lm_head_dtype=False)

@@ -52,6 +52,7 @@ from sglang.kernels.ops.gemm.tiny_gemm import tiny_router_gemm_max_tokens
 from sglang.kernels.ops.quantization.fp8_kernel import (
     create_per_token_group_quant_fp8_output_scale,
 )
+from sglang.srt.batch_invariant_ops.batch_invariant_ops import invariant_bf16_logits
 from sglang.srt.batch_overlap.single_batch_overlap import SboFlags, compute_overlap_args
 from sglang.srt.batch_overlap.two_batch_overlap import (
     MaybeTboDeepEPDispatcher,
@@ -632,6 +633,8 @@ def routes_with_fp32_correction_bias(config) -> bool:
 
 
 class MoEGate(nn.Module):
+    invariant_logits = False
+
     def __init__(
         self,
         config,
@@ -706,6 +709,9 @@ class MoEGate(nn.Module):
         gemm_output_zero_allocator: BumpAllocator = None,
         forward_batch: ForwardBatch = None,
     ):
+        if self.invariant_logits:
+            return invariant_bf16_logits(hidden_states, self.weight)
+
         if self.weight.dtype == torch.float32:
             return F.linear(hidden_states.float(), self.weight)
 

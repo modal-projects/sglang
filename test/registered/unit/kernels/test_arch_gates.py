@@ -4,6 +4,7 @@ import importlib.util
 import math
 import sys
 from types import SimpleNamespace
+from typing import Callable
 
 import pytest
 import torch
@@ -152,6 +153,24 @@ def test_mxfp8_small_m_gemm_sm100_requires_cuda_sm100(fake_arch, arch, expected)
         (2624, 6144), dtype=torch.float8_e4m3fn, device=torch.device("cuda:1")
     )
     assert mx.can_use_mxfp8_small_m_gemm_sm100(x, x_sf, w_other, w_sf) is None
+
+
+def test_mxfp8_swizzled_scales_cover_padded_tiles(
+    fake_arch: Callable[[str], None],
+) -> None:
+    from sglang.kernels.ops.gemm.mxfp8_small_m_gemm_sm100 import (
+        supports_mxfp8_gemm_sm100,
+    )
+
+    fake_arch("sm103")
+    device = torch.device("cuda:0")
+    x = _FakeTensor((129, 160), dtype=torch.float8_e4m3fn, device=device)
+    w = _FakeTensor((256, 160), dtype=torch.float8_e4m3fn, device=device)
+    scales = _FakeTensor((2048,), dtype=torch.uint8, device=device)
+    short = _FakeTensor((2047,), dtype=torch.uint8, device=device)
+    assert supports_mxfp8_gemm_sm100(x, scales, w, scales)
+    assert not supports_mxfp8_gemm_sm100(x, short, w, scales)
+    assert not supports_mxfp8_gemm_sm100(x, scales, w, short)
 
 
 @pytest.mark.parametrize(

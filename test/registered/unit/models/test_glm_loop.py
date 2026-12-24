@@ -14,6 +14,7 @@ from sglang.srt.configs.glm_loop import (
     expand_glm_loop_config,
     resolve_glm_loop_layout,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa import dsa_loop
 from sglang.srt.layers.attention.dsa.dsa_loop import (
     SPARSE_TOPK_GRANULARITY,
@@ -65,7 +66,7 @@ from sglang.srt.models.glm_loop import (
 )
 from sglang.srt.models.glm_loop_nextn import GlmLoopForConditionalGenerationNextN
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
@@ -779,6 +780,29 @@ class TestLoopDampBlend(CustomTestCase):
     def test_blend_requires_the_saved_region_state(self):
         with self.assertRaises(RuntimeError):
             blend_cycle_output(torch.zeros(1, 2), None, torch.ones(1, 1))
+
+    def test_invariant_mode_rejects_bf16_indexer_before_allocating_layers(self):
+        with (
+            envs.SGLANG_OPT_GLM_LOOP_BATCH_INVARIANT.override(True),
+            envs.SGLANG_DSA_INDEXER_BF16_LOGITS.override(True),
+            self.assertRaisesRegex(ValueError, "SGLANG_DSA_INDEXER_BF16_LOGITS"),
+        ):
+            GlmLoopModel(make_config(CYCLES))
+
+    def test_damp_beta_keeps_small_batches_on_prefill_arithmetic(self):
+        torch.manual_seed(54)
+        gate = nn.Linear(6144, 1, dtype=torch.bfloat16)
+        x = (torch.randn(257, 6144) * 0.01).bfloat16()
+        with envs.SGLANG_OPT_GLM_LOOP_BATCH_INVARIANT.override(True):
+            beta = damp_beta(gate, x)
+            for n in (1, 8, 15, 16, 17, 128):
+                self.assertTrue(torch.equal(damp_beta(gate, x[:n]), beta[:n]))
+        reference = torch.nn.functional.linear(
+            torch.nn.functional.rms_norm(x.float(), (6144,)),
+            gate.weight.float(),
+            gate.bias.float(),
+        ).sigmoid()
+        torch.testing.assert_close(beta.float(), reference, rtol=0, atol=0.004)
 
     def test_damp_beta_normalizes_the_gate_input(self):
         """The gate reads a parameter-free RMSNorm of the cycle input, so a
@@ -1638,7 +1662,7 @@ class TestLoopDraftWeights(CustomTestCase):
             return model
 
         parallel = SimpleNamespace(pp_group=None, enable_dp_lm_head=False)
-        with patch.multiple(
+        with published_topology(), patch.multiple(
             deepseek_nextn,
             DeepseekModelNextN=model_nextn,
             ParallelLMHead=lambda *args, **kwargs: nn.Module(),

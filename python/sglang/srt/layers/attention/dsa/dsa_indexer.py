@@ -227,6 +227,7 @@ if _is_gfx95_supported:
     from sglang.srt.layers.attention.dsa import dsa_indexer_hip
 
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.batch_invariant_ops.batch_invariant_ops import invariant_bf16_logits
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.attention.kv_shard_hooks import get_kv_shard_pool
 from sglang.srt.layers.cp.base import get_cp_strategy
@@ -391,6 +392,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     # ROCm (AITER) parts, set by dsa_indexer_hip.init_indexer_hip
     _hist_topk = None
     fp4_index_k = False
+    invariant_head_gates = False
     rocm_nope_prologue = None
     # gfx950 prefill top-k without the logits matrix (filter_topk_usable)
     _filter_topk = False
@@ -1143,6 +1145,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             # (fp8, scale, bf16) activation tuple.
             if isinstance(x, tuple) and len(x) == 3:
                 x = x[2]
+            if self.invariant_head_gates:
+                kw = invariant_bf16_logits(x, self.wk_weights_proj.weight)
+                key, gates = kw.split([self.head_dim, self.n_heads], dim=-1)
+                return key.bfloat16(), gates
             kw = self._wk_weights_gemm(x)
         else:
             from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
@@ -1655,7 +1661,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     page_size,
                     hadamard=self.fused_indexer_hadamard,
                     neox_style=self.is_neox_style,
-                    pow2_scale=use_mx_indexer_logits(),
+                    pow2_scale=(
+                        use_mx_indexer_logits()
+                        or envs.SGLANG_OPT_GLM_LOOP_BATCH_INVARIANT.get()
+                    ),
                 )
             return
 

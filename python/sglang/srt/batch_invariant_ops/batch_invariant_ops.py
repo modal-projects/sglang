@@ -13,9 +13,11 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.deep_gemm_wrapper.configurer import ENABLE_JIT_DEEPGEMM
 from sglang.srt.utils import is_gfx95_supported, is_npu
 from sglang.srt.utils.common import calc_diff
+from sglang.srt.utils.custom_op import register_custom_op
 from sglang.srt.utils.device import (
     get_device_core_count,
     get_dispatch_device_backend,
+    is_blackwell_supported,
 )
 
 from .flashinfer_support import flashinfer_bi_supported
@@ -220,6 +222,7 @@ def _matmul_persistent_triton(
     b: torch.Tensor,
     out_dtype: torch.dtype,
     bias: torch.Tensor | None = None,
+    config: dict[str, int] | None = None,
 ):
     # Check constraints.
     assert a.shape[1] == b.shape[0], "Incompatible dimensions"
@@ -243,7 +246,7 @@ def _matmul_persistent_triton(
             ),
         )
 
-    configs = _matmul_persistent_configs()
+    config = config or _matmul_persistent_configs()[a.dtype]
     # print(a.device, b.device, c.device)
     matmul_kernel_persistent[grid](
         a,
@@ -264,9 +267,53 @@ def _matmul_persistent_triton(
         B_LARGE=b.numel() > 2**31,
         C_LARGE=c.numel() > 2**31,
         HAS_BIAS=bias is not None,
-        **configs[a.dtype],
+        **config,
     )
     return c
+
+
+# On Blackwell this tile compiles to mma.sync and the default 128x128 one to tcgen05.
+# Both add K to one FP32 accumulator in the same order and give the same bits.
+_SMALL_LOGITS_CONFIG = {
+    "BLOCK_SIZE_M": 16,
+    "BLOCK_SIZE_N": 16,
+    "BLOCK_SIZE_K": 128,
+    "GROUP_SIZE_M": 8,
+    "num_stages": 8,
+    "num_warps": 2,
+}
+
+
+def _invariant_logits_config(rows: int, columns: int) -> dict[str, int] | None:
+    """Small tiles while each gets its own SM, None for the default tile.
+
+    K cannot be split, so a launch lasts as long as one tile takes to read all of it.
+    """
+    tiles = triton.cdiv(rows, _SMALL_LOGITS_CONFIG["BLOCK_SIZE_M"]) * triton.cdiv(
+        columns, _SMALL_LOGITS_CONFIG["BLOCK_SIZE_N"]
+    )
+    if is_blackwell_supported() and tiles <= get_device_core_count():
+        return _SMALL_LOGITS_CONFIG
+    return None
+
+
+def _fp32_logits_output(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    return x.new_empty((x.shape[0], weight.shape[0]), dtype=torch.float32)
+
+
+@register_custom_op(fake_impl=_fp32_logits_output)
+def invariant_bf16_logits(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """One FP32 accumulator per output across all K tiles, even for a single row."""
+    if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
+        raise TypeError("Invariant logits require BF16 activations and weights")
+    if x.shape[0] == 0:
+        return _fp32_logits_output(x, weight)
+    return _matmul_persistent_triton(
+        x,
+        weight.t(),
+        out_dtype=torch.float32,
+        config=_invariant_logits_config(x.shape[0], weight.shape[0]),
+    )
 
 
 # The segmented matmul splits K into _SEGMENT_COUNT fixed segments and adds the

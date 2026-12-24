@@ -70,6 +70,8 @@ from sglang.srt.utils.custom_op import register_custom_op
 from sglang.srt.utils.log_utils import print_warning_once
 
 if TYPE_CHECKING:
+    from flashinfer.autotuner import TunableRunner
+
     from sglang.srt.layers.linear import LinearBase
     from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 
@@ -652,17 +654,41 @@ def _fake_flashinfer_mxfp8_quantize(
     return q_input, scale
 
 
+def select_glm_loop_mxfp8_tactic(
+    m: int, n: int
+) -> Tuple[Tuple[int, int], Tuple[int, int], bool, bool, int]:
+    # Keep split-K at one so changing the batch never reorders the reduction.
+    if m <= 256:
+        tile_n = 64 if m <= 128 or n <= 3072 else 128
+        return (128, tile_n), (1, 1), False, False, 1
+    if n <= 1024 or n % 256:
+        tile_n = 128
+    elif n >= 4096 and n % 192 == 0:
+        tile_n = 192
+    else:
+        tile_n = 256
+    return (256, tile_n), (2, 1), False, False, 1
+
+
 if get_platform().is_blackwell and is_flashinfer_available():
     from flashinfer import SfLayout
     from flashinfer import mm_mxfp8 as _raw_flashinfer_mm_mxfp8
     from flashinfer import mxfp8_quantize as _raw_flashinfer_mxfp8_quantize
+    from flashinfer.autotuner import autotune
     from flashinfer.gemm import gemm_fp8_nt_groupwise as _raw_gemm_fp8_nt_groupwise
 
+    from sglang.kernels.ops.gemm.mxfp8_small_m_gemm_sm100 import (
+        can_use_mxfp8_small_m_gemm_sm100,
+        mxfp8_small_m_gemm_sm100,
+        select_mxfp8_small_m_config,
+        supports_mxfp8_gemm_sm100,
+    )
     from sglang.kernels.ops.quantization.mxfp8_quantize_swizzled import (
         can_use_mxfp8_quantize_swizzled,
         mxfp8_quantize_swizzled,
     )
     from sglang.srt.layers.quantization.mxfp8_dispatch_cache import (
+        Mxfp8DispatchCache,
         maybe_cache_mxfp8_dispatch,
     )
 
@@ -757,6 +783,23 @@ if get_platform().is_blackwell and is_flashinfer_available():
             batch_invariant=batch_invariant,
         )
 
+    @lru_cache
+    def _glm_loop_mxfp8_runner(device: torch.device) -> Optional[TunableRunner]:
+        sm = get_device_sm(device.index)
+        if (
+            isinstance(_flashinfer_mm_mxfp8_impl, Mxfp8DispatchCache)
+            and sm in (100, 103)
+            and _raw_flashinfer_mm_mxfp8.is_backend_supported("cute-dsl", sm)
+        ):
+            try:
+                return _flashinfer_mm_mxfp8_impl.runner_factory(
+                    *divmod(sm, 10), True, torch.bfloat16
+                )
+            except ImportError:
+                # FlashInfer reports hardware support even without the CuTe DSL package.
+                return None
+        return None
+
     @register_custom_op(
         op_name="flashinfer_mm_mxfp8",
         mutates_args=[],
@@ -787,6 +830,45 @@ if get_platform().is_blackwell and is_flashinfer_available():
                 backend=backend,
                 batch_invariant=True,
             )
+        if backend == "glm-loop":
+            m, k = q_input.shape
+            n = weight_t.shape[1]
+            w_scale = weight_scale_t.t() if weight_scale_t.ndim == 2 else weight_scale_t
+            operands = q_input, x_scale_u8, weight_t.t(), w_scale
+            if out_dtype == torch.bfloat16 and supports_mxfp8_gemm_sm100(*operands):
+                cfg = select_mxfp8_small_m_config(m, n, k, batch_invariant=True)
+                if cfg is not None:
+                    tok, stages, split_k = cfg
+                    return mxfp8_small_m_gemm_sm100(
+                        *operands, tok=tok, stages=stages, split_k=split_k
+                    )
+                runner = _glm_loop_mxfp8_runner(q_input.device)
+                if runner is not None:
+                    out = q_input.new_empty((m, n), dtype=out_dtype)
+                    inputs = [
+                        q_input,
+                        weight_t,
+                        x_scale_u8.view(torch.uint8).view(-1),
+                        w_scale.view(torch.uint8).view(-1),
+                        out_dtype,
+                        out,
+                        None,
+                    ]
+                    with torch.cuda.device(q_input.device):
+                        runner.forward(
+                            inputs=inputs, tactic=select_glm_loop_mxfp8_tactic(m, n)
+                        )
+                    return out
+
+            with autotune(False, skip_ops={"mxfp8_gemm"}):
+                return _raw_flashinfer_mm_mxfp8(
+                    q_input,
+                    weight_t,
+                    x_scale_u8,
+                    weight_scale_t,
+                    out_dtype=out_dtype,
+                    backend="cutlass",
+                )
         return _flashinfer_mm_mxfp8_impl(
             q_input,
             weight_t,
@@ -2698,6 +2780,14 @@ def flashinfer_mxfp8_blockscaled_linear(
     batch_invariant = _mxfp8_linear_batch_invariant(output_dtype, backend, device_ok)
 
     if (
+        not batch_invariant
+        and backend in ("cutlass", "cute-dsl")
+        and envs.SGLANG_OPT_GLM_LOOP_BATCH_INVARIANT.get()
+    ):
+        backend = "glm-loop"
+        pin_tactic = False
+
+    if (
         backend == "cute-dsl"
         and not batch_invariant
         and output_dtype == torch.bfloat16
@@ -2705,11 +2795,6 @@ def flashinfer_mxfp8_blockscaled_linear(
         and q_input.shape[0] <= 16
         and k % 128 == 0
     ):
-        from sglang.kernels.ops.gemm.mxfp8_small_m_gemm_sm100 import (
-            can_use_mxfp8_small_m_gemm_sm100,
-            mxfp8_small_m_gemm_sm100,
-        )
-
         small_m_cfg = can_use_mxfp8_small_m_gemm_sm100(
             q_input, x_scale_u8, weight, weight_scale
         )
@@ -2748,8 +2833,6 @@ def flashinfer_mxfp8_blockscaled_linear(
         backend = "auto"
 
     if pin_tactic and not batch_invariant:
-        from flashinfer.autotuner import autotune
-
         with autotune(False, skip_ops={"mxfp8_gemm"}):
             output = flashinfer_mm_mxfp8(
                 q_input,

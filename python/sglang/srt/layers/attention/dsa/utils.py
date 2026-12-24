@@ -690,6 +690,8 @@ def use_mx_indexer_logits() -> bool:
     return (
         is_cuda()
         and get_platform().is_sm100
+        # The MX prefill kernel rounds scores to BF16 before the top-k cutoff.
+        and not envs.SGLANG_OPT_GLM_LOOP_BATCH_INVARIANT.get()
         and not use_bf16_indexer_logits()
         and not _use_torch_mqa_logits()
         and not _is_dcp_active()

@@ -44,7 +44,9 @@ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 
 if TYPE_CHECKING:
+    from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
     from sglang.srt.layers.radix_attention import RadixAttention
+    from sglang.srt.layers.rotary_embedding.mrope import MRotaryEmbedding
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 # FlashMLA sparse instantiates its index width at a 2 * B_TOPK granularity.
@@ -395,35 +397,54 @@ def fused_h64_decode_applies(
     )
 
 
-def fused_h64_prep_applies(
-    backend,
+def defer_mrope(
+    backend: object,
     *,
     layer: RadixAttention,
     forward_batch: ForwardBatch,
     rows: int,
     positions: torch.Tensor,
-    rotary_emb,
+    rotary_emb: MRotaryEmbedding,
+    allow_cudnn: bool = False,
 ) -> bool:
-    """Whether forward_mla hands this decode call its q_pe and k_pe unrotated, for
-    ``FusedH64Prep`` to rotate, cast and store right before the fused 64-head decode."""
+    """Whether the decode backend can rotate Q and K when it writes the cache."""
     from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
 
-    k_scale = getattr(layer, "k_scale_float", None)
-    return (
+    if not (
         isinstance(backend, DeepseekSparseAttnBackend)
-        and backend.dsa_decode_impl == "trtllm"
+        and getattr(backend, "dsa_decode_impl", None) == "trtllm"
         and backend.hisparse_coordinator is None
-        and positions.ndim == 2
         and getattr(rotary_emb, "axis_map", None) is not None
-        and not rotary_emb.is_neox_style
-        and rotary_emb.rotary_dim == rotary_emb.head_size == 64
-        and fused_h64_decode_applies(
-            backend,
-            layer=layer,
-            forward_batch=forward_batch,
-            rows=rows,
-            k_scale=1.0 if k_scale is None else k_scale,
+        and not getattr(rotary_emb, "is_neox_style", True)
+        and getattr(rotary_emb, "rotary_dim", None) == 64
+        and getattr(rotary_emb, "head_size", None) == 64
+    ):
+        return False
+    if backend.loop_cudnn is not None:
+        return (
+            allow_cudnn
+            and forward_batch.forward_mode.is_decode()
+            and rows > 0
+            and backend.kv_cache_dtype == torch.bfloat16
+            and backend.attn_dcp_size == 1
+            and layer.v_head_dim == 512
+            and layer.head_dim == 576
+            and not getattr(rotary_emb, "_force_native", False)
+            and (
+                positions.shape == (3, rows)
+                or (
+                    positions.ndim == 1
+                    and rotary_emb._can_use_1d_triton(positions, rows)
+                )
+            )
         )
+    k_scale = getattr(layer, "k_scale_float", None)
+    return positions.ndim == 2 and fused_h64_decode_applies(
+        backend,
+        layer=layer,
+        forward_batch=forward_batch,
+        rows=rows,
+        k_scale=1.0 if k_scale is None else k_scale,
     )
 
 
@@ -559,13 +580,14 @@ def run_split_prep_with_wuk_bmm(
 
 
 @functools.cache
-def _row_write_probes(rows: int, nope_dim: int, rope_dim: int, device: torch.device):
-    """e4m3 stand-ins for one call's KV rows, compared by address only: their contents
-    never matter, so one pair per shape serves every layer and CUDA graph."""
-    fp8 = torch.float8_e4m3fn
+def _row_write_probes(
+    nope_dim: int, rope_dim: int, device: torch.device, dtype: torch.dtype
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """One row each to stand in for a call's KV rows, compared by address only: their
+    contents never matter, so one pair serves every batch size, layer and CUDA graph."""
     return (
-        torch.empty((rows, nope_dim), dtype=fp8, device=device),
-        torch.empty((rows, rope_dim), dtype=fp8, device=device),
+        torch.empty((1, nope_dim), dtype=dtype, device=device),
+        torch.empty((1, rope_dim), dtype=dtype, device=device),
     )
 
 
@@ -578,13 +600,16 @@ def _plain_row_write(
     nope_dim: int,
     rope_dim: int,
     device: torch.device,
+    dtype: torch.dtype = torch.float8_e4m3fn,
 ):
-    """The ``MLARowWrite`` the layer's store_mla resolves ``rows`` e4m3 rows to, when it
-    is one plain row scatter into a flat e4m3 buffer, else None."""
+    """Return the layer's write if it resolves to one flat row scatter."""
     from sglang.kernels.ops.kvcache.mla_buffer import capture_mla_row_writes
     from sglang.kernels.ops.kvcache.paged_rows import paged_layout
 
-    nope, rope = _row_write_probes(rows, nope_dim, rope_dim, device)
+    nope, rope = (
+        probe.expand(rows, -1)
+        for probe in _row_write_probes(nope_dim, rope_dim, device, dtype)
+    )
     with capture_mla_row_writes() as writes:
         backend.kv_layers.layer(layer.layer_id).store_mla(
             layer,
@@ -598,8 +623,9 @@ def _plain_row_write(
     if (
         w is not None
         and w.cache_k_nope.data_ptr() == nope.data_ptr()
+        and w.cache_k_rope is not None
         and w.cache_k_rope.data_ptr() == rope.data_ptr()
-        and w.kv_buffer.element_size() == 1
+        and w.kv_buffer.element_size() == nope.element_size()
         and w.kv_buffer.dim() <= 3
         and paged_layout(w.kv_buffer) is None
     ):
@@ -607,12 +633,56 @@ def _plain_row_write(
     return None
 
 
+def run_cudnn_decode_prep(
+    backend: DeepseekSparseAttnBackend,
+    *,
+    layer: RadixAttention,
+    forward_batch: ForwardBatch,
+    q_nope: torch.Tensor,
+    q_pe: torch.Tensor,
+    k_nope: torch.Tensor,
+    k_pe: torch.Tensor,
+    loop_mrope: tuple,
+) -> Optional[torch.Tensor]:
+    """Rotate, scatter KV and assemble Q, or return None without writing."""
+    from sglang.kernels.ops.attention import set_mla_kv_concat_q as fused
+
+    if (
+        q_nope.ndim != 3
+        or q_nope.shape[1] != layer.tp_q_head_num
+        or k_nope.ndim not in (2, 3)
+        or k_pe.ndim not in (2, 3)
+    ):
+        return None
+    w = _plain_row_write(
+        backend,
+        layer=layer,
+        forward_batch=forward_batch,
+        rows=q_nope.shape[0],
+        nope_dim=512,
+        rope_dim=64,
+        device=q_nope.device,
+        dtype=torch.bfloat16,
+    )
+    if w is None:
+        return None
+    kv = w.kv_buffer.squeeze(1) if w.kv_buffer.ndim == 3 else w.kv_buffer
+    args = (kv, w.loc, k_nope.squeeze(1), k_pe.squeeze(1), q_nope, q_pe)
+    if not fused.covered(*args, mrope=loop_mrope):
+        return None
+    return fused.set_mla_kv_concat_q(
+        *args, mrope=loop_mrope, skip_loc=w.reserved_skip_index
+    )
+
+
 def rotate_deferred_mrope(loop_mrope, q_rope, k_rope):
     """``(q_rope, k_rope)`` rotated by the MRoPE forward_mla deferred, on a call that
-    does not run ``FusedH64Prep``."""
+    does not run fused preparation."""
     if loop_mrope is None:
         return q_rope, k_rope
     rotary_emb, positions = loop_mrope
+    if positions.ndim == 1:
+        positions = positions.expand(3, -1)
     return rotary_emb.forward_triton(positions, q_rope, k_rope)
 
 

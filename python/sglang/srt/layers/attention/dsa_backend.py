@@ -5798,7 +5798,7 @@ class DeepseekSparseAttnBackend(
         """Forward using TRT-LLM sparse MLA kernel, or Prims-TS with use_prims_ts.
 
         ``loop_mrope`` = ``(rotary_emb, positions)`` when forward_mla left q_rope and
-        k_rope unrotated (``dsa_loop.fused_h64_prep_applies``)."""
+        k_rope unrotated (``dsa_loop.defer_mrope``)."""
         cp_store_cache_loc = None
 
         metadata = self.forward_metadata
@@ -5829,7 +5829,20 @@ class DeepseekSparseAttnBackend(
                     k_pe=k_rope.squeeze(1),
                     loop_mrope=loop_mrope,
                 )
-            if prep is None:
+            elif self.loop_cudnn is not None and save_kv_cache:
+                query = dsa_loop.run_cudnn_decode_prep(
+                    self,
+                    layer=layer,
+                    forward_batch=forward_batch,
+                    q_nope=q,
+                    q_pe=q_rope,
+                    k_nope=k,
+                    k_pe=k_rope,
+                    loop_mrope=loop_mrope,
+                )
+                if query is not None:
+                    q, q_rope, save_kv_cache = query, None, False
+            if prep is None and q_rope is not None:
                 q_rope, k_rope = dsa_loop.rotate_deferred_mrope(
                     loop_mrope, q_rope, k_rope
                 )

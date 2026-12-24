@@ -21,6 +21,49 @@
 
 namespace sglang {
 
+struct MlaMropeParams {
+  // Two bits per adjacent pair select its position axis (t, h, w).
+  const bf16_t* __restrict__ cos_sin;
+  const int64_t* __restrict__ positions;
+  int64_t positions_stride;
+  uint64_t axis_bits;
+};
+
+template <bool kMrope>
+inline MlaMropeParams mla_mrope_params(
+    tvm::ffi::Optional<tvm::ffi::TensorView> cos_sin,
+    tvm::ffi::Optional<tvm::ffi::TensorView> positions,
+    int64_t axis_bits,
+    host::SymbolicSize& batch,
+    host::SymbolicDevice& device) {
+  using namespace host;
+  CHECK_HOST(cos_sin.has_value() == kMrope && positions.has_value() == kMrope)
+      << "cos_sin and positions go with kMrope";
+  if constexpr (!kMrope) return {};
+  TensorMatcher({-1, 64}).with_dtype<bf16_t>().with_device(device).verify(cos_sin.value());
+  TensorMatcher({3, batch}).with_strides({-1, 1}).with_dtype<int64_t>().with_device(device).verify(positions.value());
+  return {
+      .cos_sin = static_cast<const bf16_t*>(cos_sin.value().data_ptr()),
+      .positions = static_cast<const int64_t*>(positions.value().data_ptr()),
+      .positions_stride = positions.value().stride(0),
+      .axis_bits = static_cast<uint64_t>(axis_bits),
+  };
+}
+
+// Match Triton's BF16 axis sum (including signed zero) and round one product before each FMA.
+template <bool kMrope>
+SGL_DEVICE bf16x2_t
+load_rope_pair(const MlaMropeParams& params, const bf16_t* rope_row, uint32_t token, uint32_t lane) {
+  const bf16x2_t x = reinterpret_cast<const bf16x2_t*>(rope_row)[lane];
+  if constexpr (!kMrope) return x;
+  const uint32_t axis = static_cast<uint32_t>(params.axis_bits >> (2 * lane)) & 3u;
+  const bf16_t* cache = params.cos_sin + params.positions[axis * params.positions_stride + token] * 64;
+  const bf16_t c = cache[lane], s = cache[32 + lane], zero = __float2bfloat16(0.f);
+  const bf16_t cs = __hadd(__hadd(axis == 0 ? c : zero, axis == 1 ? c : zero), axis == 2 ? c : zero);
+  const bf16_t sn = __hadd(__hadd(axis == 0 ? s : zero, axis == 1 ? s : zero), axis == 2 ? s : zero);
+  return __halves2bfloat162(__hfma(cs, x.x, __hneg(__hmul_rn(sn, x.y))), __hfma(sn, x.x, __hmul_rn(cs, x.y)));
+}
+
 struct SetMlaKVConcatQParams {
   // KV scatter side (byte-typed: dtype-agnostic row copies).
   const void* __restrict__ k_nope;
@@ -43,9 +86,11 @@ struct SetMlaKVConcatQParams {
   int32_t qr_stride_1;
   int64_t qo_stride_0;
   int32_t qo_stride_1;
+  int64_t skip_loc;
+  MlaMropeParams mrope;
 };
 
-template <int64_t kNopeBytes, int64_t kRopeBytes, int kNumWarps, bool kUsePDL, typename TLoc>
+template <int64_t kNopeBytes, int64_t kRopeBytes, int kNumWarps, bool kUsePDL, typename TLoc, bool kMrope>
 __global__ void set_mla_kv_concat_q_kernel(const __grid_constant__ SetMlaKVConcatQParams params) {
   using namespace device;
   static_assert((kNopeBytes + kRopeBytes) % 16 == 0, "TMA bulk store requires total row to be 16-byte aligned");
@@ -63,18 +108,27 @@ __global__ void set_mla_kv_concat_q_kernel(const __grid_constant__ SetMlaKVConca
     // --- KV scatter role: one warp per token (16B per lane load / store) ---
     const uint32_t item_id = flat_warp;
     const auto loc = static_cast<const TLoc*>(params.loc)[item_id];
+    if (loc == params.skip_loc) {
+      PDLTriggerSecondary<kUsePDL>();
+      return;
+    }
 
     const auto nope_src = pointer::offset(params.k_nope, item_id * params.stride_nope_bytes);
     const auto rope_src = pointer::offset(params.k_rope, item_id * params.stride_rope_bytes);
 
-    using enum warp::LoadStorePattern::type;
-    const auto nope = warp::load_bytes<kNopeBytes, WARP_UNIFORM_16B>(nope_src);
-    const auto rope = warp::load_bytes<kRopeBytes, WARP_UNIFORM_16B>(rope_src);
-
     const auto nope_dst = pointer::offset(params.kv_buffer, loc * params.stride_buffer_bytes);
     const auto rope_dst = pointer::offset(nope_dst, kNopeBytes);
+
+    using enum warp::LoadStorePattern::type;
+    const auto nope = warp::load_bytes<kNopeBytes, WARP_UNIFORM_16B>(nope_src);
+    if constexpr (kMrope) {
+      const auto rope = load_rope_pair<true>(params.mrope, static_cast<const bf16_t*>(rope_src), item_id, lane_id);
+      reinterpret_cast<bf16x2_t*>(rope_dst)[lane_id] = rope;
+    } else {
+      const auto rope = warp::load_bytes<kRopeBytes, WARP_UNIFORM_16B>(rope_src);
+      warp::store_bytes<kRopeBytes, WARP_UNIFORM_16B>(rope_dst, rope);
+    }
     warp::store_bytes<kNopeBytes, WARP_UNIFORM_16B>(nope_dst, nope);
-    warp::store_bytes<kRopeBytes, WARP_UNIFORM_16B>(rope_dst, rope);
   } else if (flat_warp - params.batch_size < params.num_q_items) {
     // --- Q concat role: one warp per (token, head) row ---
     const uint32_t q_item = flat_warp - params.batch_size;
@@ -85,7 +139,7 @@ __global__ void set_mla_kv_concat_q_kernel(const __grid_constant__ SetMlaKVConca
     constexpr int kAVecElems = static_cast<int>(sizeof(ABufType) / sizeof(bf16_t));
     constexpr int kANumUnroll = kQNopeDim / (kAVecElems * kWarpThreads);
     static_assert(kANumUnroll * kAVecElems * kWarpThreads == kQNopeDim, "nope dim must fill whole int4 warp rounds");
-    using BBufType = int;
+    using BBufType = bf16x2_t;
     constexpr int kBVecElems = static_cast<int>(sizeof(BBufType) / sizeof(bf16_t));
     static_assert(kBVecElems * kWarpThreads == kQRopeDim, "rope dim must be exactly one int warp round");
 
@@ -98,7 +152,7 @@ __global__ void set_mla_kv_concat_q_kernel(const __grid_constant__ SetMlaKVConca
     for (int i = 0; i < kANumUnroll; ++i) {
       a_buf[i] = reinterpret_cast<const ABufType*>(a_row)[i * kWarpThreads + lane_id];
     }
-    const BBufType b_buf = reinterpret_cast<const BBufType*>(b_row)[lane_id];
+    const auto b_buf = load_rope_pair<kMrope>(params.mrope, b_row, idx_0, lane_id);
 
 #pragma unroll
     for (int i = 0; i < kANumUnroll; ++i) {
@@ -110,7 +164,7 @@ __global__ void set_mla_kv_concat_q_kernel(const __grid_constant__ SetMlaKVConca
   PDLTriggerSecondary<kUsePDL>();
 }
 
-template <int64_t kNopeBytes, int64_t kRopeBytes, bool kUsePDL>
+template <int64_t kNopeBytes, int64_t kRopeBytes, bool kUsePDL, bool kMrope>
 struct SetMlaKVConcatQKernel {
   static_assert(kNopeBytes > 0 && kNopeBytes % 4 == 0, "kNopeBytes must be a positive multiple of 4");
   static_assert(kRopeBytes > 0 && kRopeBytes % 4 == 0, "kRopeBytes must be a positive multiple of 4");
@@ -121,7 +175,7 @@ struct SetMlaKVConcatQKernel {
   static constexpr int64_t kQRopeDim = kRopeBytes / static_cast<int64_t>(sizeof(bf16_t));
 
   template <int kNumWarps, typename TLoc>
-  static constexpr auto kernel = set_mla_kv_concat_q_kernel<kNopeBytes, kRopeBytes, kNumWarps, kUsePDL, TLoc>;
+  static constexpr auto kernel = set_mla_kv_concat_q_kernel<kNopeBytes, kRopeBytes, kNumWarps, kUsePDL, TLoc, kMrope>;
 
   static void
   run(tvm::ffi::TensorView kv_buffer,
@@ -131,7 +185,11 @@ struct SetMlaKVConcatQKernel {
       tvm::ffi::TensorView q_nope,
       tvm::ffi::TensorView q_rope,
       tvm::ffi::TensorView q_out,
-      int64_t num_warps_per_block) {
+      int64_t num_warps_per_block,
+      int64_t skip_loc,
+      tvm::ffi::Optional<tvm::ffi::TensorView> cos_sin,
+      tvm::ffi::Optional<tvm::ffi::TensorView> positions,
+      int64_t axis_bits) {
     using namespace host;
 
     auto B = SymbolicSize{"batch_size"};
@@ -233,6 +291,7 @@ struct SetMlaKVConcatQKernel {
 
     const uint32_t batch = static_cast<uint32_t>(B.unwrap());
     const uint32_t num_heads = static_cast<uint32_t>(H.unwrap());
+    const auto mrope = mla_mrope_params<kMrope>(cos_sin, positions, axis_bits, B, device);
     if (batch == 0) return;
 
     const auto params = SetMlaKVConcatQParams{
@@ -255,6 +314,8 @@ struct SetMlaKVConcatQKernel {
         .qr_stride_1 = static_cast<int32_t>(S1_qr.unwrap()),
         .qo_stride_0 = S0_qo.unwrap(),
         .qo_stride_1 = static_cast<int32_t>(S1_qo.unwrap()),
+        .skip_loc = skip_loc,
+        .mrope = mrope,
     };
 
     const auto use_int32 = loc_dtype.is_type<int32_t>();
@@ -326,12 +387,7 @@ struct SetMlaKVConcatQFp8Params {
   int32_t qo_stride_1;
   // KV rows whose loc equals skip_loc are not written (-1: every row is).
   int64_t skip_loc;
-  // With kMrope: MRoPE rotates both RoPE parts before the cast; adjacent pairs (2 j, 2 j + 1), so lane j of a
-  // warp holds pair j. axis_bits bits 2 j .. 2 j + 1 name the axis (t, h, w) whose position rotates pair j.
-  const bf16_t* __restrict__ cos_sin;     // [positions, 64]: cos of pair j at j, sin at 32 + j
-  const int64_t* __restrict__ positions;  // [3, batch_size]
-  int64_t positions_stride;
-  uint64_t axis_bits;
+  MlaMropeParams mrope;
 };
 
 // Native packed E4M3 conversion: clamp overflow/infinity to +/-448, preserve NaN.
@@ -347,26 +403,6 @@ SGL_DEVICE uint2 bf16x8_to_fp8x8(const int4 v) {
   out.x = static_cast<uint32_t>(bf16x2_to_fp8x2(p[0])) | (static_cast<uint32_t>(bf16x2_to_fp8x2(p[1])) << 16);
   out.y = static_cast<uint32_t>(bf16x2_to_fp8x2(p[2])) | (static_cast<uint32_t>(bf16x2_to_fp8x2(p[3])) << 16);
   return out;
-}
-
-// Lane `lane`'s RoPE pair of token `token` in e4m3. With kMrope it is first rotated as the Triton MRoPE
-// (_triton_mrope_forward_fused) rotates it, bit for bit: cos and sin summed over the three axes in bf16 with zeros
-// off the pair's axis, then xe cos - xo sin and xo cos + xe sin, each one bf16 fma over the other product rounded.
-template <bool kMrope>
-SGL_DEVICE uint16_t
-rope_pair_to_fp8x2(const SetMlaKVConcatQFp8Params& params, const bf16_t* rope_row, uint32_t token, uint32_t lane) {
-  const bf16x2_t x = reinterpret_cast<const bf16x2_t*>(rope_row)[lane];
-  if constexpr (kMrope) {
-    const uint32_t axis = static_cast<uint32_t>(params.axis_bits >> (2 * lane)) & 3u;
-    const bf16_t* cache = params.cos_sin + params.positions[axis * params.positions_stride + token] * kFp8RopeDim;
-    const bf16_t c = cache[lane], s = cache[kFp8RopeDim / 2 + lane], zero = __float2bfloat16(0.f);
-    const bf16_t cs = __hadd(__hadd(axis == 0 ? c : zero, axis == 1 ? c : zero), axis == 2 ? c : zero);
-    const bf16_t sn = __hadd(__hadd(axis == 0 ? s : zero, axis == 1 ? s : zero), axis == 2 ? s : zero);
-    return bf16x2_to_fp8x2(
-        __halves2bfloat162(__hfma(cs, x.x, __hneg(__hmul_rn(sn, x.y))), __hfma(sn, x.x, __hmul_rn(cs, x.y))));
-  } else {
-    return bf16x2_to_fp8x2(x);
-  }
 }
 
 template <int kNumWarps, bool kUsePDL, typename TLoc, bool kMrope, bool kTriggerFirst>
@@ -399,7 +435,7 @@ __global__ void set_mla_kv_concat_q_fp8_kernel(const __grid_constant__ SetMlaKVC
     const bf16_t* nope_src = params.k_nope + item_id * params.stride_nope;
     const bf16_t* rope_src = params.k_rope + item_id * params.stride_rope;
     // Issued first: with kMrope its cos and sin wait for the position, and the nope loads overlap that.
-    const uint16_t rope_fp8 = rope_pair_to_fp8x2<kMrope>(params, rope_src, item_id, lane_id);
+    const uint16_t rope_fp8 = bf16x2_to_fp8x2(load_rope_pair<kMrope>(params.mrope, rope_src, item_id, lane_id));
 
     // nope: 512 bf16 -> 512 fp8; 16 elems/lane (2 int4 loads -> 1 int4 store).
     {
@@ -437,7 +473,7 @@ __global__ void set_mla_kv_concat_q_fp8_kernel(const __grid_constant__ SetMlaKVC
     const bf16_t* a_row = params.q_nope + idx_0 * params.qn_stride_0 + idx_1 * params.qn_stride_1;
     const bf16_t* b_row = params.q_rope + idx_0 * params.qr_stride_0 + idx_1 * params.qr_stride_1;
     uint8_t* o_row = params.q_out + idx_0 * params.qo_stride_0 + idx_1 * params.qo_stride_1;
-    const uint16_t rope_fp8 = rope_pair_to_fp8x2<kMrope>(params, b_row, idx_0, lane_id);
+    const uint16_t rope_fp8 = bf16x2_to_fp8x2(load_rope_pair<kMrope>(params.mrope, b_row, idx_0, lane_id));
 
     {
       const int4* src = reinterpret_cast<const int4*>(a_row);
@@ -567,19 +603,7 @@ struct SetMlaKVConcatQFp8Kernel {
 
     const uint32_t batch = static_cast<uint32_t>(B.unwrap());
     const uint32_t num_heads = static_cast<uint32_t>(H.unwrap());
-    CHECK_HOST(cos_sin.has_value() == kMrope && positions.has_value() == kMrope)
-        << "cos_sin and positions go with kMrope";
-    if constexpr (kMrope) {
-      TensorMatcher({-1, kFp8RopeDim})  //
-          .with_dtype<bf16_t>()
-          .with_device(device)
-          .verify(cos_sin.value());
-      TensorMatcher({3, B})  //
-          .with_strides({-1, 1})
-          .with_dtype<int64_t>()
-          .with_device(device)
-          .verify(positions.value());
-    }
+    const auto mrope = mla_mrope_params<kMrope>(cos_sin, positions, axis_bits, B, device);
     if (batch == 0) return;
 
     const auto params = SetMlaKVConcatQFp8Params{
@@ -605,10 +629,7 @@ struct SetMlaKVConcatQFp8Kernel {
         .qo_stride_0 = S0_qo.unwrap(),
         .qo_stride_1 = static_cast<int32_t>(S1_qo.unwrap()),
         .skip_loc = skip_loc,
-        .cos_sin = kMrope ? static_cast<const bf16_t*>(cos_sin.value().data_ptr()) : nullptr,
-        .positions = kMrope ? static_cast<const int64_t*>(positions.value().data_ptr()) : nullptr,
-        .positions_stride = kMrope ? positions.value().stride(0) : 0,
-        .axis_bits = static_cast<uint64_t>(axis_bits),
+        .mrope = mrope,
     };
 
     const auto use_int32 = loc_dtype.is_type<int32_t>();

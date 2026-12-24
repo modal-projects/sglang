@@ -37,6 +37,10 @@ import triton
 import triton.language as tl
 from torch.utils.weak import WeakIdKeyDictionary
 
+from sglang.kernels.ops.communication.all_to_all_push import (
+    all_to_all_push,
+    get_all_to_all_push_module,
+)
 from sglang.srt.configs.glm_loop import resolve_glm_loop_layout
 from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
     MultimemAllGatherer,
@@ -231,6 +235,7 @@ class LoopCudnnAttention:
         self._backend = backend
         self._group = group
         self._exchange = None
+        self._push_comm = None
         heads = NUM_HEADS // group.world_size
         self._local_heads = slice(
             group.rank_in_group * heads, (group.rank_in_group + 1) * heads
@@ -269,6 +274,14 @@ class LoopCudnnAttention:
             attention._exchange.reserve(
                 SPLIT_MAX_ROWS, head_bytes * 576, head_bytes * 512, backend.device
             )
+        ca = attention._group.ca_comm
+        comm = None if ca is None or ca.disabled else getattr(ca, "obj", None)
+        plane = getattr(comm, "push", None)
+        query_bytes = backend.local_num_q_heads * 576 * torch.bfloat16.itemsize
+        capacity = REPLICATED_MAX_ROWS * query_bytes
+        if plane is not None and plane.slot_bytes >= capacity:
+            attention._push_comm = comm
+            get_all_to_all_push_module(comm.world_size)
         if get_parallel().tp_group.ranks == attention._group.ranks:
             attention._gather_heads = MultimemAllGatherer(
                 recommended_max_tokens(include_prefill=False, floor=REPLICATED_MAX_ROWS)
@@ -287,11 +300,12 @@ class LoopCudnnAttention:
         )
         logger.info(
             "GLM LoopLM attention uses cuDNN frontend %s with CuTe DSL %s "
-            "and Triton for small decode batches; "
-            "query exchange: %s",
+            "and Triton for small decode batches. "
+            "Prefill exchange %s, small decode push available %s",
             CUDNN_FRONTEND_VERSION,
             importlib.metadata.version("nvidia-cutlass-dsl"),
             "NCCL" if attention._exchange is None else "peer push",
+            attention._push_comm is not None,
         )
         return attention
 
@@ -346,11 +360,23 @@ class LoopCudnnAttention:
             and rows >= 2 * self._group.world_size
             and rows % self._group.world_size == 0
         )
+        push = (
+            self._push_comm is not None
+            and forward_batch.forward_mode.is_decode()
+            and rows <= REPLICATED_MAX_ROWS
+        )
         if not even_split and (
             rows <= REPLICATED_MAX_ROWS or torch.cuda.is_current_stream_capturing()
         ):
-            out = attend(self._all_heads(query), slice(0, rows))
+            all_heads = (
+                self._push_q(query, rows, peer_row_stride=0)
+                if push
+                else self._all_heads(query)
+            )
+            out = attend(all_heads, slice(0, rows))
             return out[:, self._local_heads].contiguous()
+        if push:
+            return self._attend_pushed(query, attend)
         if rows <= SPLIT_MAX_ROWS:
             return self._attend_split(query, 0, rows, attend)
         out = query.new_empty((rows, query.shape[1], 512))
@@ -365,6 +391,33 @@ class LoopCudnnAttention:
         rows, heads, dim = query.shape
         flat = query.contiguous().view(rows, heads * dim)
         return self._gather_heads(flat).view(rows, NUM_HEADS, dim)
+
+    def _push_q(
+        self, query: torch.Tensor, count: int, *, peer_row_stride: int
+    ) -> torch.Tensor:
+        return all_to_all_push(
+            self._push_comm,
+            query.contiguous(),
+            (count, NUM_HEADS, query.shape[2]),
+            rows=count,
+            source=(peer_row_stride, 1),
+            target=(1, self._group.world_size),
+        )
+
+    def _attend_pushed(self, query: torch.Tensor, attend) -> torch.Tensor:
+        rows, heads, _ = query.shape
+        world = self._group.world_size
+        count = rows // world
+        first = self._group.rank_in_group * count
+        all_heads = self._push_q(query, count, peer_row_stride=count)
+        return all_to_all_push(
+            self._push_comm,
+            attend(all_heads, slice(first, first + count)).contiguous(),
+            (rows, heads, 512),
+            rows=count,
+            source=(1, world),
+            target=(count, 1),
+        )
 
     def _window(
         self,

@@ -168,6 +168,17 @@ class Group:
         return result
 
 
+def all_to_all_push(group, x, shape, *, rows, source, target):
+    out = torch.full(shape, torch.nan, dtype=x.dtype)
+    grid = out.view(WORLD * rows, -1)
+    blocks = group.ranks.swap(group.rank_in_group, x.view(-1, grid.shape[1]))
+    for peer in range(WORLD):
+        for row in range(rows):
+            start = group.rank_in_group * source[0] + row * source[1]
+            grid[peer * target[0] + row * target[1]] = blocks[peer][start]
+    return out
+
+
 def all_to_all_single(output, source, group):
     blocks = group.ranks.swap(group.rank_in_group, source.chunk(WORLD))
     output.copy_(torch.cat([block[group.rank_in_group] for block in blocks]))
@@ -176,7 +187,7 @@ def all_to_all_single(output, source, group):
 class Fixture:
     """Requests whose KV is scattered over a full pool and a window pool."""
 
-    def __init__(self, prefix, extend, *, decode=False):
+    def __init__(self, prefix, extend, *, decode=False, top_k=TOP_K):
         generator = torch.Generator().manual_seed(7)
         self.lengths = [p + e for p, e in zip(prefix, extend)]
         slots = sum(self.lengths) + 1
@@ -217,10 +228,10 @@ class Fixture:
         ]
         self.q = noise(len(self.queries), 64, 576, spread=2.0)
         chosen = [
-            torch.randperm(position + 1, generator=generator)[:TOP_K].tolist()
+            torch.randperm(position + 1, generator=generator)[:top_k].tolist()
             for _, position in self.queries
         ]
-        self.selected = torch.full((len(chosen), TOP_K), -1, dtype=torch.int32)
+        self.selected = torch.full((len(chosen), top_k), -1, dtype=torch.int32)
         for row, (positions, (request, _)) in enumerate(zip(chosen, self.queries)):
             self.selected[row, : len(positions)] = self.request_slots[
                 request, positions
@@ -266,7 +277,7 @@ class Fixture:
             )
         return torch.cat(out)
 
-    def attention(self, group, exchange):
+    def attention(self, group, exchange, push_comm=None):
         backend = SimpleNamespace(
             device="cpu",
             runner_ids=None,
@@ -289,6 +300,7 @@ class Fixture:
             group=group,
         )
         attention._exchange = exchange
+        attention._push_comm = push_comm
         for request, slots in enumerate(self.request_slots):
             length = self.lengths[request]
             attention._slot_position[slots[:length].long()] = torch.arange(length).int()
@@ -303,9 +315,13 @@ class Fixture:
 
         def rank_outputs(rank):
             group = Group(ranks, rank)
-            attention = self.attention(group, group if route == "push" else None)
+            attention = self.attention(
+                group,
+                None if route in ("gather", "nccl") else group,
+                group if route == "all-to-all" else None,
+            )
             # No sampler rank promises an order inside the Top-K.
-            shuffled = selected[:, torch.randperm(TOP_K)]
+            shuffled = selected[:, torch.randperm(selected.shape[1])]
             return [
                 attention.forward(
                     layer=SimpleNamespace(
@@ -333,6 +349,7 @@ def cpu_kernels(monkeypatch):
     monkeypatch.setattr(loop_cudnn, "sparse_attention", reference_kernel)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(torch.distributed, "all_to_all_single", all_to_all_single)
+    monkeypatch.setattr(loop_cudnn, "all_to_all_push", all_to_all_push)
     monkeypatch.setattr(
         dsa_backend,
         "swap_leading_dims",
@@ -358,8 +375,10 @@ def test_packed_prefill_matches_one_64_head_call(monkeypatch, packed, route, chu
         assert torch.equal(got, want)
 
 
-def test_decode_ignores_other_rows_and_zeroes_padding():
-    fixture = Fixture(prefix=[250, 3, 129], extend=[1, 1, 1], decode=True)
+@pytest.mark.parametrize("route", ["gather", "all-to-all"])
+@pytest.mark.parametrize("top_k", [TOP_K, 2048])
+def test_decode_ignores_other_rows_and_zeroes_padding(route, top_k):
+    fixture = Fixture(prefix=[250, 3, 129], extend=[1, 1, 1], decode=True, top_k=top_k)
     expected = [fixture.expected(layer_id) for layer_id in range(3)]
     batch = SimpleNamespace(**vars(fixture.batch))
     batch.req_pool_indices = torch.tensor([0, 1, 2, 0])
@@ -367,17 +386,25 @@ def test_decode_ignores_other_rows_and_zeroes_padding():
     batch.out_cache_loc = torch.cat((fixture.batch.out_cache_loc, torch.zeros(1).int()))
     q = torch.cat((fixture.q, fixture.q[:1]))
     selected = torch.cat((fixture.selected, fixture.selected[:1]))
-    for got, want in zip(fixture.run("gather", batch, q, selected), expected):
+    for got, want in zip(fixture.run(route, batch, q, selected), expected):
         assert torch.equal(got[:3], want)
         assert torch.count_nonzero(got[3]) == 0
 
 
-def test_split_decode_reuses_the_workspace_during_capture(monkeypatch):
+@pytest.mark.parametrize("route", ["push", "all-to-all"])
+def test_split_decode_reuses_the_workspace_during_capture(monkeypatch, route):
     batch = 2 * WORLD
     fixture = Fixture(prefix=[129] * batch, extend=[1] * batch, decode=True)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    for layer, got in enumerate(fixture.run("push")):
+    for layer, got in enumerate(fixture.run(route)):
         assert torch.equal(got, fixture.expected(layer))
+
+
+def test_prefill_keeps_its_exchange(monkeypatch, packed):
+    fixture, expected = packed
+    monkeypatch.setattr(loop_cudnn, "all_to_all_push", None)
+    for got, want in zip(fixture.run("all-to-all"), expected):
+        assert torch.equal(got, want)
 
 
 def test_a_rank_cannot_attend_its_own_heads_alone(packed):

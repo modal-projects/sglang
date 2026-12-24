@@ -228,9 +228,17 @@ class IPCManager(tvm_ffi.Object):
 SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 
+def get_all_reduce_module(
+    dtype: torch.dtype, world_size: int, *, signed_zero: bool = False
+) -> Module:
+    return _all_reduce_module(dtype, world_size, signed_zero)
+
+
 @cache_once
-def get_all_reduce_module(dtype: torch.dtype, world_size: int) -> Module:
-    args = make_cpp_args(dtype, world_size, is_arch_support_pdl())
+def _all_reduce_module(
+    dtype: torch.dtype, world_size: int, signed_zero: bool
+) -> Module:
+    args = make_cpp_args(dtype, world_size, is_arch_support_pdl(), signed_zero)
     wrappers = [("all_reduce", f"AllReduceKernel<{args}>::run")]
     flags = []
     if torch.version.hip and torch.cuda.get_device_properties().gcnArchName.startswith(
@@ -260,8 +268,11 @@ def custom_all_reduce(
     *,
     graph_params: torch.Tensor | None = None,
     use_multicast: bool = False,
+    signed_zero: bool = False,
 ) -> torch.Tensor:
-    module = get_all_reduce_module(input.dtype, comm.world_size)
+    module = get_all_reduce_module(
+        input.dtype, comm.world_size, signed_zero=signed_zero
+    )
     result = module.all_reduce(comm, input, algo.algo_name, graph_params, use_multicast)
     # Already a torch.Tensor once tvm-ffi loads torch's DLPack exchange API;
     # re-wrapping it is a pure round trip (~15 us per call on GB300).

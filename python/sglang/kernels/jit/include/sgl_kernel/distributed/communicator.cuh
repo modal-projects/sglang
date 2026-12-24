@@ -214,6 +214,42 @@ struct LamportTrait {
       ptr[i] = 0;
     }
   }
+
+  SGL_DEVICE static void encode(void* val) {
+    clear_pos_zero(val);
+  }
+  SGL_DEVICE static void decode(void*) {}
+};
+
+/**
+ * \brief `LamportTrait` over N bf16 elements that keeps the sign of zero.
+ *
+ * XOR moves the empty marker from +0.0 to a pair of signalling NaNs (0x7f81).
+ * Quiet that pair before encoding. Every finite word, including either sign of zero,
+ * must be encoded once before the store and decoded once after the poll.
+ */
+template <uint32_t N>
+struct SignedZeroLamportTrait : LamportTrait<bf16_t, N, /*kAtom=*/4> {
+  using Base = LamportTrait<bf16_t, N, /*kAtom=*/4>;
+  using Packed = typename Base::Packed;
+  static constexpr Packed kMask = 0x7f817f81u;
+  static constexpr Packed kQuietNaNs = 0x7fc17fc1u;
+
+  SGL_DEVICE static void encode(void* val) {
+    const auto ptr = static_cast<Packed*>(val);
+#pragma unroll
+    for (uint32_t i = 0; i < Base::kNumPacked; ++i) {
+      ptr[i] = (ptr[i] == kMask ? kQuietNaNs : ptr[i]) ^ kMask;
+    }
+  }
+
+  SGL_DEVICE static void decode(void* val) {
+    const auto ptr = static_cast<Packed*>(val);
+#pragma unroll
+    for (uint32_t i = 0; i < Base::kNumPacked; ++i) {
+      ptr[i] ^= kMask;
+    }
+  }
 };
 
 /**

@@ -17,7 +17,8 @@ template <
     bool kUsePDL,
     bool kTwoShot,
     bool kFp8G128,
-    bool kMxfp8G32 = false>
+    bool kMxfp8G32 = false,
+    bool kOrdered = false>
 void all_reduce_residual_norm(
     CommunicatorRef comm,
     TensorView out,
@@ -30,7 +31,7 @@ void all_reduce_residual_norm(
     Optional<TensorView> scales) {
   using Launcher = PushLauncher<kWorldSize, kHiddenSize, kClusterSize, kUsePDL, kTwoShot>;
   using Pro = Load;
-  using Epi = ResidualRMSNorm<kHiddenSize, kFp8G128, kMxfp8G32>;
+  using Epi = ResidualRMSNorm<kHiddenSize, kFp8G128, kMxfp8G32, kOrdered>;
   CallShape shape;
   const auto pro = Pro::make_params(shape, partial, kHiddenSize);
   const auto epi = Epi::make_params(shape, out, residual, residual_out, norm_weight, eps, quantized, scales);

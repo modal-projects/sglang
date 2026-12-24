@@ -33,6 +33,7 @@ from sglang.srt.batch_overlap.two_batch_overlap import (
     model_forward_stages,
 )
 from sglang.srt.configs.glm5_next import Glm5NextConfig, Glm5NextTextConfig
+from sglang.srt.configs.glm_loop import is_glm_loop_config
 from sglang.srt.configs.mamba_utils import mamba2_state_dtype
 from sglang.srt.configs.model_config import dsa_layer_skips_topk, is_deepseek_dsa
 from sglang.srt.distributed.utils import divide
@@ -419,28 +420,37 @@ class _KdaFp8LinearMethod(Fp8LinearMethod):
 _PUSH_AR_MAX_ROWS = 28
 _PUSH_AR_MULTINODE_MAX_ROWS = 64
 _PUSH_AR_MAX_FINALIZE_ROWS = 64
+_PUSH_AR_ORDERED_MAX_ROWS = 128
 _FP8_INPUT_MIN_ROWS = 8
 # SMs the decode shared expert runs on beside MegaMoE (SM107 DEP8).
 _MEGA_MOE_SHARED_EXPERT_SMS = 16
 _PUSH_AR_MULTINODE_TWO_SHOT_MIN_ROWS = 32
 
 
-def _push_ar_comm_disabled() -> bool:
+def _uses_ordered_boundary(config) -> bool:
+    return (
+        envs.SGLANG_OPT_GLM_LOOP_BATCH_INVARIANT.get()
+        and is_glm_loop_config(config)
+        and config.hidden_size == 6144
+    )
+
+
+def _push_ar_comm_disabled(ordered: bool = False) -> bool:
     if not get_context().is_config_namespace_published("exec"):
         return False
     comm = get_exec().comm
     return bool(
         comm.disable_custom_all_reduce
-        or comm.enforce_disable_flashinfer_allreduce_fusion
+        or (comm.enforce_disable_flashinfer_allreduce_fusion and not ordered)
     )
 
 
-def _uses_push_ar_fusion() -> bool:
+def _uses_push_ar_fusion(ordered: bool = False) -> bool:
     """Fuse the decode TP boundaries into one push-plane kernel each on Blackwell."""
     return (
         get_platform().is_sm100
         and get_parallel().tp_size > 1
-        and not _push_ar_comm_disabled()
+        and not _push_ar_comm_disabled(ordered)
         and push_plane_fusion_supported()
     )
 
@@ -1233,10 +1243,12 @@ class Glm5NextDecoderLayer(nn.Module):
             moe=self.mlp,
         )
         fusion_options = {}
-        if _uses_push_ar_fusion() and not is_nextn and not config.mhc:
+        ordered = _uses_ordered_boundary(config)
+        if _uses_push_ar_fusion(ordered) and not is_nextn and not config.mhc:
             fusion_options["fusions"] = CustomAllReduceFusion(
                 hidden_size=config.hidden_size,
-                max_rows=_PUSH_AR_MAX_ROWS,
+                max_rows=_PUSH_AR_ORDERED_MAX_ROWS if ordered else _PUSH_AR_MAX_ROWS,
+                ordered_mxfp8=ordered,
                 multinode_max_rows=_PUSH_AR_MULTINODE_MAX_ROWS,
                 max_finalize_rows=_PUSH_AR_MAX_FINALIZE_ROWS,
                 defers_finalize=self.is_layer_sparse
@@ -1952,7 +1964,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
     fall_back_to_pt_during_load = False
 
     def precompile_kernels_after_loading(self) -> None:
-        if _uses_push_ar_fusion():
+        if _uses_push_ar_fusion(_uses_ordered_boundary(self.config)):
             # Decode and verify batches up to 341 rows at hidden 6144.
             register_fused_all_reduce_comm(
                 max_push_size=4 * 1024 * 1024,

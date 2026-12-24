@@ -704,11 +704,7 @@ class CustomAllReduceV2:
     all_gather_reg = all_gather_unreg
 
     def ordered_bf16_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
-        """Stage through the pull workspace, including during graph capture.
-
-        Non-multicast pull sums in FP32 rank order. Staging preserves the caller's
-        input and avoids the push protocol's signed-zero remapping.
-        """
+        """Sum in FP32 rank order, keeping the caller's input and the sign of zero."""
         if self.disabled or not self._has_pull:
             raise RuntimeError("Ordered BF16 all-reduce requires the v2 pull workspace")
         if input.dtype != torch.bfloat16 or input.nbytes % 16:
@@ -719,20 +715,32 @@ class CustomAllReduceV2:
         # The Blackwell staging copy can use 32-byte loads.
         if x.data_ptr() % 32:
             x = x.clone()
-        if x.nbytes <= self._max_pull_size:
-            algo = (
-                AllReduceAlgo.ONE_SHOT_PULL
-                if x.nbytes <= self.config.eager.one_shot_pull_threshold
-                else AllReduceAlgo.TWO_SHOT_PULL
+        policy = self.config.eager
+        use_signed_zero_module = not _is_hip
+        if use_signed_zero_module and x.nbytes <= policy.one_shot_push_threshold:
+            algo = AllReduceAlgo.ONE_SHOT_PUSH
+        elif use_signed_zero_module and x.nbytes <= policy.two_shot_push_threshold:
+            algo = AllReduceAlgo.TWO_SHOT_PUSH
+        elif x.nbytes <= policy.one_shot_pull_threshold:
+            algo = AllReduceAlgo.ONE_SHOT_PULL
+        else:
+            algo = AllReduceAlgo.TWO_SHOT_PULL
+        if algo.is_push() or x.nbytes <= self._max_pull_size:
+            return custom_all_reduce(
+                self.obj, x, algo, signed_zero=use_signed_zero_module
             )
-            return custom_all_reduce(self.obj, x, algo)
         flat = x.view(-1)
         out = torch.empty_like(flat)
         size = self._max_pull_size // x.element_size()
         for start in range(0, flat.numel(), size):
             block = slice(start, start + size)
             out[block].copy_(
-                custom_all_reduce(self.obj, flat[block], AllReduceAlgo.TWO_SHOT_PULL)
+                custom_all_reduce(
+                    self.obj,
+                    flat[block],
+                    AllReduceAlgo.TWO_SHOT_PULL,
+                    signed_zero=use_signed_zero_module,
+                )
             )
         return out.view_as(x)
 

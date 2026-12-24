@@ -9,15 +9,48 @@ namespace sglang::device::distributed::push {
 
 using tvm::ffi::TensorView, tvm::ffi::Optional;
 
+/// Match rmsnorm.cuh's SM100 reduction for 6144 elements. CTA c reproduces warp c of its 192-thread row.
+template <uint32_t kClusterSize, uint32_t kNumWarps>
+struct UnfusedOrderRowSum : ClusterRowSum<kClusterSize, kNumWarps, 1> {
+ public:
+  using Vec = VecStorage<bf16_t>;
+
+  SGL_DEVICE uint32_t column() const {
+    static_assert(kClusterSize == 6 && kNumWarps == 4, "one CTA per warp of the unfused norm");
+    return blockIdx.y * kHalfVecs + threadIdx.x % kHalfVecs + threadIdx.x / kHalfVecs * (kClusterSize * kHalfVecs);
+  }
+
+  SGL_DEVICE Vec rms_norm(const Vec& x, const Vec& weight, float eps, float scale) {
+    m_vecs[threadIdx.x] = x;
+    __syncthreads();
+    float acc0 = 0.0f, acc1 = 0.0f;
+    if (threadIdx.x < kWarpThreads) {
+      const auto first = 2 * threadIdx.x;
+      bf16_square_sum(m_vecs[first], acc0, acc1);
+      bf16_square_sum(m_vecs[first + 1], acc0, acc1);
+      bf16_square_sum(m_vecs[first + kHalfVecs], acc0, acc1);
+      bf16_square_sum(m_vecs[first + kHalfVecs + 1], acc0, acc1);
+    }
+    return bf16_norm_scale(x, weight, rms_factor(this->sum(acc0 + acc1), scale, eps));
+  }
+
+ private:
+  static constexpr uint32_t kHalfVecs = kNumWarps * kWarpThreads / 2;
+  Vec m_vecs[kNumWarps * kWarpThreads];
+};
+
 /// `residual_out = bf16(x + residual)`, `out = rmsnorm(residual_out)`; with `kFp8G128`, also `out`'s 1x128 FP8 quant
 /// with UE8M0 scales packed four to an int32, column-major and TMA-aligned (DeepGEMM's activation layout),
-/// bit-identical to per_token_group_quant's packed path.
-template <uint32_t kHiddenSize, bool kFp8G128 = false, bool kMxfp8G32 = false>
+/// bit-identical to per_token_group_quant's packed path. `kOrdered` returns the bits of the ordered bf16 all-reduce
+/// followed by `rmsnorm.cuh`: it keeps the sign of zero and sums the row in that kernel's order.
+template <uint32_t kHiddenSize, bool kFp8G128 = false, bool kMxfp8G32 = false, bool kOrdered = false>
 struct ResidualRMSNorm {
  public:
   using Vec = VecStorage<bf16_t>;
-  template <uint32_t kClusterSize, uint32_t kNumWarps>
-  using Smem = ClusterRowSum<kClusterSize, kNumWarps, 1>;
+  template <uint32_t kCTAs, uint32_t kWarps>
+  using Smem = std::conditional_t<kOrdered, UnfusedOrderRowSum<kCTAs, kWarps>, ClusterRowSum<kCTAs, kWarps, 1>>;
+  using Lamport = std::conditional_t<kOrdered, SignedZeroLamportTrait<8>, VecLamport<bf16_t>>;
+  static_assert(!kOrdered || (kHiddenSize == 6144 && kMxfp8G32), "the layout checked against the unfused kernels");
   static_assert(!(kFp8G128 && kMxfp8G32), "choose at most one quantized epilogue");
   static_assert(!kFp8G128 || kHiddenSize % 512 == 0, "a scale word holds 4 groups of 128 values");
   static_assert(!kMxfp8G32 || kHiddenSize % 128 == 0, "a 128x4 swizzle tile holds 4 groups of 32 values");

@@ -9,6 +9,7 @@ import pytest
 import torch
 from msgspec.structs import replace
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.layer_boundary import (
     NORM_QUANT_READOUT,
@@ -145,6 +146,48 @@ def test_declined_sum_completes_once_before_normal_read(provider):
     torch.testing.assert_close(updated, torch.full_like(residual, 3))
     p.plain.assert_not_called()
     p.finalize.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "ordered,mxfp8,mode,rows,fuses",
+    [
+        (True, True, ForwardMode.DECODE, 2, True),
+        (True, True, ForwardMode.DECODE, 3, False),
+        (True, True, ForwardMode.EXTEND, 2, False),
+        (True, False, ForwardMode.DECODE, 2, False),
+        (False, True, ForwardMode.DECODE, 2, False),
+    ],
+)
+def test_glm_loop_batch_invariance_fuses_only_the_ordered_mxfp8_kernel(
+    provider, monkeypatch, ordered, mxfp8, mode, rows, fuses
+):
+    p = provider
+    fusion = custom.CustomAllReduceFusion(
+        hidden_size=8, defers_finalize=True, max_rows=2, ordered_mxfp8=ordered
+    )
+    fusion.attn_input_mxfp8 = fusion.ffn_input_mxfp8 = mxfp8
+    p.batch.forward_mode = mode
+    p.batch.input_ids = torch.zeros(rows)
+    partial_sum = torch.zeros(rows, 8, dtype=torch.bfloat16)
+    residual = torch.ones_like(partial_sum)
+    kernel = Mock(return_value=tuple(torch.ones(rows, 8) for _ in range(4)))
+    monkeypatch.setattr(custom.ar_fusion, "all_reduce_residual_norm_mxfp8", kernel)
+    finalize, attn_input = fusion.attn_input_fusions(p.plan)
+    (ffn_input,) = fusion.ffn_input_fusions(p.plan)
+    owed = UnreducedOutput(partial_sum, group=p.group)
+    with envs.SGLANG_OPT_GLM_LOOP_BATCH_INVARIANT.override(True):
+        results = [
+            attn_input(owed, residual, p.batch, None),
+            ffn_input.run(partial_sum, residual, p.batch),
+        ]
+        assert fusion.can_defer_all_reduce(p.plan, p.batch) is fuses
+        assert not fusion.can_defer_finalize(p.plan, p.batch)
+        assert finalize(_handoff(), residual[:2], p.batch, None) is None
+    assert [result is not None for result in results] == [fuses, fuses]
+    assert [call.kwargs["ordered"] for call in kernel.call_args_list] == (
+        [True, True] if fuses else []
+    )
+    p.plain.assert_not_called()
 
 
 def test_final_norm_capture_owns_the_updated_residual(provider):

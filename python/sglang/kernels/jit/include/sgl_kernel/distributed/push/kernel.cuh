@@ -8,6 +8,7 @@
 #include <sgl_kernel/distributed/push/prologue/common.cuh>
 
 #include <cstdint>
+#include <type_traits>
 
 /// The fused all-reduce kernels, one row per cluster: 1-shot push and 2-shot push. A caller instantiates them with
 /// its prologue and epilogue (see `prologue/common.cuh` and `epilogue/common.cuh`).
@@ -24,6 +25,16 @@ struct RowTile {
   static_assert(kNumThreads % kWarpThreads == 0 && kNumThreads <= 1024, "whole warps, at most 1024 threads");
   static_assert(1 <= kClusterSize && kClusterSize <= 8, "portable cluster sizes only");
 };
+
+/// The calling thread's vector within the row: CTA by CTA, unless the epilogue's shared memory lays the row out.
+template <typename Tile, typename SmemT>
+SGL_DEVICE uint32_t row_column(const SmemT& smem) {
+  if constexpr (requires { smem.column(); }) {
+    return smem.column();
+  } else {
+    return blockIdx.y * Tile::kNumThreads + threadIdx.x;
+  }
+}
 
 template <uint32_t kWorldSize, Prologue PrologueT, Epilogue EpilogueT>
 struct PushParams {
@@ -55,11 +66,13 @@ template <
 AR_PUSH void fused_all_reduce_1shot(const __grid_constant__ PushParams<kWorldSize, PrologueT, EpilogueT> p) {
   static_assert(!(kPrePushed && kMulticast), "a pre-pushed partial arrived unicast");
   using Tile = RowTile<kHiddenSize, kClusterSize>;
+  using Lamport = typename EpilogueLamport<EpilogueT>::type;
+  static_assert(!kPrePushed || std::is_same_v<Lamport, VecLamport<bf16_t>>, "producers push the -0 remap");
   __shared__ typename EpilogueT::template Smem<kClusterSize, Tile::kNumWarps> smem;
   smem.init();
 
   const auto row = blockIdx.x;
-  const auto col = blockIdx.y * Tile::kNumThreads + threadIdx.x;
+  const auto col = row_column<Tile>(smem);
   const auto vid = row * Tile::kRowVecs + col;
 
   if constexpr (!kPrefetchMetadata) PDLWaitPrimary<kUsePDL>();
@@ -71,12 +84,12 @@ AR_PUSH void fused_all_reduce_1shot(const __grid_constant__ PushParams<kWorldSiz
     const auto prologue = PrologueT{p.prologue, row, col, vid};
     self_partial = prologue.load();
     if constexpr (kMulticast) {
-      const auto port = MulticastPushPort<bf16_t>{p.ws.mc_workspace, epoch.slot_offset(p.rank)};
+      const auto port = MulticastPushPort<bf16_t, Lamport>{p.ws.mc_workspace, epoch.slot_offset(p.rank)};
       port.store(vid, self_partial);
     } else {
-      VecLamport<bf16_t>::clear_pos_zero(self_partial.data());
-      const auto port = PushPort<bf16_t, kWorldSize>{p.ws.workspaces.data(), epoch.slot_offset(p.rank)};
+      const auto port = PushPort<bf16_t, kWorldSize, Lamport>{p.ws.workspaces.data(), epoch.slot_offset(p.rank)};
       port.store_except(p.rank, vid, self_partial);
+      Lamport::encode(self_partial.data());
     }
   }
 
@@ -84,7 +97,8 @@ AR_PUSH void fused_all_reduce_1shot(const __grid_constant__ PushParams<kWorldSiz
   const auto epilogue = EpilogueT{p.epilogue, row, col, vid};
 
   // poll: every rank's partial, summed in rank order and rounded to bf16
-  const auto poll = PollPort<bf16_t, kWorldSize>{p.ws.workspaces[p.rank] + epoch.slot_offset(), p.ws.slot_bytes};
+  const auto poll =
+      PollPort<bf16_t, kWorldSize, Lamport>{p.ws.workspaces[p.rank] + epoch.slot_offset(), p.ws.slot_bytes};
   const auto x = [&] {
     if constexpr (kSkipSelfSlot) {
       return poll.wait_reduce_except(p.rank, vid, self_partial);
@@ -123,11 +137,13 @@ template <
     bool kPrePushed = false>
 AR_PUSH void fused_all_reduce_2shot(const __grid_constant__ PushParams<kWorldSize, PrologueT, EpilogueT> p) {
   using Tile = RowTile<kHiddenSize, kClusterSize>;
+  using Lamport = typename EpilogueLamport<EpilogueT>::type;
+  static_assert(!kPrePushed || std::is_same_v<Lamport, VecLamport<bf16_t>>, "producers push the -0 remap");
   __shared__ typename EpilogueT::template Smem<kClusterSize, Tile::kNumWarps> smem;
   smem.init();
 
   const auto row = blockIdx.x;
-  const auto col = blockIdx.y * Tile::kNumThreads + threadIdx.x;
+  const auto col = row_column<Tile>(smem);
   const auto vid = row * Tile::kRowVecs + col;
   const auto owner = row % kWorldSize;
   const bool is_owner = owner == p.rank;
@@ -135,21 +151,22 @@ AR_PUSH void fused_all_reduce_2shot(const __grid_constant__ PushParams<kWorldSiz
   if constexpr (!kPrefetchMetadata) PDLWaitPrimary<kUsePDL>();
   const auto epoch = PushEpoch<kWorldSize>{p.ws};
 
-  const auto port = PushPort<bf16_t, kWorldSize>{p.ws.workspaces.data(), epoch.slot_offset(p.rank)};
+  const auto port = PushPort<bf16_t, kWorldSize, Lamport>{p.ws.workspaces.data(), epoch.slot_offset(p.rank)};
   VecStorage<bf16_t> partial;
   if constexpr (!kPrePushed) {
     partial = PrologueT{p.prologue, row, col, vid}.load();
     if (is_owner) {
-      VecLamport<bf16_t>::clear_pos_zero(partial.data());
+      Lamport::encode(partial.data());
     } else {
       port.store(owner, vid, partial);
     }
   }
   const auto epilogue = EpilogueT{p.epilogue, row, col, vid};
 
-  // owner: every rank's partial, summed in rank order and rounded to bf16, returned to the other ranks with the -0
-  // remap they receive, so every rank runs the epilogue on the same bits; others: the owner's sum
-  const auto poll = PollPort<bf16_t, kWorldSize>{p.ws.workspaces[p.rank] + epoch.slot_offset(), p.ws.slot_bytes};
+  // owner: every rank's partial, summed in rank order and rounded to bf16, returned to the other ranks with the
+  // marker remap they receive, so every rank runs the epilogue on the same bits; others: the owner's sum
+  const auto poll =
+      PollPort<bf16_t, kWorldSize, Lamport>{p.ws.workspaces[p.rank] + epoch.slot_offset(), p.ws.slot_bytes};
   VecStorage<bf16_t> x;
   if (is_owner) {
     if constexpr (kPrePushed) {
@@ -157,14 +174,15 @@ AR_PUSH void fused_all_reduce_2shot(const __grid_constant__ PushParams<kWorldSiz
     } else {
       x = poll.wait_reduce_except(p.rank, vid, partial);
     }
-    VecLamport<bf16_t>::clear_pos_zero(x.data());
 #pragma unroll
     for (uint32_t i = 1; i < kWorldSize; ++i) {  // rank-rotated order reduces fan-out contention across ranks
       port.store((p.rank + i) % kWorldSize, vid, x);
     }
+    Lamport::encode(x.data());
   } else {
-    x = poll.wait(owner, vid);
+    x = poll.wait_encoded(owner, vid);
   }
+  Lamport::decode(x.data());
 
   epilogue.store(x, smem);
   PDLTriggerSecondary<kUsePDL>();

@@ -11,10 +11,12 @@ import torch.distributed as dist
 import sglang.srt.distributed.parallel_state as ps
 from sglang.kernels.jit.utils import cache_once
 from sglang.kernels.ops.communication import fused_all_reduce
+from sglang.kernels.ops.layernorm.norm import fused_add_rmsnorm_mxfp8_g32
 from sglang.srt.distributed.comm_cleanup import register_comm_cleanup
 from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
     CustomAllReduceV2,
 )
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.utils import multigpu_pytest_main
@@ -141,6 +143,67 @@ def test_all_reduce_residual_norm_mxfp8_cuda_graph_200x():
     assert torch.equal(res_g, res_ref)
     assert torch.equal(q_g.view(torch.uint8), q_ref.view(torch.uint8))
     assert torch.equal(s_g, s_ref)
+
+
+@pytest.mark.parametrize("two_shot", [False, True])
+@pytest.mark.parametrize("num_tokens", [1, 24, 128])
+def test_ordered_all_reduce_residual_norm_mxfp8_matches_unfused(
+    num_tokens: int, two_shot: bool
+):
+    coord, comm = _init()
+    dev = torch.device(f"cuda:{coord.local_rank}")
+    gen = torch.Generator(device=dev).manual_seed(num_tokens)
+    shape = (comm.world_size, num_tokens, HIDDEN)
+    scale = 2.0 ** torch.randint(-12, 12, shape, device=dev, generator=gen)
+    partials = torch.randn(shape, device=dev, generator=gen).mul_(scale).bfloat16()
+    partials[..., 0::16] = 0.0
+    partials[..., 1::16] = 0.0
+    partials[..., 2::16] = -0.0
+    partials[..., 3::16] = -0.0
+    residual = torch.randn(shape[1:], device=dev, generator=gen).bfloat16()
+    residual[:, :16] = -0.0
+    weight = torch.randn(HIDDEN, device=dev, generator=gen).bfloat16()
+
+    total = partials[0].float()
+    for item in partials[1:]:
+        total += item.float()
+    out_ref, res_ref = total.bfloat16(), residual.clone()
+    with envs.SGLANG_OPT_GLM_LOOP_BATCH_INVARIANT.override(True):
+        q_ref, s_ref = fused_add_rmsnorm_mxfp8_g32(out_ref, res_ref, weight, EPS)
+    expected = [t.view(torch.uint8).flatten() for t in (out_ref, res_ref, q_ref, s_ref)]
+    partial = partials[comm.rank].clone()
+
+    def fused(ordered: bool) -> list[torch.Tensor]:
+        out, res, (q, s) = fused_all_reduce.push.all_reduce_residual_norm(
+            comm.obj,
+            partial,
+            residual,
+            weight,
+            EPS,
+            cluster_size=CLUSTER,
+            two_shot=two_shot,
+            residual_out=torch.empty_like(residual),
+            mxfp8_quant=True,
+            ordered=ordered,
+        )
+        return [t.view(torch.uint8).flatten() for t in (out, res, q, s)]
+
+    def run_mixed_epoch() -> list[list[torch.Tensor]]:
+        first = fused(ordered=True)
+        fused(ordered=False)
+        return [first, fused(ordered=True)]
+
+    eager = run_mixed_epoch()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replayed = run_mixed_epoch()
+    for _ in range(3):
+        graph.replay()
+    torch.cuda.synchronize()
+    for results in eager + replayed:
+        for got, want in zip(results, expected, strict=True):
+            assert torch.equal(got, want)
 
 
 if __name__ == "__main__":

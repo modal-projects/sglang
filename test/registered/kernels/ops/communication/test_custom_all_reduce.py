@@ -35,6 +35,7 @@ from sglang.kernels.ops.communication.all_reduce import (
     custom_all_reduce,
     get_all_reduce_module,
 )
+from sglang.kernels.ops.communication.all_to_all_push import all_to_all_push
 from sglang.srt.distributed.comm_cleanup import register_comm_cleanup
 from sglang.srt.distributed.device_communicators.custom_all_reduce import (
     CustomAllreduce,
@@ -279,6 +280,46 @@ def test_custom_all_reduce(
     use_graph: bool,
 ) -> None:
     _check_custom_all_reduce(size, dtype, algo, use_graph, _init_comm_once())
+
+
+@pytest.mark.skipif(torch.version.hip is not None, reason="GLM decode uses CUDA")
+@torch.inference_mode()
+def test_bf16_exchange_shares_the_push_plane() -> None:
+    comm = _init_comm_once()
+    world = comm.world_size
+    words = torch.tensor(
+        [0, 0, -32768, -32768, 0x7F81, 0x7F81, 0x7FC2, 0],
+        dtype=torch.int16,
+        device=comm.device,
+    ).repeat(world, world, 1)
+    tags = torch.arange(world * world, device=comm.device).view(world, world)
+    local = words[:, comm.rank].contiguous().view(torch.bfloat16)
+    partial = torch.ones_like(local)
+
+    def step() -> tuple[torch.Tensor, torch.Tensor]:
+        gathered = all_to_all_push(
+            comm.obj, local, words.shape, rows=world, source=(0, 1), target=(1, world)
+        )
+        return gathered, comm.ordered_bf16_all_reduce(partial)
+
+    step()
+    graph = torch.cuda.CUDAGraph()
+    with comm.capture(), torch.cuda.graph(graph):
+        gathered, total = step()
+    words[..., 4:6] = 0x7FC1
+    for i in (1, 2):
+        words[..., -1] = tags + i
+        local.view(torch.int16)[:, -1] = words[:, comm.rank, -1]
+        partial.fill_(i)
+        graph.replay()
+        assert torch.equal(gathered.view(torch.int16), words)
+        assert torch.equal(total, torch.full_like(partial, world * i))
+
+    overlap = (0, world + 1)
+    with pytest.raises(RuntimeError, match="dense target strides"):
+        all_to_all_push(
+            comm.obj, local, words.shape, rows=world, source=(0, 1), target=overlap
+        )
 
 
 @pytest.mark.parametrize("use_graph", USE_GRAPH_OPTIONS)

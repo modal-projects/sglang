@@ -2554,9 +2554,11 @@ def biased_topk_aot_gate_numerics(
     num_fused_shared_experts: int,
     routed_scaling_factor: Optional[float],
     apply_routed_scaling_factor_on_output: bool,
+    num_token_non_padded: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Single-group biased sigmoid routing, bit-exact with sgl-kernel's AOT
-    ``moe_fused_gate`` (the gate a reference deployment routes through)."""
+    ``moe_fused_gate`` (the gate a reference deployment routes through).
+    Rows past ``num_token_non_padded`` return -1 ids."""
     if not _is_cuda or num_expert_group != 1 or correction_bias.ndim != 1:
         raise ValueError(
             "aot_gate_numerics covers CUDA single-group routing with one shared "
@@ -2589,6 +2591,7 @@ def biased_topk_aot_gate_numerics(
             apply_routed_scaling_factor_on_output=apply_scale,
         )
     if fused is not None:
+        _mask_topk_ids_padded_region(fused[1], num_token_non_padded)
         return fused
     return jit_gate(
         gating_output,
@@ -2599,6 +2602,7 @@ def biased_topk_aot_gate_numerics(
         renormalize=renormalize,
         routed_scaling_factor=routed_scaling_factor,
         apply_routed_scaling_factor_on_output=apply_scale,
+        num_token_non_padded=num_token_non_padded,
         aot_gate_numerics=True,
     )
 
@@ -3293,7 +3297,15 @@ def select_experts(
                 scoring_func=scoring_func,
             )
         elif topk_config.aot_gate_numerics:
+            padded_rows_masked = (
+                envs.SGLANG_OPT_GLM_LOOP_BATCH_INVARIANT.get()
+                and num_token_non_padded is not None
+                and expert_location_dispatch_info is None
+            )
             topk_weights, topk_ids = biased_topk_aot_gate_numerics(
+                num_token_non_padded=(
+                    num_token_non_padded if padded_rows_masked else None
+                ),
                 gating_output=router_logits,
                 correction_bias=correction_bias,
                 topk=top_k_for_gate,

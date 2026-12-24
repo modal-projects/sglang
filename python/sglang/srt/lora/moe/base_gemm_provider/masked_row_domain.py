@@ -66,6 +66,31 @@ class MaskedRowDomainProvider(MoeBaseProvider):
         num_pairs = topk_ids.numel()
         expected_m = expected_rows_per_expert(num_pairs, num_experts)
         token_width, m_max = self._plan_rows(hidden_states.size(0), expected_m)
+        masked_m, pair_to_row, rows, buffers = self._masked_buffers(
+            hidden_states, num_pairs, m_max, workspace
+        )
+        self._fill_masked(
+            hidden_states, topk_ids, top_k, masked_m, pair_to_row, rows, buffers
+        )
+        return self._row_state_cls(
+            hidden_permuted=rows,
+            masked_m=masked_m,
+            pair_to_row=pair_to_row,
+            m_max=m_max,
+            **buffers,
+            **self._schedules(
+                masked_m, token_width, "cutedsl_masked", workspace, m_max=m_max
+            ),
+        )
+
+    def _masked_buffers(
+        self,
+        hidden_states: torch.Tensor,
+        num_pairs: int,
+        m_max: int,
+        workspace: LoraWorkspace | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, RowBuffers]:
+        num_experts = self.quant_info.num_local_experts
         device = hidden_states.device
         masked_m = prepare_buffer(
             workspace,
@@ -84,19 +109,7 @@ class MaskedRowDomainProvider(MoeBaseProvider):
         rows, buffers = self._input_buffers(
             workspace, "masked", (num_experts, m_max), hidden_states
         )
-        self._fill_masked(
-            hidden_states, topk_ids, top_k, masked_m, pair_to_row, rows, buffers
-        )
-        return self._row_state_cls(
-            hidden_permuted=rows,
-            masked_m=masked_m,
-            pair_to_row=pair_to_row,
-            m_max=m_max,
-            **buffers,
-            **self._schedules(
-                masked_m, token_width, "cutedsl_masked", workspace, m_max=m_max
-            ),
-        )
+        return masked_m, pair_to_row, rows, buffers
 
     def _input_specs(
         self, prefix: str, lead: tuple[int, ...]

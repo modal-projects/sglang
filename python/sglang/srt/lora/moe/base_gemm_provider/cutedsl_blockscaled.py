@@ -13,9 +13,15 @@ from sglang.kernels.ops.lora.moe.dispatch_contiguous import (
     dispatch_fill_rows_contiguous_blockscaled,
 )
 from sglang.kernels.ops.lora.moe.dispatch_masked import dispatch_fill_masked_blockscaled
+from sglang.kernels.ops.lora.moe.dispatch_masked_small import (
+    small_masked_mxfp8_prepare,
+    small_masked_mxfp8_prepare_applies,
+)
+from sglang.srt.environ import envs
 from sglang.srt.lora.moe.base_gemm_provider.base import (
     MoeBaseProviderContract,
     RowBuffers,
+    expected_rows_per_expert,
     prepare_buffer,
     stage_buffers,
 )
@@ -562,6 +568,59 @@ def _contract(key: str, quant_info_cls) -> MoeBaseProviderContract:
 class CuteDslMxfp8MaskedProvider(_CuteDslBlockScaledMaskedProvider):
     contract = _contract("cutedsl_mxfp8_masked", MoeLoraMxfp8QuantInfo)
     _DTYPE_TAG = "mxfp8"
+
+    def prepare(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        top_k: int,
+        workspace: LoraWorkspace | None = None,
+    ) -> CuteDslBlockScaledMaskedRowState:
+        num_tokens, num_pairs = hidden_states.size(0), topk_ids.numel()
+        num_experts = self.quant_info.num_local_experts
+        token_width, m_max = self._plan_rows(
+            num_tokens, expected_rows_per_expert(num_pairs, num_experts)
+        )
+        if not (
+            envs.SGLANG_OPT_GLM_LOOP_BATCH_INVARIANT.get()
+            and small_masked_mxfp8_prepare_applies(
+                num_tokens, num_pairs, num_experts, token_width
+            )
+        ):
+            return super().prepare(hidden_states, topk_ids, top_k, workspace)
+        masked_m, pair_to_row, rows, buffers = self._masked_buffers(
+            hidden_states, num_pairs, m_max, workspace
+        )
+        geometry = self._stage_geometry(token_width)
+        schedules = self._schedule_buffers(
+            workspace,
+            f"cutedsl_masked:tw{token_width}",
+            self._schedule_capacities(num_experts=num_experts, m_max=m_max, **geometry),
+            hidden_states.device,
+        )
+        small_masked_mxfp8_prepare(
+            hidden_states,
+            topk_ids,
+            top_k,
+            masked_m_out=masked_m,
+            pair_to_row_out=pair_to_row,
+            rows_out=self._input_spec(rows, buffers),
+            out_clusters1=-(-geometry["n_gemm1"] // self.OUTPUT_WIDTH),
+            out_clusters2=-(-geometry["n_gemm2"] // self.OUTPUT_WIDTH),
+            **schedules,
+        )
+        return self._row_state_cls(
+            hidden_permuted=rows,
+            masked_m=masked_m,
+            pair_to_row=pair_to_row,
+            m_max=m_max,
+            token_width=token_width,
+            gemm1_schedule=schedules["schedule1_out"],
+            gemm1_tiles=schedules["tiles1_out"],
+            gemm2_schedule=schedules["schedule2_out"],
+            gemm2_tiles=schedules["tiles2_out"],
+            **buffers,
+        )
 
 
 class CuteDslMxfp8ContiguousProvider(_CuteDslBlockScaledContiguousProvider):

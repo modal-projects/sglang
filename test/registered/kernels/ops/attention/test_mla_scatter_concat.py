@@ -9,6 +9,7 @@ from sglang.kernels.ops.attention.mla_fp8_cast import mla_cast_fp8
 from sglang.kernels.ops.attention.set_mla_kv_concat_q import (
     can_use_set_mla_kv_concat_q,
     can_use_set_mla_kv_concat_q_fp8,
+    covered,
     set_mla_kv_concat_q,
     set_mla_kv_concat_q_fp8,
 )
@@ -164,6 +165,58 @@ class TestMLAScatterConcat(CustomTestCase):
                     torch.equal(kv.view(torch.uint8), kv_ref.view(torch.uint8))
                 )
                 self.assertTrue(torch.equal(kv.view(torch.uint8)[0], fill[0]))
+
+    def test_bf16_mrope_graph_replay(self) -> None:
+        if not can_use_set_mla_kv_concat_q(NOPE_DIM * 2, ROPE_DIM * 2):
+            self.skipTest("fused MLA scatter+concat requires SM90+")
+        set_global_server_args_for_scheduler(ServerArgs(model_path="dummy"))
+        rope = MRotaryEmbedding(
+            head_size=ROPE_DIM,
+            rotary_dim=ROPE_DIM,
+            max_position_embeddings=MLA_PAGES,
+            base=1000000,
+            is_neox_style=False,
+            dtype=torch.bfloat16,
+            mrope_section=[8, 12, 12],
+            mrope_interleaved=True,
+            mrope_interleaved_glm=True,
+        ).cuda()
+        for rows, dtype in ((1, torch.int32), (16, torch.int64)):
+            with self.subTest(rows=rows):
+                fill, loc, kn, kr, qn, qr = _make_mla_inputs(rows, 8, seed=rows)
+                qn = qn.transpose(0, 1).contiguous().transpose(0, 1)
+                positions = torch.randint(
+                    MLA_PAGES, (3, rows + 5), device="cuda", dtype=dtype
+                )[:, :rows]
+                if rows > 1:
+                    loc[1::4] = 0
+                kv = fill.clone()
+                args = (kv, loc, kn, kr, qn, qr)
+                mrope = (rope, positions)
+                self.assertTrue(covered(*args, mrope=mrope))
+                set_mla_kv_concat_q(*args, mrope=mrope, skip_loc=0)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    query = set_mla_kv_concat_q(*args, mrope=mrope, skip_loc=0)
+
+                for _ in range(2):
+                    positions.random_(MLA_PAGES)
+                    loc.copy_(loc.roll(1))
+                    qr.normal_()
+                    kr.normal_()
+                    # Contiguous inputs, including a single K row, rotate in place.
+                    q_rot, k_rot = rope(positions, qr.clone(), kr.clone().unsqueeze(1))
+                    expected = fill.clone()
+                    set_mla_kv_buffer_triton(expected, loc, kn, k_rot.squeeze(1))
+                    kv.copy_(fill)
+                    graph.replay()
+                    ref = concat_mla_absorb_q(qn, q_rot)
+                    self.assertTrue(
+                        torch.equal(query.view(torch.int16), ref.view(torch.int16))
+                    )
+                    self.assertTrue(
+                        torch.equal(kv.view(torch.int16), expected.view(torch.int16))
+                    )
 
     def test_capture_records_the_scatter_instead_of_launching(self):
         kv = torch.zeros(16, MLA_DIM, dtype=torch.uint8, device="cuda")

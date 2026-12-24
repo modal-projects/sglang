@@ -37,6 +37,7 @@ import triton
 import triton.language as tl
 from torch.utils.weak import WeakIdKeyDictionary
 
+from sglang.kernels.ops.attention.set_mla_kv_concat_q import can_use_set_mla_kv_concat_q
 from sglang.kernels.ops.communication.all_to_all_push import (
     all_to_all_push,
     get_all_to_all_push_module,
@@ -290,6 +291,7 @@ class LoopCudnnAttention:
                 hidden_size=backend.local_num_q_heads * 576, dtype=torch.bfloat16
             )
         # Compiling is not possible while a CUDA graph is being captured.
+        can_use_set_mla_kv_concat_q(512 * 2, 64 * 2, mrope=True)
         kv = torch.zeros((1, 576), dtype=torch.bfloat16, device=backend.device)
         sparse_attention(
             kv.expand(1, NUM_HEADS, 576).contiguous(),

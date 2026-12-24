@@ -457,6 +457,42 @@ def test_each_loop_slot_shares_its_cycle_0_allocation(hybrid):
     assert joined[starts[1] :].eq(ALIAS_PAIRS[-1][0] + 1).all()
 
 
+@pytest.mark.parametrize("layer_id", [0, 1])
+def test_decode_write_probes_reuse_storage_across_batch_sizes(layer_id):
+    fixture = Fixture(prefix=[64] * 4, extend=[1] * 4, decode=True)
+    backend = SimpleNamespace(
+        kv_layers=fixture.pool.layer_router,
+        token_to_kv_pool=fixture.pool,
+        runner_ids=None,
+    )
+    layer = SimpleNamespace(layer_id=layer_id, is_cross_attention=False)
+    loc = fixture.batch.out_cache_loc
+    expected = fixture.to_window[loc.long()] if layer_id else loc
+    buffer = fixture.pool.get_key_buffer(layer_id)
+    before = buffer.clone()
+    addresses = set()
+    for rows in (4, 1, 3):
+        batch = SimpleNamespace(
+            out_cache_loc=loc[:rows], out_cache_loc_is_physical=False
+        )
+        with get_parallel().override(attn_dcp_size=1, attn_dcp_rank=0):
+            write = dsa_loop._plain_row_write(
+                backend,
+                layer=layer,
+                forward_batch=batch,
+                rows=rows,
+                nope_dim=512,
+                rope_dim=64,
+                device=buffer.device,
+                dtype=buffer.dtype,
+            )
+        assert write.kv_buffer.data_ptr() == buffer.data_ptr()
+        assert torch.equal(write.loc, expected[:rows])
+        addresses.add((write.cache_k_nope.data_ptr(), write.cache_k_rope.data_ptr()))
+    assert len(addresses) == 1
+    assert torch.equal(buffer, before)
+
+
 def test_banks_outside_one_row_grid_are_refused():
     pool = server_kv_pool(3 * PAGE, PAGE)
     separate = [pool.get_key_buffer(i).squeeze(1) for i in (0, 1)]

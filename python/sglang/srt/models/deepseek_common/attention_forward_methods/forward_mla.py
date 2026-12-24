@@ -1242,7 +1242,7 @@ class DeepseekMLAForwardMixin:
                         and fusion_plan is None
                         and llama_4_scaling is None
                         and q_pe.dtype == k_nope.dtype == k_pe.dtype == torch.bfloat16
-                        and dsa_loop.fused_h64_prep_applies(
+                        and dsa_loop.defer_mrope(
                             get_attn_backend(),
                             layer=self.attn_mqa,
                             forward_batch=forward_batch,
@@ -1318,13 +1318,21 @@ class DeepseekMLAForwardMixin:
             == k_nope.dtype
             == k_pe.dtype
             == torch.bfloat16
-            and dsa_loop.fused_h64_prep_applies(
+            and dsa_loop.defer_mrope(
                 get_attn_backend(),
                 layer=self.attn_mqa,
                 forward_batch=forward_batch,
                 rows=q_pe.shape[0],
                 positions=positions,
                 rotary_emb=self.rotary_emb,
+                allow_cudnn=(
+                    padded_query is None
+                    and self.save_kv_cache
+                    and self.dcp_size == 1
+                    and isinstance(self.rotary_emb, MRotaryEmbedding)
+                    and getattr(self.prepare_mla_qkv, "__func__", None)
+                    is DeepseekMLAForwardMixin.prepare_mla_qkv
+                ),
             )
         ):
             self._loop_mrope_deferred = True

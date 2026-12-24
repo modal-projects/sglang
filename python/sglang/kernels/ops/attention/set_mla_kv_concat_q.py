@@ -12,6 +12,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Optional
 
 import torch
+import triton
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
@@ -27,9 +28,9 @@ if TYPE_CHECKING:
 
 @cache_once
 def set_mla_kv_concat_q_module(
-    nope_bytes: int, rope_bytes: int, use_pdl: bool
+    nope_bytes: int, rope_bytes: int, use_pdl: bool, mrope: bool = False
 ) -> Module:
-    args = make_cpp_args(nope_bytes, rope_bytes, use_pdl)
+    args = make_cpp_args(nope_bytes, rope_bytes, use_pdl, mrope)
     return load_jit(
         f"set_mla_kv_concat_q_{nope_bytes}_{rope_bytes}",
         *args,
@@ -41,7 +42,9 @@ def set_mla_kv_concat_q_module(
 
 
 @cache_once
-def can_use_set_mla_kv_concat_q(nope_bytes: int, rope_bytes: int) -> bool:
+def can_use_set_mla_kv_concat_q(
+    nope_bytes: int, rope_bytes: int, *, mrope: bool = False
+) -> bool:
     """Whether the fused kernel supports these row byte widths on this arch.
 
     Static gate (per process): SM90+ for the TMA bulk store, plus the
@@ -60,7 +63,7 @@ def can_use_set_mla_kv_concat_q(nope_bytes: int, rope_bytes: int) -> bool:
     if (nope_bytes // 2) % (8 * 32) != 0 or rope_bytes // 2 != 2 * 32:
         return False
     try:
-        set_mla_kv_concat_q_module(nope_bytes, rope_bytes, is_arch_support_pdl())
+        set_mla_kv_concat_q_module(nope_bytes, rope_bytes, is_arch_support_pdl(), mrope)
         return True
     except Exception:  # pragma: no cover - compile-time only
         return False
@@ -74,6 +77,36 @@ def _row_aligned(t: torch.Tensor, align: int) -> bool:
     return all(s * esize % align == 0 for s in t.stride()[:-1])
 
 
+def _mrope_covered(rotary_emb: object, positions: torch.Tensor, rows: int) -> bool:
+    # Triton's unfused products round differently from the BF16 FMA.
+    language = getattr(getattr(triton, "knobs", None), "language", None)
+    if not getattr(language, "default_fp_fusion", False) or getattr(
+        language, "force_disable_fp_fusion", False
+    ):
+        return False
+    axes = getattr(rotary_emb, "axis_map", None)
+    cache = getattr(rotary_emb, "cos_sin_cache", None)
+    if axes is None or axes.shape != (32,) or cache is None:
+        return False
+    # Packing an uncached axis map copies it to the host.
+    if axes.is_cuda and getattr(rotary_emb, "_fp8_concat_axis_bits", None) is None:
+        if torch.cuda.is_current_stream_capturing():
+            return False
+    return (
+        not getattr(rotary_emb, "_force_native", False)
+        and not getattr(rotary_emb, "is_neox_style", True)
+        and getattr(rotary_emb, "rotary_dim", None) == 64
+        and getattr(rotary_emb, "head_size", None) == 64
+        and callable(getattr(rotary_emb, "_match_cos_sin_cache_dtype", None))
+        and cache.ndim == 2
+        and cache.shape[1] == 64
+        and cache.is_contiguous()
+        and positions.dtype in (torch.int32, torch.int64)
+        and positions.shape in ((rows,), (3, rows))
+        and positions.stride(-1) == 1
+    )
+
+
 def covered(
     kv_buffer: torch.Tensor,
     loc: torch.Tensor,
@@ -81,6 +114,8 @@ def covered(
     k_rope: torch.Tensor,
     q_nope: torch.Tensor,
     q_rope: torch.Tensor,
+    *,
+    mrope: Optional[tuple] = None,
 ) -> bool:
     """Select the fused path for supported dtypes, widths and alignment.
 
@@ -100,9 +135,29 @@ def covered(
         return False
     if not loc.is_contiguous():
         return False
+    if mrope is not None:
+        rotary_emb, positions = mrope
+        rows = q_nope.shape[0]
+        if not (
+            _mrope_covered(rotary_emb, positions, rows)
+            and loc.shape == (rows,)
+            and loc.stride(0) == 1
+            and kv_buffer.ndim == 2
+            and kv_buffer.shape[1] >= 576
+            and k_nope.shape == (rows, 512)
+            and k_rope.shape == (rows, 64)
+            and q_nope.ndim == 3
+            and q_nope.shape[2] == 512
+            and q_rope.shape == (*q_nope.shape[:2], 64)
+            and all(
+                t.device == q_nope.device
+                for t in (positions, kv_buffer, loc, k_nope, k_rope, q_rope)
+            )
+        ):
+            return False
     nope_bytes = k_nope.shape[-1] * 2
     rope_bytes = k_rope.shape[-1] * 2
-    if not can_use_set_mla_kv_concat_q(nope_bytes, rope_bytes):
+    if not can_use_set_mla_kv_concat_q(nope_bytes, rope_bytes, mrope=mrope is not None):
         return False
     # Last dims must be dense for the vectorised row accesses.
     if any(t.stride(-1) != 1 for t in (kv_buffer, k_nope, k_rope, q_nope, q_rope)):
@@ -129,9 +184,14 @@ def set_mla_kv_concat_q(
     q_nope: torch.Tensor,
     q_rope: torch.Tensor,
     num_warps: int = 0,
+    *,
+    mrope: Optional[tuple] = None,
+    skip_loc: int = -1,
 ) -> torch.Tensor:
     """Scatter [k_nope | k_rope] rows into ``kv_buffer`` at ``loc`` and return
     the concatenated query [q_nope | q_rope], all in one kernel launch.
+    With ``mrope=(rotary_emb, positions)``, rotate both RoPE tails before writing.
+    Rows with ``loc == skip_loc`` leave the cache untouched.
 
     Shapes (leading singleton dims on the k sources are flattened away):
         kv_buffer:    [num_pages, total_dim] or [num_pages, 1, total_dim]
@@ -159,9 +219,20 @@ def set_mla_kv_concat_q(
     if num_warps <= 0:
         num_warps = _pick_num_warps(n_loc + q_nope.shape[0] * q_nope.shape[1])
 
-    module = set_mla_kv_concat_q_module(nope_bytes, rope_bytes, is_arch_support_pdl())
+    module = set_mla_kv_concat_q_module(
+        nope_bytes, rope_bytes, is_arch_support_pdl(), mrope is not None
+    )
     module.set_mla_kv_concat_q(
-        buf, loc, src_nope, src_rope, q_nope, q_rope, q_out, num_warps
+        buf,
+        loc,
+        src_nope,
+        src_rope,
+        q_nope,
+        q_rope,
+        q_out,
+        num_warps,
+        skip_loc,
+        *_mrope_args(mrope, q_rope),
     )
     return q_out
 
@@ -248,6 +319,19 @@ def _mrope_axis_bits(rotary_emb) -> int:
     return bits
 
 
+def _mrope_args(
+    mrope: Optional[tuple], q_rope: torch.Tensor
+) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor], int]:
+    if mrope is None:
+        return None, None, 0
+    rotary_emb, positions = mrope
+    positions = positions.long()
+    if positions.ndim == 1:
+        positions = positions.expand(3, -1)
+    rotary_emb._match_cos_sin_cache_dtype(q_rope)
+    return rotary_emb.cos_sin_cache, positions, _mrope_axis_bits(rotary_emb)
+
+
 def set_mla_kv_concat_q_fp8(
     kv_buffer: torch.Tensor,
     loc: torch.Tensor,
@@ -301,14 +385,6 @@ def set_mla_kv_concat_q_fp8(
         )
     if num_warps <= 0:
         num_warps = _pick_num_warps(n_loc + q_nope.shape[0] * q_nope.shape[1])
-    cos_sin = positions = None
-    axis_bits = 0
-    if mrope is not None:
-        rotary_emb, positions = mrope
-        positions = positions.long()
-        rotary_emb._match_cos_sin_cache_dtype(q_rope)
-        cos_sin = rotary_emb.cos_sin_cache
-        axis_bits = _mrope_axis_bits(rotary_emb)
 
     module = set_mla_kv_concat_q_fp8_module(
         is_arch_support_pdl(), mrope is not None, trigger_first
@@ -325,8 +401,6 @@ def set_mla_kv_concat_q_fp8(
         dcp_world_size,
         dcp_rank,
         skip_loc,
-        cos_sin,
-        positions,
-        axis_bits,
+        *_mrope_args(mrope, q_rope),
     )
     return q_out

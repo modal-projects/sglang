@@ -46,7 +46,7 @@ _GLM54_DENSE_SHAPES = (
     (6144, 512),
     (256, 6144),
 )
-_DECODE_TOKENS = (1, 4, 8, 16, 17, 32, 33, 123, 128)
+_DECODE_TOKENS = (1, 4, 8, 16, 17, 32, 33, 64, 96, 123, 128, 129)
 _PREFILL_TOKENS = (1, 16, 17, 128, 512, 2048, 4096, 8192)
 _EXPECTED_DENSE_LINEAR = DensePlan(
     a_family=AFamily.GROUPED,
@@ -58,6 +58,19 @@ _EXPECTED_DENSE_LINEAR = DensePlan(
 _EXPECTED_SMALL_DECODE = DensePlan(
     overlap=Overlap.A,
     block_size=16,
+    b_tiles={**_EXPECTED_DENSE_LINEAR.b_tiles, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32},
+    a_tiles={
+        **_EXPECTED_DENSE_LINEAR.a_tiles,
+        "BLOCK_SIZE_N": 16,
+        "BLOCK_SIZE_K": 512,
+        "num_warps": 2,
+        "num_stages": 4,
+    },
+)
+_EXPECTED_SHORT_K_DECODE = DensePlan(
+    overlap=Overlap.A,
+    block_size=16,
+    b_tiles={**_EXPECTED_DENSE_LINEAR.b_tiles, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32},
     a_tiles={**_EXPECTED_DENSE_LINEAR.a_tiles, "BLOCK_SIZE_N": 16, "num_stages": 4},
 )
 
@@ -87,11 +100,13 @@ def test_dense_batch_invariant_linear_plans(max_rank: int) -> None:
             (Phase.PREFILL, _PREFILL_TOKENS),
         ):
             for num_tokens in token_counts:
-                expected = (
-                    _EXPECTED_SMALL_DECODE
-                    if phase is Phase.DECODE and num_tokens <= 32
-                    else _EXPECTED_DENSE_LINEAR
-                )
+                expected = _EXPECTED_DENSE_LINEAR
+                if phase is Phase.DECODE and num_tokens <= 128:
+                    expected = (
+                        _EXPECTED_SMALL_DECODE
+                        if k >= 1024
+                        else _EXPECTED_SHORT_K_DECODE
+                    )
                 assert (
                     invariant.plan_for(DenseLoraKind.LINEAR, phase, num_tokens, k, n)
                     == expected

@@ -184,19 +184,27 @@ def _batch_invariant_linear_plans(architecture: str) -> list[_PlanRowModel]:
     if architecture != "sm100":
         return [default]
     # Narrow M and N for sparse adapter batches, keeping the prefill K reduction.
-    decode = _PlanRowModel(
-        name="invariant.linear.decode",
-        phase=Phase.DECODE,
-        kinds=linear,
-        max_tokens=32,
-        max_rank=32,
-        spec=_PlanSpecModel(
-            block_size=16,
-            overlap=Overlap.A,
-            a_tiles={**_a_tiles(), "BLOCK_SIZE_N": 16, "num_stages": 4},
-        ),
-    )
-    return [decode, default]
+    short_k_tiles = {**_a_tiles(), "BLOCK_SIZE_N": 16, "num_stages": 4}
+    b_tiles = {**_b_tiles(), "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32}
+    long_k_tiles = {**short_k_tiles, "BLOCK_SIZE_K": 512, "num_warps": 2}
+    decode = [
+        _PlanRowModel(
+            name=name,
+            phase=Phase.DECODE,
+            kinds=linear,
+            max_tokens=128,
+            max_rank=32,
+            min_in_features=min_in_features,
+            spec=_PlanSpecModel(
+                block_size=16, overlap=Overlap.A, a_tiles=a_tiles, b_tiles=b_tiles
+            ),
+        )
+        for name, min_in_features, a_tiles in (
+            ("invariant.linear.decode.long_k", 1024, long_k_tiles),
+            ("invariant.linear.decode", None, short_k_tiles),
+        )
+    ]
+    return [*decode, default]
 
 
 class _PlansFileModel(pydantic.BaseModel):

@@ -658,6 +658,8 @@ def select_glm_loop_mxfp8_tactic(
     m: int, n: int
 ) -> Tuple[Tuple[int, int], Tuple[int, int], bool, bool, int]:
     # Keep split-K at one so changing the batch never reorders the reduction.
+    if m <= 32:
+        return (128, max(8, 1 << (m - 1).bit_length())), (1, 1), True, False, 1
     if m <= 256:
         tile_n = 64 if m <= 128 or n <= 3072 else 128
         return (128, tile_n), (1, 1), False, False, 1

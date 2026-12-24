@@ -12,6 +12,8 @@ from sglang.kernels.ops.gemm.router_gemv import (
     router_gemv_supported,
 )
 from sglang.kernels.ops.quantization.bf16x3_split import split_fp32_to_bf16x3
+from sglang.srt.batch_invariant_ops.batch_invariant_ops import invariant_bf16_logits
+from sglang.srt.utils.device import is_sm100_supported
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-small")
@@ -34,6 +36,24 @@ def _inputs(m: int):
 
 def _max_error(out: torch.Tensor, x: torch.Tensor, w: torch.Tensor) -> float:
     return (out.double() - x.double() @ w.double().t()).abs().max().item()
+
+
+@pytest.mark.skipif(not is_sm100_supported(), reason="Requires SM100 or SM103")
+@pytest.mark.parametrize("columns", [160, 256])
+def test_glm_loop_prefill_and_decode_logits(columns):
+    rng = torch.Generator(device="cuda").manual_seed(54)
+    args = dict(device="cuda", generator=rng, dtype=torch.bfloat16)
+    x = torch.randn(512, 6144, **args)
+    w = torch.randn(columns, 6144, **args)
+    x[0].fill_(1)
+    w[0].zero_()
+    # Reducing the K halves separately would lose the unit after cancellation.
+    w[0, 0], w[0, 3072], w[0, 3136] = 2**26, -(2**26), 1
+    expected = invariant_bf16_logits(x, w)
+    assert expected[0, 0].item() == 1
+    for rows in (1, 16, 17, 32, 128):
+        actual = invariant_bf16_logits(x[:rows], w)
+        assert torch.equal(actual.view(torch.int32), expected[:rows].view(torch.int32))
 
 
 def test_bf16x3_split_reconstructs_fp32_exactly():

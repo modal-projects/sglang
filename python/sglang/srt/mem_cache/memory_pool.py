@@ -5320,6 +5320,32 @@ def _prefix_valid_mla_write_loc(loc_2d, commit_lens, cache_k_nope):
     return KVWriteLoc(loc, physical=True)
 
 
+def allocate_grouped_mla_buffers(
+    rows: Dict[int, int],
+    leader_of: Dict[int, int],
+    *,
+    kv_cache_dim: int,
+    dtype: torch.dtype,
+    device: str,
+    enable_memory_saver: bool,
+) -> Dict[int, torch.Tensor]:
+    """A ``[rows, 1, kv_cache_dim]`` KV buffer per layer. A layer in ``leader_of``
+    is stored behind its leader in one allocation; every other layer has its own."""
+    groups: Dict[int, List[int]] = {}
+    for layer_id in sorted(rows):
+        groups.setdefault(leader_of.get(layer_id, layer_id), []).append(layer_id)
+    buffers = {}
+    adapter = TorchMemorySaverAdapter.create(enable=enable_memory_saver)
+    with adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
+        for layer_ids in groups.values():
+            sizes = [rows[layer_id] for layer_id in layer_ids]
+            group = torch.zeros(
+                (sum(sizes), 1, kv_cache_dim), dtype=dtype, device=device
+            )
+            buffers.update(zip(layer_ids, group.split(sizes)))
+    return buffers
+
+
 class MLATokenToKVPool(KVCache, MLAKVView):
     dsa_kv_cache_store_fp4 = False
     # fp8_ds_mla tile scales rounded up to powers of two (Kimi-K3.1)
@@ -5345,7 +5371,10 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         dcp_replicated: bool = False,
         post_capture_active: bool = False,
         rocm_fp8_cast_on_write: bool = False,
+        kv_buffer: Optional[List[torch.Tensor]] = None,
     ):
+        """``kv_buffer`` holds one buffer per layer that the caller allocated, for
+        layers whose rows must share an allocation with another pool's."""
         if post_capture_active:
             size = (size + page_size - 1) // page_size * page_size
         super().__init__(
@@ -5399,7 +5428,10 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         )
         self.kv_scale_buffer = None
 
-        self._create_buffers()
+        if kv_buffer is None:
+            self._create_buffers()
+        else:
+            self._adopt_buffers(kv_buffer)
 
         self.data_ptrs = torch.tensor(
             [x.data_ptr() for x in self.kv_buffer],
@@ -5549,6 +5581,16 @@ class MLATokenToKVPool(KVCache, MLAKVView):
                     )
                     for i in range(self.layer_num)
                 ]
+
+    def _adopt_buffers(self, kv_buffer: List[torch.Tensor]) -> None:
+        expected = [
+            ((self.layer_buffer_rows(i), 1, self.kv_cache_dim), self.store_dtype)
+            for i in range(self.layer_num)
+        ]
+        given = [(tuple(buffer.shape), buffer.dtype) for buffer in kv_buffer]
+        if given != expected:
+            raise ValueError(f"KV buffers are {given}, but the pool needs {expected}")
+        self.kv_buffer = kv_buffer
 
     def _clear_buffers(self):
         del self.kv_buffer
@@ -6177,6 +6219,7 @@ class DSATokenToKVPool(MLATokenToKVPool):
         fp8_cast_on_write: bool = False,
         use_fp4_indexer: bool = False,
         post_capture_active: bool = False,
+        kv_buffer: Optional[List[torch.Tensor]] = None,
     ):
         override_dim = (
             kv_cache_dim if kv_cache_dim != kv_lora_rank + qk_rope_head_dim else None
@@ -6202,6 +6245,7 @@ class DSATokenToKVPool(MLATokenToKVPool):
             override_kv_cache_dim=override_dim,
             dcp_replicated=dcp_replicated,
             post_capture_active=post_capture_active,
+            kv_buffer=kv_buffer,
         )
         size = self.size  # page-aligned upper bound under post-capture backing
         self.kv_scale_ue8m0 = kv_scale_ue8m0

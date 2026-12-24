@@ -63,6 +63,7 @@ def _trtllm_backend(metadata, *, dsa_index_topk, **overrides):
         attn_dcp_size=1,
         dsa_shards_index_k=False,
         loop_fused_h64_decode=False,
+        loop_cudnn=None,
         sparse_rows=lambda kv, **kwargs: SparseRowCache(kv, page_size=1),
     )
     backend.__dict__.update(overrides)
@@ -475,6 +476,49 @@ class TestDSABackendDPPadding(CustomTestCase):
         self.assertTrue(torch.all(output[2:] == 0))
         if not is_prefill:
             self.assertTrue(torch.all(forward_batch._attn_output == -7))
+
+
+@pytest.mark.parametrize("mode", [ForwardMode.EXTEND, ForwardMode.DECODE])
+def test_loop_cudnn_attention_takes_every_sparse_mla_call(mode):
+    """No row count or phase may fall through to a kernel with other rounding."""
+    calls = []
+
+    def forward(**kwargs):
+        calls.append(kwargs)
+        return torch.ones((*kwargs["query"].shape[:2], 2), dtype=torch.bfloat16)
+
+    lens = torch.tensor([8, 12], dtype=torch.int32)
+    backend = _trtllm_backend(
+        SimpleNamespace(cache_seqlens_int32=lens, max_seq_len_k=12),
+        dsa_index_topk=2,
+        use_fused_topk=True,
+        _get_fused_topk_page_table=lambda indices: indices + 5,
+        loop_cudnn=SimpleNamespace(forward=forward),
+    )
+    layer = RadixAttention(2, 3, 0.5, 1, 0, v_head_dim=2)
+    layer.loop_prefix_layer_id = 0
+    q = torch.arange(12, dtype=torch.float32).view(2, 2, 3)
+    selection = torch.tensor([[1, 0], [3, 2]], dtype=torch.int32)
+    # Any FlashInfer import would fail: the package has no attributes here.
+    with patch.dict(sys.modules, {"flashinfer": ModuleType("flashinfer")}):
+        output = DeepseekSparseAttnBackend._forward_trtllm(
+            backend,
+            q=q,
+            k=None,
+            v=None,
+            layer=layer,
+            forward_batch=SimpleNamespace(forward_mode=mode, _attn_output=None),
+            seq_lens=lens,
+            save_kv_cache=False,
+            topk_indices=selection,
+            is_prefill=mode is ForwardMode.EXTEND,
+        )
+    (call,) = calls
+    assert output.shape == (2, 1, 2, 2) and torch.all(output == 1)
+    assert torch.equal(call["query"], q) and call["scale"] == 0.5
+    assert call["slots"].tolist() == [[6, 5, -1, -1], [8, 7, -1, -1]]
+    # Layers that share a Top-K are recognized by the tensor itself.
+    assert call["selection"] is selection
 
 
 def test_merge_banks_hopper_output_contract():

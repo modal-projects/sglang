@@ -98,6 +98,7 @@ from sglang.srt.mem_cache.memory_pool import (
     PageMajorMHATokenToKVPool,
     ReqToTokenPool,
     UnlimitedOCRV2KVPool,
+    allocate_grouped_mla_buffers,
     get_minimax_sparse_index_dtype,
     spec_intermediate_bytes_per_req,
 )
@@ -3019,6 +3020,13 @@ class KVCacheConfigurator:
                     f"Post-capture KV sizing does not support {PoolCls.__name__}."
                 )
             pool_kwargs["post_capture_active"] = True
+        elif PoolCls is dsa_pool_class and skip_kv_layers is None:
+            layer_ids = range(self.layer_info.start_layer, self.layer_info.end_layer)
+            buffers = self._loop_bank_buffers(
+                dict.fromkeys(layer_ids, max_total_num_tokens + self.pool_page_size)
+            )
+            if buffers is not None:
+                pool_kwargs["kv_buffer"] = [buffers[i] for i in layer_ids]
         token_to_kv_pool = PoolCls(
             max_total_num_tokens,
             page_size=self.pool_page_size,
@@ -3047,6 +3055,33 @@ class KVCacheConfigurator:
             **pool_kwargs,
         )
         return token_to_kv_pool
+
+    def _loop_bank_buffers(
+        self, rows: dict[int, int]
+    ) -> Optional[dict[int, torch.Tensor]]:
+        """KV buffers of ``rows[layer_id]`` rows for cuDNN's GLM LoopLM attention,
+        which reads a later cycle's slot and its cycle-0 slot through one tensor.
+        None when that attention is off or refuses this cache when it starts."""
+        from sglang.srt.configs.glm_loop import resolve_glm_loop_layout
+
+        if (
+            not envs.SGLANG_OPT_GLM_LOOP_CUDNN_ATTENTION.get()
+            or self.kv_cache_dtype != torch.bfloat16
+            or get_memory().enable_hisparse
+        ):
+            return None
+        layout = resolve_glm_loop_layout(self.model_config.hf_config)
+        if layout is None:
+            return None
+        return allocate_grouped_mla_buffers(
+            rows,
+            dict(layout.alias_pairs),
+            kv_cache_dim=self.model_config.kv_lora_rank
+            + self.model_config.qk_rope_head_dim,
+            dtype=self.kv_cache_dtype,
+            device=self.device,
+            enable_memory_saver=get_exec().features.enable_memory_saver,
+        )
 
     def _build_hybrid_mla_swa_kv_pool(
         self,
@@ -3125,6 +3160,16 @@ class KVCacheConfigurator:
             swa_pool_kwargs.update(use_dsa=True, override_kv_cache_dim=swa_row_width)
 
         self._reject_kv_cache_dtype_skip_layers(pool="MLA sliding-window KV pools")
+        full_ids = self.layer_info.full_attention_layer_ids
+        swa_ids = self.layer_info.swa_attention_layer_ids
+        page_size = get_schedule().page_size
+        buffers = self._loop_bank_buffers(
+            dict.fromkeys(full_ids, full_max_total_num_tokens + page_size)
+            | dict.fromkeys(swa_ids, swa_max_total_num_tokens + page_size)
+        )
+        if buffers is not None:
+            full_pool_kwargs["kv_buffer"] = [buffers[i] for i in full_ids]
+            swa_pool_kwargs["kv_buffer"] = [buffers[i] for i in swa_ids]
         return SWAKVPool(
             size=full_max_total_num_tokens,
             size_swa=swa_max_total_num_tokens,

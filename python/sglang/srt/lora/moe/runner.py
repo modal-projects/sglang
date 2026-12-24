@@ -191,6 +191,7 @@ class MoeLoraRunner:
         self.swiglu_limit = float(swiglu_limit) if swiglu_limit is not None else None
         self.workspace = workspace if workspace is not None else LoraWorkspace()
         self.plans: dict[Phase, SelectedPlan] = {}
+        self._base_rows = _BASE_ONLY_ROWS
         # The adapter pools' rank; None serves base-only forwards.
         self.physical_rank: int | None = None
         # (provider, plan, shape key, layout) of the last forward; the next repeats it.
@@ -215,6 +216,7 @@ class MoeLoraRunner:
         workspace: LoraWorkspace | None = None,
         is_shared_outer: bool,
         physical_rank: int | None,
+        batch_invariant: bool = False,
     ) -> MoeLoraRunner:
         family = cls._admit(base_layer)
         weight_device = base_layer.w2_weight.device
@@ -234,7 +236,9 @@ class MoeLoraRunner:
             family, get_moe_runner_backend().value.removeprefix("lora_"), base_layer
         )
         plans = {}
-        base_rows = _BASE_ONLY_ROWS.values()
+        base_rows = (
+            dict.fromkeys(Phase, "route_major") if batch_invariant else _BASE_ONLY_ROWS
+        )
         if physical_rank is not None:
             architecture = architecture_for_capability(major)
             act_scale = (
@@ -260,6 +264,7 @@ class MoeLoraRunner:
                 quant_family=family,
                 vendor=vendor,
                 act_scale=act_scale,
+                batch_invariant=batch_invariant,
             )
             # Shared finalizers hold the rank reduction in one tile, tested up to 256.
             if physical_rank > 256 and any(
@@ -269,11 +274,11 @@ class MoeLoraRunner:
                 raise ValueError(
                     f"the shared finalizes are capped at rank 256, got {physical_rank}"
                 )
-            base_rows = (sel.base_gemm_rows for sel in plans.values())
+            base_rows = {phase: sel.base_gemm_rows for phase, sel in plans.items()}
         quant_infos: dict[type, object] = {}
         bound_providers: dict[type[MoeBaseProvider], MoeBaseProvider] = {}
         providers: dict[str, MoeBaseProvider] = {}
-        for rows in dict.fromkeys(base_rows):
+        for rows in dict.fromkeys(base_rows.values()):
             provider_cls = select_provider_cls(rows, family, vendor)
             if provider_cls not in bound_providers:
                 quant_info_cls = provider_cls.contract.quant_info_cls
@@ -299,6 +304,7 @@ class MoeLoraRunner:
                     physical_rank
                 )
         runner.plans = dict(plans)
+        runner._base_rows = base_rows
         runner.physical_rank = physical_rank
         if plans:
             _log_selection(plan_key, plans, runner.providers)
@@ -515,7 +521,7 @@ class MoeLoraRunner:
             return StandardCombineInput(hidden_states=output)
 
         phase = Phase.PREFILL if is_prefill else Phase.DECODE
-        provider = self.providers[_BASE_ONLY_ROWS[phase]]
+        provider = self.providers[self._base_rows[phase]]
         self.workspace.begin_forward(
             graph_mode=use_cuda_graph, is_prefill_graph=is_prefill
         )
@@ -565,7 +571,7 @@ class MoeLoraRunner:
         """Stage-slab bytes of one layer forward at this shape."""
         phase = Phase.PREFILL if is_prefill else Phase.DECODE
         selected = self.plans.get(phase)
-        rows = _BASE_ONLY_ROWS[phase] if selected is None else selected.base_gemm_rows
+        rows = self._base_rows[phase] if selected is None else selected.base_gemm_rows
         rank = self.physical_rank or 0
         return self._stage_layout(
             self.providers[rows],

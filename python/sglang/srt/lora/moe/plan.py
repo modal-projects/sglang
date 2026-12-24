@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from functools import cache
 from typing import Any, Literal, Mapping
@@ -587,6 +587,7 @@ class _PlansFileModel(pydantic.BaseModel):
     domain: _DomainModel = pydantic.Field(default_factory=_DomainModel)
     scenarios: list[_PlanRowModel] = pydantic.Field(default_factory=list)
     fallback: list[_PlanRowModel]
+    _from_override: bool = pydantic.PrivateAttr(default=False)
 
 
 _CONFIG_DIR = os.path.join(os.path.dirname(__file__), "configs")
@@ -610,27 +611,29 @@ def _validate_tile_ladder(rules: list[_TileRuleModel]) -> None:
         raise ValueError("tile rules must not be shadowed for every rank")
 
 
-def _read_table(name: str) -> dict | None:
+def _read_table(name: str) -> tuple[dict, bool] | None:
     from sglang.srt.environ import envs
 
     override_dir = envs.SGLANG_LORA_MOE_CONFIG_DIR.get()
     for directory in filter(None, (override_dir, _CONFIG_DIR)):
         path = os.path.join(directory, name)
         if os.path.isfile(path):
-            if directory == override_dir:
+            from_override = directory == override_dir
+            if from_override:
                 logger.info(
                     "MoE LoRA table %r loaded from override dir %s", name, directory
                 )
             with open(path) as handle:
-                return json.load(handle)
+                return json.load(handle), from_override
     return None
 
 
 @cache
 def _load_plans(architecture: str) -> _PlansFileModel:
-    raw = _read_table(f"{architecture}.plans.json")
-    if raw is None:
+    loaded = _read_table(f"{architecture}.plans.json")
+    if loaded is None:
         raise RuntimeError(f"no MoE LoRA plan table for architecture {architecture}")
+    raw, from_override = loaded
     table = _PlansFileModel.model_validate(raw)
     for row in (*table.scenarios, *table.fallback):
         layouts = (row.layout,) if row.layout is not None else ("per_expert", "shared")
@@ -647,6 +650,7 @@ def _load_plans(architecture: str) -> _PlansFileModel:
             for plan in plans:
                 _validate_plan_launch_config(plan, config)
         _validate_tile_ladder(row.tiles)
+    table._from_override = from_override
     return table
 
 
@@ -757,6 +761,7 @@ def resolve_plans(
     quant_family: str,
     vendor: str,
     act_scale: str = "static",
+    batch_invariant: bool = False,
 ) -> dict[Phase, SelectedPlan]:
     """``act_scale`` is the base layer's mode: ``static`` except per-token NVFP4."""
     table = _load_plans(architecture)
@@ -767,15 +772,19 @@ def resolve_plans(
     rows = table.scenarios if in_domain else []
     if not in_domain:
         _warn_out_of_domain(architecture, hidden_size, num_local_experts)
+    match_prefill_rounding = (
+        batch_invariant and is_shared_outer and not table._from_override
+    )
     selected: dict[Phase, SelectedPlan] = {}
     for phase in Phase:
+        lookup_phase = Phase.PREFILL if match_prefill_rounding else phase
         # Earlier rows take precedence, including wildcard rows.
         row = next(
             (
                 candidate
                 for candidate in (*rows, *table.fallback)
                 if candidate.layout in (None, layout_name)
-                and candidate.phase in (None, phase)
+                and candidate.phase in (None, lookup_phase)
                 and (candidate.max_rank is None or physical_rank <= candidate.max_rank)
                 and (candidate.min_rank is None or physical_rank >= candidate.min_rank)
                 and (
@@ -798,17 +807,30 @@ def resolve_plans(
         )
         if row is None:
             raise RuntimeError(
-                f"no MoE LoRA plan row matches ({layout_name}, {phase.value}) "
+                f"no MoE LoRA plan row matches ({layout_name}, {lookup_phase.value}) "
                 f"on {architecture}"
+            )
+        plan = _build_plan(
+            row.plan, activation=activation, is_shared_outer=is_shared_outer
+        )
+        if (
+            match_prefill_rounding
+            and phase is Phase.DECODE
+            and architecture == "sm100"
+            and in_domain
+            and quant_family == "mxfp8"
+            and vendor == "cutedsl"
+            and physical_rank <= 32
+        ):
+            plan = replace(
+                plan,
+                gate_up_overlap=GateUpOverlap.GATE_UP_A,
+                down_overlap=DownOverlap.DOWN_A,
             )
         selected[phase] = SelectedPlan(
             name=row.name,
             base_gemm_rows=row.base_gemm_rows,
-            plan=_build_plan(
-                row.plan,
-                activation=activation,
-                is_shared_outer=is_shared_outer,
-            ),
+            plan=plan,
             tiles=_tile_table(row.tiles, physical_rank),
         )
     return selected

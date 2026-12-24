@@ -52,6 +52,7 @@ class DenseLoraRunner:
         max_loras: int,
         device: torch.device,
         architecture: str | None = None,
+        batch_invariant: bool = False,
     ) -> None:
         self.workspace = workspace
         self.max_loras = max_loras
@@ -62,10 +63,17 @@ class DenseLoraRunner:
             else:
                 architecture = "default"
         self.architecture = architecture
+        self.batch_invariant = batch_invariant
         # Validate the architecture's plan table (and any override) at startup.
         load_plans(architecture)
         self._plan_tables: dict[int, DensePlanTable] = {}
         self.reset()
+
+    def set_batch_invariant(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        if enabled != self.batch_invariant:
+            self.batch_invariant = enabled
+            self._plan_tables.clear()
 
     def reset(self) -> None:
         self.phase = Phase.DECODE
@@ -128,7 +136,9 @@ class DenseLoraRunner:
         self.set_num_tokens(num_tokens)
         table = self._plan_tables.get(max_rank)
         if table is None:
-            table = DensePlanTable(self.architecture, max_rank)
+            table = DensePlanTable(
+                self.architecture, max_rank, batch_invariant=self.batch_invariant
+            )
             self._plan_tables[max_rank] = table
         return table.plan_for(kind, self.phase, num_tokens, in_features, out_features)
 

@@ -1240,6 +1240,9 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
                 workspace=lora_backend.lora_workspace,
                 is_shared_outer=experts_shared_outer_loras,
                 physical_rank=max_lora_rank,
+                batch_invariant=bool(
+                    getattr(lora_backend, "batch_invariant_plans", False)
+                ),
             )
             derived = self._moe_lora_runner.derived_base_weights
             if derived is not None:

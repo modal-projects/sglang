@@ -174,49 +174,86 @@ class _PlanRowModel(pydantic.BaseModel):
         return self
 
 
+def _batch_invariant_linear_plans(architecture: str) -> list[_PlanRowModel]:
+    linear = [DenseLoraKind.LINEAR]
+    default = _PlanRowModel(
+        name="invariant.linear",
+        kinds=linear,
+        spec=_PlanSpecModel(block_size=64, overlap=Overlap.A),
+    )
+    if architecture != "sm100":
+        return [default]
+    # Narrow M and N for sparse adapter batches, keeping the prefill K reduction.
+    decode = _PlanRowModel(
+        name="invariant.linear.decode",
+        phase=Phase.DECODE,
+        kinds=linear,
+        max_tokens=32,
+        max_rank=32,
+        spec=_PlanSpecModel(
+            block_size=16,
+            overlap=Overlap.A,
+            a_tiles={**_a_tiles(), "BLOCK_SIZE_N": 16, "num_stages": 4},
+        ),
+    )
+    return [decode, default]
+
+
 class _PlansFileModel(pydantic.BaseModel):
     model_config = pydantic.ConfigDict(extra="forbid")
 
     rows: list[_PlanRowModel]
+    _from_override: bool = pydantic.PrivateAttr(default=False)
 
 
-def _read_table(name: str) -> dict | None:
+def _read_table(name: str) -> tuple[dict, bool] | None:
     from sglang.srt.environ import envs
 
     override_dir = envs.SGLANG_LORA_DENSE_CONFIG_DIR.get()
     for directory in filter(None, (override_dir, _CONFIG_DIR)):
         path = os.path.join(directory, name)
         if os.path.isfile(path):
-            if directory == override_dir:
+            from_override = directory == override_dir
+            if from_override:
                 logger.info(
                     "dense LoRA table %r loaded from override dir %s", name, directory
                 )
             with open(path) as handle:
-                return json.load(handle)
+                return json.load(handle), from_override
     return None
 
 
 @cache
 def load_plans(architecture: str) -> _PlansFileModel | None:
-    raw = _read_table(f"{architecture}.plans.json")
-    if raw is None:
+    loaded = _read_table(f"{architecture}.plans.json")
+    if loaded is None:
         return None
+    raw, from_override = loaded
     table = _PlansFileModel.model_validate(raw)
     for row in table.rows:
         try:
             DensePlan(**row.spec.model_dump())
         except ValueError as exc:
             raise ValueError(f"dense LoRA row {row.name!r}: {exc}") from exc
+    table._from_override = from_override
     return table
 
 
 class DensePlanTable:
     """Select and cache the first compatible plan row."""
 
-    def __init__(self, architecture: str, max_rank: int) -> None:
+    def __init__(
+        self,
+        architecture: str,
+        max_rank: int,
+        *,
+        batch_invariant: bool = False,
+    ) -> None:
         table = load_plans(architecture)
         self._rows = table.rows if table is not None else []
         self._max_rank = max_rank
+        if batch_invariant and (table is None or not table._from_override):
+            self._rows = [*_batch_invariant_linear_plans(architecture), *self._rows]
         self._bounds = sorted(
             {row.max_tokens for row in self._rows if row.max_tokens is not None}
         )

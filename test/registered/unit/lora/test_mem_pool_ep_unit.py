@@ -1032,8 +1032,7 @@ class TestMaxRankSpacedDenseLoad(unittest.TestCase):
             added_tokens_embeddings={},
         )
 
-        _load_lora_weight_to_buffer(
-            pool,
+        request = dict(
             uid="rank2",
             buffer_id=0,
             lora_adapter=adapter,
@@ -1043,6 +1042,11 @@ class TestMaxRankSpacedDenseLoad(unittest.TestCase):
             lora_embed_tokens_module=None,
             lora_lm_head_module=None,
         )
+
+        _load_lora_weight_to_buffer(pool, **request, validate_only=True)
+        self.assertTrue(torch.all(pool.A_buffer["qkv_proj"][0] == -7))
+        self.assertTrue(torch.all(pool.B_buffer["qkv_proj"][0] == -7))
+        _load_lora_weight_to_buffer(pool, **request)
 
         expected_a = torch.zeros(3 * max_r, hidden)
         for p in range(3):

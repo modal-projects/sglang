@@ -32,6 +32,8 @@ from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecision
 from sglang.srt.layers.rotary_embedding.mrope import MRotaryEmbedding
 from sglang.srt.lora.lora import LoRAAdapter
 from sglang.srt.lora.lora_config import LoRAConfig
+from sglang.srt.lora.lora_manager import LoRAManager
+from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.lora.utils import get_hidden_dim, get_lora_layer_slots
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, unwrap_write_loc
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
@@ -65,6 +67,7 @@ from sglang.srt.models.glm_loop import (
     serve_block_fp8_experts_as_mxfp8,
 )
 from sglang.srt.models.glm_loop_nextn import GlmLoopForConditionalGenerationNextN
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
 
@@ -1982,6 +1985,177 @@ class TestLoopLoraLayerSlots(CustomTestCase):
         # Both cycles read one layer: its tensors are staged and normalized once.
         self.assertIs(adapter.layers[9], adapter.layers[5])
         self.assertEqual(tuple(adapter.layers[9].weights[gate_up].shape), (4, 8))
+
+    def test_strict_attention_rejects_invalid_fp32_scale(self) -> None:
+        for alpha in (True, float("nan"), float("inf"), 1e41, -1e41):
+            config = LoRAConfig.from_dict(
+                dict(
+                    peft_type="LORA",
+                    r=2,
+                    lora_alpha=alpha,
+                    target_modules=[
+                        "q_a_proj",
+                        "q_b_proj",
+                        "kv_a_proj_with_mqa",
+                        "o_proj",
+                    ],
+                )
+            )
+            with (
+                self.subTest(alpha=alpha),
+                self.assertRaisesRegex(ValueError, "scaling"),
+            ):
+                self.model.prepare_strict_lora_weights(
+                    config, {}, torch.bfloat16, False
+                )
+
+    def _load_adapter(self, invariant, targets, config, tensors):
+        with (
+            envs.SGLANG_OPT_GLM_LOOP_BATCH_INVARIANT.override(invariant),
+            get_context().override_server_args(
+                lora_strict_loading=True,
+                lora_backend="triton_v2",
+                enable_lora_overlap_loading=False,
+            ) as args,
+            get_parallel().override(
+                tp_size=1,
+                attn_dp_size=1,
+                attn_tp_size=1,
+                attn_cp_size=1,
+                moe_tp_size=1,
+                moe_ep_size=1,
+            ),
+            patch.object(LoRAManager, "init_state", lambda *_, **__: None),
+        ):
+            manager = LoRAManager(
+                base_model=self.model,
+                base_hf_config=self.config,
+                max_device_loras=4,
+                load_config=None,
+                dtype=torch.bfloat16,
+                server_args=args,
+                lora_backend="triton_v2",
+            )
+        manager.configs = {}
+        manager.loras = {}
+        manager.lora_refs = {}
+        manager.num_pinned_loras = 0
+        manager.target_modules = targets
+        result = manager.load_lora_adapter_from_tensors(
+            LoRARef("a", "a", "__stream__", False), tensors, config
+        )
+        if result.success:
+            adapter = manager.loras["a"]
+            self.assertIs(adapter.layers[5], adapter.layers[9])
+        else:
+            self.assertFalse(manager.loras)
+        return result
+
+    def test_strict_loading_only_requires_shared_outer_layout_in_invariant_mode(self):
+        self.model.anchor = nn.Parameter(torch.empty(1))
+        self.config.num_attention_heads = 2
+        self.config.q_lora_rank = 4
+        self.config.qk_nope_head_dim = 4
+        self.model.loop_layout = expand_glm_loop_config(self.config)
+        q_config = dict(
+            peft_type="LORA", r=2, lora_alpha=2, target_modules=["q_b_proj"]
+        )
+        q_weights = {}
+        for layer in range(12):
+            name = f"base_model.model.model.language_model.layers.{layer}.self_attn.q_b_proj"
+            q_weights[name + ".lora_A.weight"] = torch.ones(2, 4)
+            q_weights[name + ".lora_B.weight"] = torch.ones(24, 2)
+        mlp, individual = self._mlp_adapter(shared_outer=False)
+        _, shared = self._mlp_adapter()
+        for invariant in (False, True):
+            for targets, config, tensors, allowed in (
+                ({"q_b_proj"}, q_config, q_weights, not invariant),
+                (
+                    {"gate_up_proj", "down_proj"},
+                    mlp.hf_config,
+                    individual,
+                    not invariant,
+                ),
+                ({"gate_up_proj", "down_proj"}, mlp.hf_config, shared, True),
+            ):
+                with self.subTest(
+                    invariant=invariant, targets=targets, allowed=allowed
+                ):
+                    result = self._load_adapter(
+                        invariant, targets, config, tensors.copy()
+                    )
+                    self.assertEqual(result.success, allowed, result.error_message)
+
+    def test_strict_layout_rejects_unsupported_scaling(self):
+        config, tensors = self._mlp_adapter()
+        for option in ("use_rslora", "rank_pattern", "alpha_pattern"):
+            with (
+                self.subTest(option=option),
+                self.assertRaisesRegex(ValueError, option),
+            ):
+                changes = {option: True if option == "use_rslora" else {"down_proj": 4}}
+                self.model.prepare_strict_lora_weights(
+                    LoRAConfig.from_dict(config.hf_config | changes),
+                    tensors,
+                    torch.bfloat16,
+                    False,
+                )
+
+    def _mlp_adapter(self, shared_outer=True):
+        self.config.intermediate_size = 6
+        self.config.moe_intermediate_size = 4
+        self.config.n_routed_experts = 2
+        config = LoRAConfig.from_dict(
+            dict(
+                peft_type="LORA",
+                r=2,
+                lora_alpha=2,
+                target_modules=["gate_proj", "up_proj", "down_proj"],
+            )
+        )
+        tensors = {}
+        for layer in range(12):
+            prefix = f"base_model.model.model.language_model.layers.{layer}.mlp."
+            for group in [""] if layer < 2 else ["shared_experts.", "experts."]:
+                inner = (2,) if group == "experts." else ()
+                outer = (1,) if inner and shared_outer else inner
+                width = 6 if layer < 2 else 4
+                for name in ["gate_proj", "up_proj", "down_proj"]:
+                    key = prefix + group + name
+                    if name == "down_proj":
+                        a, b = (*inner, 2, width), (*outer, 8, 2)
+                    else:
+                        a, b = (*outer, 2, 8), (*inner, width, 2)
+                    tensors[key + ".lora_A.weight"] = torch.ones(a)
+                    tensors[key + ".lora_B.weight"] = torch.ones(b)
+
+        return config, tensors
+
+    def test_strict_mlp_checks_both_factors_before_stacking(self) -> None:
+        config, tensors = self._mlp_adapter()
+        prepare = self.model.prepare_strict_lora_weights
+        staged = prepare(config, tensors, torch.bfloat16, False)
+        for name in (
+            "0.mlp.up_proj.lora_A.weight",
+            "5.mlp.shared_experts.up_proj.lora_B.weight",
+            "11.mlp.experts.up_proj.lora_B.weight",
+        ):
+            key = "base_model.model.model.language_model.layers." + name
+            with self.subTest(name=name):
+                weight = tensors.pop(key)
+                with self.assertRaisesRegex(ValueError, "Missing.*up_proj"):
+                    prepare(config, tensors, torch.bfloat16, False)
+                tensors[key] = weight
+        tensors[key][-1, -1, -1] = torch.nan
+        self.assertTrue(torch.all(staged[key] == 1))
+        with self.assertRaisesRegex(ValueError, "Non-finite.*up_proj"):
+            prepare(config, tensors, torch.bfloat16, False)
+        tensors[key] = weight[:1]
+        with self.assertRaisesRegex(ValueError, "shape"):
+            prepare(config, tensors, torch.bfloat16, False)
+        tensors["model.visual.layers.0.mlp.up_proj.lora_A.weight"] = weight
+        with self.assertRaisesRegex(ValueError, "Unexpected.*visual"):
+            prepare(config, tensors, torch.bfloat16, False)
 
     def test_wrapped_down_projection_receives_dense_activations(self):
         from sglang.srt.lora.layers import RowParallelLinearWithLoRA

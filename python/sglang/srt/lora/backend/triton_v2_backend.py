@@ -67,6 +67,16 @@ class TritonV2LoRABackend(BaseLoRABackend):
         self.lm_head_runner: DenseLoraRunner | None = None
         self.decode_cuda_graph_batch_info: _BatchInfo | None = None
 
+    @property
+    def batch_invariant_plans(self) -> bool:
+        return self.runner.batch_invariant
+
+    @batch_invariant_plans.setter
+    def batch_invariant_plans(self, value: bool) -> None:
+        self.runner.set_batch_invariant(value)
+        if self.lm_head_runner is not None:
+            self.lm_head_runner.set_batch_invariant(value)
+
     def validate_lora_targets(self, base_model, target_modules: set[str]) -> None:
         if "lm_head" in target_modules and self.lm_head_runner is None:
             # Pruned/chunked logits run outside the model graph on their own rows.
@@ -75,6 +85,7 @@ class TritonV2LoRABackend(BaseLoRABackend):
                 max_loras=self.max_device_loras,
                 device=self.device,
                 architecture=self.runner.architecture,
+                batch_invariant=self.runner.batch_invariant,
             )
 
     def reset_batch_state(self):

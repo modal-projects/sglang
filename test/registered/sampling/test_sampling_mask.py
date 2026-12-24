@@ -353,6 +353,67 @@ class TestSamplingMaskCapture(CustomTestCase):
         self.assertIsNone(output.next_token_sampling_mask_idx[0])
         self.assertIsNone(output.next_token_sampling_mask_idx[2])
 
+    def test_pytorch_nonmonotonic_cumsum_has_no_support_logprob_holes(self):
+        def _hillis_steele_4(x: torch.Tensor, dim: int = -1) -> torch.Tensor:
+            s1 = x.clone()
+            s1[..., 1:] = x[..., 1:] + x[..., :-1]
+            s2 = s1.clone()
+            s2[..., 2:] = s1[..., 2:] + s1[..., :-2]
+            return s2
+
+        top_p_lt1 = float(torch.tensor(1.0 - 2.0**-23, dtype=torch.float32).item())
+        probs = torch.tensor(
+            [
+                [0.75, 0.25 + 2.0**-24, 2.0**-25, 2.0**-30],
+                [0.75, 0.25 - 2.0**-23 + 2.0**-25, 2.0**-26, 2.0**-31],
+            ],
+            dtype=torch.float32,
+            device="cuda",
+        )
+        sampling_info = SimpleNamespace(
+            sampling_seeds=None,
+            facts=SamplingFacts(
+                need_top_k=True,
+                need_top_p=True,
+                need_min_p=False,
+                max_top_k=4,
+            ),
+            top_ks=torch.tensor([4, 4], dtype=torch.int32, device="cuda"),
+            top_ps=torch.tensor([1.0, top_p_lt1], dtype=torch.float32, device="cuda"),
+            min_ps=torch.zeros(2, dtype=torch.float32, device="cuda"),
+            sampling_mask_batch_indices=torch.tensor([0, 1], device="cuda"),
+        )
+        with (
+            patch.object(
+                sampler_module,
+                "get_exec",
+                return_value=SimpleNamespace(
+                    kernel=SimpleNamespace(sampling_backend="pytorch")
+                ),
+            ),
+            patch.object(
+                sampler_module.torch, "cumsum", side_effect=_hillis_steele_4
+            ),
+        ):
+            sampled, capture = self.sampler._sample_from_probs(
+                probs,
+                sampling_info,
+                positions=torch.zeros(2, dtype=torch.int64, device="cuda"),
+                simple_sampling_case=False,
+            )
+
+        output = self._materialize(sampled, capture, requested_rows=[0, 1])
+        self.assertEqual(
+            output.next_token_sampling_mask_status,
+            [SamplingMaskStatus.OK, SamplingMaskStatus.OK],
+        )
+        self.assertEqual(len(output.next_token_sampling_mask_idx[0]), 4)
+        self.assertEqual(len(output.next_token_sampling_mask_idx[1]), 2)
+        for row in (0, 1):
+            lps = output.next_token_sampling_logprobs[row].tolist()
+            self.assertTrue(all(math.isfinite(lp) and lp <= 0.0 for lp in lps))
+            self.assertAlmostEqual(sum(math.exp(lp) for lp in lps), 1.0, delta=1e-5)
+
 
 class SamplingMaskTestMixin:
     @classmethod
@@ -806,6 +867,35 @@ class TestSamplingMaskPacking(CustomTestCase):
         )
         self.assertEqual(output.next_token_sampling_mask_idx, [None])
         self.assertEqual(output.next_token_sampling_logprobs, [None])
+
+    def test_interior_zero_hole_and_nan_mark_invalid(self):
+        for name, weights, token_ids, sampled in (
+            (
+                "interior_zero_hole",
+                torch.tensor([[0.7, 0.0, 0.3, 0.0]]),
+                torch.tensor([[0, 1, 2, 3]], dtype=torch.int32),
+                0,
+            ),
+            (
+                "nan_weight",
+                torch.tensor([[float("nan"), 0.7, 0.3, 0.0]]),
+                torch.tensor([[0, 1, 2, 3]], dtype=torch.int32),
+                1,
+            ),
+        ):
+            with self.subTest(case=name):
+                capture = _SamplingMaskCapture(
+                    batch_rows=torch.tensor([0]),
+                    weights=weights,
+                    token_ids=token_ids,
+                    selected_weight=torch.tensor([0.7]),
+                )
+                output = self.sampler._build_sampling_mask_output(
+                    torch.tensor([sampled]),
+                    capture,
+                    support_capture_indices=torch.tensor([0]),
+                )
+                self.assertEqual(output.statuses.tolist(), [SamplingMaskStatus.INVALID])
 
 
 class TestSamplingMaskDeterministic(SamplingMaskTestMixin, CustomTestCase):

@@ -1607,7 +1607,8 @@ class HybridLinearAttnBackend(AttentionBackend):
             src_indices_raw=src_indices_raw,
         )
 
-        self._update_ple_state_after_mtp_verify(
+        self.commit_ple_state_after_verify(
+            req_pool,
             state_indices_tensor,
             last_correct_step_indices,
             mamba_track_indices,
@@ -1657,8 +1658,10 @@ class HybridLinearAttnBackend(AttentionBackend):
             :, src_indices[valid_indices], steps[valid_indices]
         ]
 
-    def _update_ple_state_after_mtp_verify(
-        self,
+    @classmethod
+    def commit_ple_state_after_verify(
+        cls,
+        req_to_token_pool: HybridReqToTokenPool,
         state_indices_tensor: torch.Tensor,
         last_correct_step_indices: torch.Tensor,
         mamba_track_indices: Optional[torch.Tensor],
@@ -1666,7 +1669,6 @@ class HybridLinearAttnBackend(AttentionBackend):
         src_indices_raw: Optional[torch.Tensor] = None,
     ):
         """Roll the accepted per-step PLE side states into their main slots."""
-        req_to_token_pool = self.linear_attn_backend.req_to_token_pool
         if mamba_track_indices is not None:
             assert mamba_steps_to_track is not None
 
@@ -1696,7 +1698,7 @@ class HybridLinearAttnBackend(AttentionBackend):
             )
 
         for state, intermediate_state in state_pairs:
-            self._scatter_speculative_state_with_mask(
+            cls._scatter_speculative_state_with_mask(
                 state,
                 intermediate_state,
                 state_indices_tensor,
@@ -1704,7 +1706,7 @@ class HybridLinearAttnBackend(AttentionBackend):
                 src_indices_raw,
             )
             if mamba_track_indices is not None:
-                self._scatter_speculative_state_with_mask(
+                cls._scatter_speculative_state_with_mask(
                     state,
                     intermediate_state,
                     mamba_track_indices,

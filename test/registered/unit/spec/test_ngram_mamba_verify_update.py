@@ -205,6 +205,14 @@ class TestPPReplaySSMVerifySourceRows(CustomTestCase):
 
         target_worker = MagicMock()
         req_pool = target_worker.model_runner.req_to_token_pool
+        ngram = req_pool.ngram_pool
+        ngram.context = torch.zeros(8, 2, dtype=torch.int64)
+        ngram.intermediate_context = torch.arange(24 * 3 * 2).reshape(24, 3, 2)
+        conv = req_pool.short_conv_pool
+        conv.conv_state = torch.zeros(2, 8, 1)
+        conv.intermediate_conv_state = (
+            torch.arange(2 * 24 * 3).float().reshape(2, 24, 3, 1)
+        )
         req_pool.mamba_pool.replayssm_spec_fold = False
         req_pool.mamba_pool.replayssm_is_kda = False
         req_pool.mamba_pool.replayssm_cache_base = torch.empty(1)
@@ -254,6 +262,13 @@ class TestPPReplaySSMVerifySourceRows(CustomTestCase):
 
         scatter.assert_called_once()
         torch.testing.assert_close(scatter.call_args.args[4], batch.req_pool_indices)
+        for slot, row, step in [(5, 17, 1), (7, 23, 0)]:
+            torch.testing.assert_close(
+                ngram.context[slot], ngram.intermediate_context[row, step]
+            )
+            torch.testing.assert_close(
+                conv.conv_state[:, slot], conv.intermediate_conv_state[:, row, step]
+            )
 
 
 class TestDelayedMambaCommitBatchPairing(CustomTestCase):

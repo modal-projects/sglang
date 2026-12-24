@@ -54,6 +54,24 @@ def _eplb_map_record_hist_kernel(
     tl.atomic_add(load_ptr + bins, histogram, mask=bins < num_physical)
 
 
+@triton.jit
+def _map_local_experts_kernel(Ids, Mapping, Out, total, experts, BLOCK: tl.constexpr):
+    idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    expert = tl.load(Ids + idx, mask=idx < total, other=-1)
+    tl.device_assert(expert < experts, "global expert id out of range")
+    local = tl.load(Mapping + expert, mask=(expert >= 0) & (expert < experts), other=-1)
+    tl.store(Out + idx, local, mask=idx < total)
+
+
+def map_local_experts(ids: torch.Tensor, mapping: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(ids, dtype=mapping.dtype)
+    n = ids.numel()
+    _map_local_experts_kernel[(triton.cdiv(n, 128),)](
+        ids, mapping, out, n, mapping.numel(), BLOCK=128, num_warps=1
+    )
+    return out
+
+
 def _launch_map_record_hist(
     topk_ids: torch.Tensor,
     load_buffer: torch.Tensor,

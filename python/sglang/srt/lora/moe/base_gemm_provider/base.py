@@ -284,46 +284,24 @@ class MoeBaseProvider:
             lora_delta=lora_delta,
         )
 
-    def shared_outer_finalize(
+    def shared_token_delta(
         self,
-        row_state,
         *,
-        down_rows: torch.Tensor,
         bridge: torch.Tensor,
         b_down: torch.Tensor,
         routing: RouteView,
         topk_weights: torch.Tensor,
-        routed_scaling_factor: float | None,
-        output: torch.Tensor,
-        family: FinalizeFamily,
         launch_config: MoeLoraLaunchConfig,
         workspace: LoraWorkspace,
         token_route: RouteView | None,
-    ) -> None:
-        from sglang.srt.lora.moe.plan import FinalizeFamily, Site
+    ) -> torch.Tensor:
+        from sglang.kernels.ops.lora.moe.finalize import (
+            invoke_shared_token_delta_reduce,
+        )
+        from sglang.kernels.ops.lora.moe.lora_b import grouped_lora_b
+        from sglang.srt.lora.moe.plan import Site
 
-        if topk_weights.dtype != torch.float32:
-            raise TypeError(
-                "topk_weights must stay FP32 until the finalize applies them"
-            )
-        if family is FinalizeFamily.SHARED_ONE_PASS:
-            from sglang.kernels.ops.lora.moe.finalize import invoke_shared_one_pass
-
-            invoke_shared_one_pass(
-                num_local_experts=self.num_local_experts,
-                down_rows=down_rows,
-                pair_to_row=row_state.pair_to_row,
-                bridge=bridge,
-                b_down=b_down,
-                routing=routing,
-                topk_weights=topk_weights,
-                routed_scaling_factor=routed_scaling_factor,
-                output=output,
-                config=launch_config.shared_one_pass,
-            )
-            return
-
-        num_tokens = output.shape[0]
+        num_tokens = routing.num_tokens
         token_rank = workspace.stage(
             "finalize:shared_token_rank",
             (num_tokens, bridge.shape[1]),
@@ -336,12 +314,6 @@ class MoeBaseProvider:
             dtype=torch.bfloat16,
             device=bridge.device,
         )
-        from sglang.kernels.ops.lora.moe.finalize import (
-            invoke_shared_token_delta_reduce,
-            invoke_shared_token_delta_tail,
-        )
-        from sglang.kernels.ops.lora.moe.lora_b import grouped_lora_b
-
         invoke_shared_token_delta_reduce(
             num_local_experts=self.num_local_experts,
             bridge=bridge,
@@ -359,6 +331,58 @@ class MoeBaseProvider:
             config=launch_config.for_b(Site.DOWN),
             pair_bridge=True,
         )
+        return token_delta
+
+    def shared_outer_finalize(
+        self,
+        row_state,
+        *,
+        down_rows: torch.Tensor,
+        bridge: torch.Tensor,
+        b_down: torch.Tensor,
+        routing: RouteView,
+        topk_weights: torch.Tensor,
+        routed_scaling_factor: float | None,
+        output: torch.Tensor,
+        family: FinalizeFamily,
+        launch_config: MoeLoraLaunchConfig,
+        workspace: LoraWorkspace,
+        token_route: RouteView | None,
+        token_delta: torch.Tensor | None = None,
+    ) -> None:
+        from sglang.srt.lora.moe.plan import FinalizeFamily
+
+        if family is FinalizeFamily.SHARED_ONE_PASS:
+            from sglang.kernels.ops.lora.moe.finalize import invoke_shared_one_pass
+
+            invoke_shared_one_pass(
+                num_local_experts=self.num_local_experts,
+                down_rows=down_rows,
+                pair_to_row=row_state.pair_to_row,
+                bridge=bridge,
+                b_down=b_down,
+                routing=routing,
+                topk_weights=topk_weights,
+                routed_scaling_factor=routed_scaling_factor,
+                output=output,
+                config=launch_config.shared_one_pass,
+            )
+            return
+
+        if token_delta is None:
+            token_delta = self.shared_token_delta(
+                bridge=bridge,
+                b_down=b_down,
+                routing=routing,
+                topk_weights=topk_weights,
+                launch_config=launch_config,
+                workspace=workspace,
+                token_route=token_route,
+            )
+        from sglang.kernels.ops.lora.moe.finalize import (
+            invoke_shared_token_delta_tail,
+        )
+
         invoke_shared_token_delta_tail(
             num_local_experts=self.num_local_experts,
             down_rows=down_rows,

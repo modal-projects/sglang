@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, NamedTuple, Optional, Tuple
 
 import torch
 
+from sglang.kernels.ops.moe.eplb_map_record import map_local_experts
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
@@ -98,6 +99,14 @@ def _map_topk_ids_to_local_experts(
     topk_ids: torch.Tensor, local_expert_mapping: torch.Tensor
 ) -> torch.Tensor:
     """Map global expert ids while preserving the ``-1`` drop sentinel."""
+    if (
+        _envs.SGLANG_OPT_GLM_LOOP_BATCH_INVARIANT.get()
+        and topk_ids.is_cuda
+        and topk_ids.is_contiguous()
+        and local_expert_mapping.is_contiguous()
+        and 0 < topk_ids.numel() <= 1024
+    ):
+        return map_local_experts(topk_ids, local_expert_mapping)
     return torch.where(
         topk_ids < 0,
         -1,

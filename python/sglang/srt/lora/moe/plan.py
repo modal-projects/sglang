@@ -220,6 +220,7 @@ class MoePlan:
     down_overlap: DownOverlap = DownOverlap.NONE
     down_b_into_base: bool = False
     route_builder: RouteBuilderFamily = RouteBuilderFamily.STANDARD
+    force_beside_base: bool = False
 
     def __post_init__(self) -> None:
         if self.gate_up_a.site is not Site.GATE_UP:
@@ -267,9 +268,14 @@ class MoePlan:
             raise ValueError(
                 "gate/up-A+B overlap requires standalone gate/up B; the act stage owns it"
             )
-        if self.down_overlap is DownOverlap.DOWN_A_B and self.down_b is None:
+        if (
+            self.down_overlap is DownOverlap.DOWN_A_B
+            and self.down_b is None
+            and self.finalize.family is not FinalizeFamily.SHARED_TOKEN_DELTA
+        ):
             raise ValueError(
-                f"{self.down_overlap.value} overlap requires standalone down B"
+                f"{self.down_overlap.value} overlap requires standalone down B "
+                "or shared_token_delta finalize"
             )
 
         if self.down_b is not None and self.down_b.family is BFamily.EPILOGUE:
@@ -413,6 +419,7 @@ class MoeLoraLaunchConfig:
         default_factory=_shared_token_delta_default
     )
     shared_one_pass: dict[str, int] = field(default_factory=_shared_one_pass_default)
+    down_gemm_first: bool = False
 
     def __post_init__(self) -> None:
         # tl.dot requires a power-of-two row tile of at least 16.
@@ -750,6 +757,67 @@ def _warn_out_of_domain(
     )
 
 
+def _batch_invariant_decode_tiles(
+    plan: MoePlan, prefill_tiles: TileTable, physical_rank: int
+) -> TileTable:
+    fallback = prefill_tiles.config_for(1 << 30)
+    shrink = {
+        "BLOCK_SIZE_K": 128,
+        "BLOCK_SIZE_N": 16,
+        "GROUP_SIZE_M": 8,
+        "num_warps": 4,
+    }
+
+    def tile(
+        bound: int,
+        act_w: int,
+        act_warps: int,
+        down_b_n: int,
+        tail_h: int,
+        tail_warps: int,
+    ) -> tuple[int, MoeLoraLaunchConfig]:
+        config = MoeLoraLaunchConfig(
+            routing_block_size=16,
+            down_gemm_first=bound > 16,
+            gate_up_a={**shrink, "num_stages": 6},
+            down_a={**shrink, "num_stages": 4},
+            b_activation={
+                "BLOCK_SIZE_K": 16 if physical_rank <= 16 else 32,
+                "BLOCK_SIZE_W": act_w,
+                "GROUP_SIZE_M": 8,
+                "num_stages": 2,
+                "num_warps": act_warps,
+            },
+            down_b={
+                "BLOCK_SIZE_K": 64,
+                "BLOCK_SIZE_N": down_b_n,
+                "GROUP_SIZE_M": 8,
+                "num_stages": 2,
+                "num_warps": 4,
+            },
+            shared_token_delta={
+                "reduce": {"BLOCK_SIZE_T": 1, "num_stages": 2, "num_warps": 1},
+                "tail": {
+                    "BLOCK_SIZE_H": tail_h,
+                    "num_stages": 2,
+                    "num_warps": tail_warps,
+                },
+            },
+        )
+        _validate_plan_launch_config(plan, config)
+        return bound, config
+
+    return TileTable(
+        [
+            tile(4, act_w=32, act_warps=4, down_b_n=64, tail_h=128, tail_warps=2),
+            tile(16, act_w=64, act_warps=4, down_b_n=128, tail_h=256, tail_warps=4),
+            tile(32, act_w=64, act_warps=4, down_b_n=128, tail_h=256, tail_warps=4),
+            tile(128, act_w=128, act_warps=8, down_b_n=128, tail_h=512, tail_warps=4),
+            (1 << 30, fallback),
+        ]
+    )
+
+
 def resolve_plans(
     *,
     architecture: str,
@@ -813,6 +881,8 @@ def resolve_plans(
         plan = _build_plan(
             row.plan, activation=activation, is_shared_outer=is_shared_outer
         )
+        tiles = _tile_table(row.tiles, physical_rank)
+        base_gemm_rows = row.base_gemm_rows
         if (
             match_prefill_rounding
             and phase is Phase.DECODE
@@ -825,12 +895,16 @@ def resolve_plans(
             plan = replace(
                 plan,
                 gate_up_overlap=GateUpOverlap.GATE_UP_A,
-                down_overlap=DownOverlap.DOWN_A,
+                down_overlap=DownOverlap.DOWN_A_B,
+                route_builder=RouteBuilderFamily.BESIDE_BASE,
+                force_beside_base=True,
             )
+            tiles = _batch_invariant_decode_tiles(plan, tiles, physical_rank)
+            base_gemm_rows = "expert_major"
         selected[phase] = SelectedPlan(
             name=row.name,
-            base_gemm_rows=row.base_gemm_rows,
+            base_gemm_rows=base_gemm_rows,
             plan=plan,
-            tiles=_tile_table(row.tiles, physical_rank),
+            tiles=tiles,
         )
     return selected

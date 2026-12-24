@@ -4,6 +4,7 @@ import torch
 
 from sglang.kernels.ops.moe.eplb_map_record import (
     eplb_map_and_record,
+    map_local_experts,
     record_physical_counts,
 )
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
@@ -14,6 +15,24 @@ register_amd_ci(est_time=10, suite="base-b-test-1-gpu-small-amd")
 
 
 class TestEplbMapRecord(CustomTestCase):
+    def test_map_local_experts_graph_replay(self):
+        mapping = torch.full((256,), -1, dtype=torch.int32, device="cuda")
+        mapping[32:64] = torch.arange(32, device="cuda")
+        for dtype in (torch.int32, torch.int64):
+            ids = torch.full((17, 8), -1, dtype=dtype, device="cuda")
+            map_local_experts(ids, mapping)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                local = map_local_experts(ids, mapping)
+            ids[:] = torch.tensor([-3, -1, 0, 31, 32, 33, 63, 64], device="cuda")
+            graph.replay()
+            expected = torch.tensor([-1, -1, -1, -1, 0, 1, 31, -1], device="cuda")
+            self.assertEqual(local.dtype, mapping.dtype)
+            self.assertTrue(torch.equal(local, expected.expand_as(ids)))
+            ids.fill_(255)
+            graph.replay()
+            self.assertTrue(torch.equal(local, torch.full_like(local, -1)))
+
     def test_map_and_record_filters_padding(self):
         topk_ids = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32, device="cuda")
         dispatch = torch.tensor([2, 0, 3, 1], dtype=torch.int32, device="cuda")

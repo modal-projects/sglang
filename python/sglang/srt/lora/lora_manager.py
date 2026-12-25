@@ -21,6 +21,7 @@ from typing import Dict, Iterable, List, Optional, Sequence
 
 import torch
 
+from sglang.srt.configs.glm_loop import is_glm_loop_config
 from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import AutoConfig
@@ -408,12 +409,26 @@ class LoRAManager:
             upsert=True,
         )
 
+    @property
+    def _strict_glm_loop(self) -> bool:
+        return self.lora_strict_loading and is_glm_loop_config(self.base_hf_config)
+
     def _read_adapter_tensors(self, lora_path: str) -> Dict[str, torch.Tensor]:
         loader = DefaultModelLoader(self.load_config)
         source = DefaultModelLoader.Source(
             lora_path, revision=None, fall_back_to_pt=True
         )
-        return dict(loader._get_weights_iterator(source))
+        weights = loader._get_weights_iterator(source)
+        if not self._strict_glm_loop:
+            return dict(weights)
+        tensors = {}
+        for name, weight in weights:
+            if name in tensors:
+                raise ValueError(f"Duplicate LoRA weight {name!r}")
+            tensors[name] = weight
+        if not tensors:
+            raise ValueError(f"No LoRA weights in {lora_path}")
+        return tensors
 
     def validate_new_adapter(
         self,
@@ -432,6 +447,16 @@ class LoRAManager:
         assert not self.attn_dp_enabled or lora_ref.pinned, (
             "DP-attention LoRA requires pinned adapters"
         )
+        if self._strict_glm_loop:
+            rank, alpha = lora_config.r, lora_config.lora_alpha
+            if type(rank) is not int or rank <= 0:
+                raise ValueError(f"Invalid LoRA rank {rank!r}")
+            limit = torch.finfo(torch.float32).max * rank
+            if type(alpha) not in (int, float) or not -limit <= alpha <= limit:
+                raise ValueError(f"Invalid LoRA alpha {alpha!r}")
+            for option in ("use_rslora", "rank_pattern", "alpha_pattern"):
+                if lora_config.hf_config.get(option):
+                    raise ValueError(f"Unsupported LoRA scaling option {option!r}")
         if lora_config.lora_added_tokens_size > 0:
             raise ValueError(
                 f"Failed to load {lora_ref.lora_name} because LoRA serving currently doesn't support adapters that add tokens to the vocabulary"
@@ -979,6 +1004,15 @@ class LoRAManager:
             self.target_modules = set()
 
         for lora_id, config in self.configs.items():
+            if (
+                max_lora_rank is not None
+                and config.r > max_lora_rank
+                and self._strict_glm_loop
+            ):
+                raise ValueError(
+                    f"LoRA adapter {self.lora_refs[lora_id].lora_name!r} with "
+                    f"rank {config.r} exceeds --max-lora-rank {max_lora_rank}"
+                )
             # Handle PEFT shorthand strings like "all-linear" or "all".
             if isinstance(config.target_modules, str):
                 if config.target_modules in ("all-linear", "all"):
@@ -1107,6 +1141,7 @@ class LoRAManager:
             self.load_config,
             self.lora_backend,
             base_model=self.base_model,
+            strict_glm_loop=self._strict_glm_loop,
         )
         lora_adapter.initialize_weights()
         self._validate_lora_weights(lora_ref, lora_adapter)
@@ -1134,6 +1169,7 @@ class LoRAManager:
             self.load_config,
             self.lora_backend,
             base_model=self.base_model,
+            strict_glm_loop=self._strict_glm_loop,
             keep_weights_on_device=self.lora_no_cpu_backup,
         )
         lora_adapter.initialize_weights_from_tensors(tensors)
@@ -1143,6 +1179,8 @@ class LoRAManager:
     def _validate_lora_weights(
         self, lora_ref: LoRARef, lora_adapter: LoRAAdapter
     ) -> None:
+        if self._strict_glm_loop:
+            lora_adapter.validate_finite_weights(self.dtype)
         # Config alone cannot distinguish shared from per-expert outer factors.
         pool = getattr(self, "memory_pool", None)
         if pool is not None:

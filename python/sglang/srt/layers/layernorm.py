@@ -571,7 +571,7 @@ class RMSNorm(BaseFusedOp):
             self.variance_epsilon,
             addend=post_residual_addition,
             out_dtype=orig_dtype,
-            residual_dtype=torch.float32 if self.fp32_residual else orig_dtype,
+            residual_dtype=orig_dtype,
         )
 
     def fuse_input_quant(self, linear: nn.Module) -> None:

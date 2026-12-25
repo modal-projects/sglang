@@ -9,7 +9,12 @@ import unittest
 
 import torch
 
-from sglang.srt.batch_invariant_ops import fused_add_rms_norm_batch_invariant
+from sglang.srt.batch_invariant_ops import (
+    fused_add_rms_norm_batch_invariant,
+    set_batch_invariant_mode,
+)
+from sglang.srt.layers.layernorm import RMSNorm
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -31,6 +36,34 @@ def _reference(x, residual, weight, addend, fp32_residual):
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
 class TestFusedAddRMSNormBatchInvariant(CustomTestCase):
+    @torch.inference_mode()
+    def test_layer_residual_matches_native(self):
+        with get_context().override_server_args(
+            enable_deterministic_inference=True, rl_on_policy_target=None
+        ):
+            for dtype in (torch.bfloat16, torch.float16):
+                with self.subTest(dtype=dtype):
+                    norm = RMSNorm(6144, weight_dtype=dtype).cuda()
+                    x, residual, addend = torch.randn(
+                        3, 17, 6144, device="cuda", dtype=dtype
+                    )
+                    expected = norm.forward_native(x, residual, addend)
+                    with set_batch_invariant_mode():
+                        out, saved = norm.forward_cuda(x, residual, addend)
+                    torch.testing.assert_close(saved, expected[1], rtol=0, atol=0)
+                    torch.testing.assert_close(out, expected[0], atol=2e-2, rtol=2e-2)
+
+    @torch.inference_mode()
+    def test_functional_rms_norm_epsilon(self):
+        for dtype in (torch.bfloat16, torch.float16, torch.float32):
+            x = torch.full((1, 6144), 2**-10, device="cuda", dtype=dtype)
+            for eps in (None, 1e-5):
+                with self.subTest(dtype=dtype, eps=eps):
+                    expected = torch.nn.functional.rms_norm(x, (6144,), eps=eps)
+                    with set_batch_invariant_mode():
+                        actual = torch.nn.functional.rms_norm(x, (6144,), eps=eps)
+                    torch.testing.assert_close(actual, expected)
+
     def _check(self, hidden, dtype, with_addend, fp32_residual):
         torch.manual_seed(0)
         m = 64

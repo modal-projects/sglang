@@ -1,6 +1,7 @@
 # Adapted from https://github.com/thinking-machines-lab/batch_invariant_ops/blob/main/batch_invariant_ops/batch_invariant_ops.py
 
 import contextlib
+import threading
 from collections import namedtuple
 from collections.abc import Callable
 from typing import Any, Dict, Optional, Tuple
@@ -10,7 +11,10 @@ import triton
 import triton.language as tl
 
 from sglang.srt.environ import envs
-from sglang.srt.layers.deep_gemm_wrapper.configurer import ENABLE_JIT_DEEPGEMM
+from sglang.srt.layers.deep_gemm_wrapper.configurer import (
+    DEEPGEMM_BLACKWELL,
+    ENABLE_JIT_DEEPGEMM,
+)
 from sglang.srt.utils import is_gfx95_supported, is_npu
 from sglang.srt.utils.common import calc_diff
 from sglang.srt.utils.device import (
@@ -474,6 +478,10 @@ def _matmul_segmented_triton(
     return c
 
 
+# DeepGEMM's deterministic setting is shared across host threads.
+_DEEPGEMM_MODE_LOCK = threading.Lock()
+
+
 def _matmul_persistent_deepgemm(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -486,22 +494,23 @@ def _matmul_persistent_deepgemm(
 
     # DeepGEMM 0.2 defaults BF16 GEMMs to cuBLASLt, whose reduction can
     # depend on the batch size. Older wheels always use the invariant kernel.
-    get_deterministic = getattr(deep_gemm, "get_deterministic_algorithms", None)
-    deterministic = get_deterministic() if get_deterministic else True
-    if not deterministic:
-        deep_gemm.use_deterministic_algorithms(True)
-    try:
-        deep_gemm.bf16_gemm_nn(a, b, out)
-    except RuntimeError as e:
-        raise RuntimeError(
-            f"DeepGEMM failed for matrix shapes M={M}, N={N}, K={K}. "
-            f"This typically occurs when dimensions are too small for DeepGEMM's TMA descriptors. "
-            f"Consider increasing MIN_DEEPGEMM_DIM in matmul_persistent() or disabling DeepGEMM "
-            f"for small matrices. Original error: {e}"
-        ) from e
-    finally:
+    with _DEEPGEMM_MODE_LOCK:
+        get_deterministic = getattr(deep_gemm, "get_deterministic_algorithms", None)
+        deterministic = get_deterministic() if get_deterministic else True
         if not deterministic:
-            deep_gemm.use_deterministic_algorithms(False)
+            deep_gemm.use_deterministic_algorithms(True)
+        try:
+            deep_gemm.bf16_gemm_nn(a, b, out)
+        except RuntimeError as e:
+            raise RuntimeError(
+                f"DeepGEMM failed for matrix shapes M={M}, N={N}, K={K}. "
+                f"This typically occurs when dimensions are too small for DeepGEMM's TMA descriptors. "
+                f"Check the TMA alignment and dimensions or disable DeepGEMM "
+                f"for small matrices. Original error: {e}"
+            ) from e
+        finally:
+            if not deterministic:
+                deep_gemm.use_deterministic_algorithms(False)
 
     # TODO can this be put in DeepGEMM's `c`?
     if bias is not None:
@@ -557,33 +566,38 @@ def _matmul_persistent_flashinfer(
     return out
 
 
+def _can_use_deepgemm(a: torch.Tensor, b: torch.Tensor) -> bool:
+    K, N = b.shape
+    # TMA requires 16-byte aligned addresses and outer strides, even for M=1.
+    return (
+        _ENABLE_MM_DEEPGEMM
+        and ENABLE_JIT_DEEPGEMM
+        and a.dtype == torch.bfloat16
+        and b.dtype == torch.bfloat16
+        and N >= 16
+        and K > 0
+        and N % 8 == 0
+        and K % 8 == 0
+        and a.stride() == (K, 1)
+        and b.stride() == (1, K)
+        and a.data_ptr() % 16 == 0
+        and b.data_ptr() % 16 == 0
+    )
+
+
 def matmul_persistent(
     a: torch.Tensor,
     b: torch.Tensor,
     bias: torch.Tensor | None = None,
     out_dtype: torch.dtype | None = None,
 ):
-    K, N = b.shape
+    K = b.shape[0]
     out_dtype = out_dtype or a.dtype
 
     if _can_use_flashinfer_mm_bf16(a, b, out_dtype):
         return _matmul_persistent_flashinfer(a=a, b=b, bias=bias)
 
-    # DeepGEMM has minimum dimension requirements for TMA descriptors
-    MIN_DEEPGEMM_DIM = 16
-    element_size = a.element_size()
-    deepgemm_tma_aligned = (N * element_size) % 16 == 0 and (K * element_size) % 16 == 0
-
-    if (
-        _ENABLE_MM_DEEPGEMM
-        and ENABLE_JIT_DEEPGEMM
-        and (a.dtype == torch.bfloat16)
-        and (b.dtype == torch.bfloat16)
-        and a.is_contiguous()
-        and b.transpose(0, 1).is_contiguous()
-        and N >= MIN_DEEPGEMM_DIM
-        and deepgemm_tma_aligned
-    ):
+    if _can_use_deepgemm(a, b):
         if _ENABLE_MM_COMPARISON_TEST:
             out_triton = _matmul_persistent_triton(
                 a=a, b=b, bias=bias, out_dtype=out_dtype
@@ -591,6 +605,8 @@ def matmul_persistent(
             out_deepgemm = _matmul_persistent_deepgemm(
                 a=a, b=b, bias=bias, out_dtype=out_dtype
             )
+            if torch.equal(out_triton, out_deepgemm):
+                return out_deepgemm
             diff = calc_diff(out_triton, out_deepgemm)
             assert diff < 0.0001, f"{diff=} {out_triton=} {out_deepgemm=}"
             # can be enabled for debugging
@@ -1423,7 +1439,12 @@ def _rms_norm_aten_compat(input, normalized_shape, weight=None, eps=None):
 
 
 def _mm_dtype_compat(self, mat2, out_dtype):
-    return matmul_persistent(self.contiguous(), mat2.contiguous(), out_dtype=out_dtype)
+    a = self.contiguous()
+    if not (
+        DEEPGEMM_BLACKWELL and out_dtype == torch.float32 and _can_use_deepgemm(a, mat2)
+    ):
+        mat2 = mat2.contiguous()
+    return matmul_persistent(a, mat2, out_dtype=out_dtype)
 
 
 _batch_invariant_MODE = False

@@ -1894,7 +1894,7 @@ class LogitsProcessor(nn.Module):
         ):
             return 0, 0
         weight = lm_head.weight
-        # The batch-invariant aten::mm.dtype override copies the transposed weight
+        # The batch-invariant aten::mm.dtype fallback copies the transposed weight
         # (_mm_dtype_compat). Reserve it too for an override of _compute_lm_head
         # that does not report its own copies.
         mm_dtype_copy = weight.nbytes if is_batch_invariant_mode_enabled() else 0

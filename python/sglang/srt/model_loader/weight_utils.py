@@ -1396,6 +1396,26 @@ def _drop_file_cache_after_load(path: str) -> None:
             os.close(fd)
 
 
+@contextlib.contextmanager
+def _prefetch_during_load(files: List[str], num_threads: int, enabled: bool):
+    if not enabled:
+        yield
+        return
+
+    handle = _prefetch_all_checkpoints(sorted(files), num_threads=num_threads)
+    try:
+        yield
+    except BaseException:
+        # A stalled prefetch must not mask the checkpoint error.
+        try:
+            handle.stop()
+        except TimeoutError:
+            logger.warning("Checkpoint prefetch did not stop during cleanup")
+        raise
+    else:
+        handle.stop()
+
+
 def safetensors_weights_iterator(
     hf_weights_files: List[str],
     disable_mmap: bool = False,
@@ -1408,32 +1428,27 @@ def safetensors_weights_iterator(
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
     )
 
-    prefetch_handle = None
-    if prefetch and not disable_mmap:
-        prefetch_handle = _prefetch_all_checkpoints(
-            sorted(hf_weights_files), num_threads=prefetch_num_threads
-        )
-
-    for st_file in tqdm(
-        hf_weights_files,
-        desc="Loading safetensors checkpoint shards",
-        disable=not enable_tqdm,
-        bar_format=BAR_FORMAT,
-        position=tqdm._get_free_pos(),
+    with _prefetch_during_load(
+        hf_weights_files, prefetch_num_threads, prefetch and not disable_mmap
     ):
-        if disable_mmap:
-            with open(st_file, "rb") as f:
-                result = safetensors.torch.load(f.read())
-                for name in sorted(result.keys()):
-                    yield name, result[name]
-        else:
-            with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
-                for name in f.keys():
-                    yield name, f.get_tensor(name)
-        if drop_cache_after_load:
-            _drop_file_cache_after_load(st_file)
-    if prefetch_handle is not None:
-        prefetch_handle.stop()
+        for st_file in tqdm(
+            hf_weights_files,
+            desc="Loading safetensors checkpoint shards",
+            disable=not enable_tqdm,
+            bar_format=BAR_FORMAT,
+            position=tqdm._get_free_pos(),
+        ):
+            if disable_mmap:
+                with open(st_file, "rb") as f:
+                    result = safetensors.torch.load(f.read())
+                    for name in sorted(result.keys()):
+                        yield name, result[name]
+            else:
+                with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
+                    for name in f.keys():
+                        yield name, f.get_tensor(name)
+            if drop_cache_after_load:
+                _drop_file_cache_after_load(st_file)
 
 
 def get_pp_stage_load_group() -> LoadGroup:
@@ -1645,11 +1660,6 @@ def buffered_multi_thread_safetensors_weights_iterator(
     yielded is not counted, and with ``disable_mmap`` a shard is held as
     bytes and then as tensors (measured 2-3x with ``disable_mmap``).
     """
-    prefetch_handle = None
-    if prefetch and not disable_mmap:
-        prefetch_handle = _prefetch_all_checkpoints(
-            sorted(hf_weights_files), num_threads=prefetch_num_threads
-        )
     enable_tqdm = (
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
     )
@@ -1666,9 +1676,16 @@ def buffered_multi_thread_safetensors_weights_iterator(
     # Sliding window: max_workers loading + 1 prefetched.
     buffer_size = max_workers + 1
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+    with (
+        _prefetch_during_load(
+            hf_weights_files, prefetch_num_threads, prefetch and not disable_mmap
+        ),
+        concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor,
+        contextlib.ExitStack() as stack,
+    ):
         file_iter = iter(hf_weights_files)
         pending: collections.deque = collections.deque()
+        stack.callback(pending.clear)
 
         next_file = next(file_iter, None)
         inflight_bytes = 0
@@ -1700,23 +1717,21 @@ def buffered_multi_thread_safetensors_weights_iterator(
         ) as pbar:
             while pending:
                 st_file, size, future = pending.popleft()
-                state_dict = future.result()
-                del future  # let GC reclaim the Future's internal result
-
-                # Replenish the window.
-                inflight_bytes -= size
-                fill_window()
-
-                for name in sorted(state_dict.keys()):
-                    yield name, state_dict[name]
-                del state_dict
+                try:
+                    state_dict = future.result()
+                    inflight_bytes -= size
+                    fill_window()
+                    for name in sorted(state_dict):
+                        yield name, state_dict[name]
+                finally:
+                    # A retained traceback keeps this frame alive during error handling.
+                    del future
+                    state_dict = None
                 if drop_cache_after_load:
                     # DONTNEED reduces page-cache pressure after copying weights,
                     # but later mmap-backed tensor access may fault pages again.
                     _drop_file_cache_after_load(st_file)
                 pbar.update(1)
-    if prefetch_handle is not None:
-        prefetch_handle.stop()
 
 
 def _load_pt_file(bin_file: str) -> dict:

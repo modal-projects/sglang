@@ -5,10 +5,12 @@ Verifies that weights loaded with prefetch enabled are bit-identical
 to weights loaded without prefetch.
 """
 
+import gc
 import os
 import tempfile
 import threading
 import unittest
+import weakref
 from concurrent.futures import Future
 from unittest.mock import patch
 
@@ -207,6 +209,114 @@ class TestPrefetchCheckpoints(CustomTestCase):
 
         self.assertTrue(handle.cancelled)
         self.assertEqual(loaded_paths, paths[:1])
+
+    def test_failed_shard_releases_preceding_tensors(self) -> None:
+        refs = []
+
+        def load(paths: list[str]) -> None:
+            for _, tensor in buffered_multi_thread_safetensors_weights_iterator(
+                paths, max_workers=2
+            ):
+                refs.append(weakref.ref(tensor))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            paths = self._create_safetensors_files(tmpdir)
+            with open(paths[1], "wb") as f:
+                f.write(b"bad")
+            if gc.isenabled():
+                self.addCleanup(gc.enable)
+                gc.disable()
+            try:
+                load(paths)
+            except safetensors.SafetensorError:
+                pass
+            else:
+                self.fail("The loader accepted a corrupt shard")
+            self.assertEqual(len(refs), 2)
+            self.assertTrue(all(ref() is None for ref in refs))
+
+    def test_missing_shard_releases_unconsumed_tensors_during_error_handling(self):
+        refs = []
+        load = safetensors.torch.load
+
+        def track(data):
+            values = load(data)
+            refs.extend(weakref.ref(v) for v in values.values())
+            return values
+
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch("safetensors.torch.load", track),
+        ):
+            paths = self._create_safetensors_files(tmpdir)
+            os.remove(paths[-1])
+            try:
+                list(
+                    buffered_multi_thread_safetensors_weights_iterator(
+                        paths, max_workers=1, disable_mmap=True
+                    )
+                )
+            except FileNotFoundError:
+                self.assertEqual(len(refs), 4)
+                self.assertTrue(all(ref() is None for ref in refs))
+            else:
+                self.fail("The loader skipped a missing shard")
+
+    def test_prefetch_timeout_preserves_a_shard_error(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch(
+                "sglang.srt.model_loader.weight_utils._prefetch_all_checkpoints"
+            ) as start,
+        ):
+            start.return_value.stop.side_effect = TimeoutError("stalled read")
+            paths = self._create_safetensors_files(tmpdir, num_shards=1)
+
+            def load() -> None:
+                list(
+                    buffered_multi_thread_safetensors_weights_iterator(
+                        paths, max_workers=1, prefetch=True
+                    )
+                )
+
+            with self.assertRaisesRegex(TimeoutError, "stalled read"):
+                load()
+            with open(paths[0], "wb") as f:
+                f.write(b"bad")
+            with self.assertRaises(safetensors.SafetensorError):
+                load()
+
+    @patch("torch.distributed.is_initialized", return_value=False)
+    def test_closing_loader_stops_prefetch(self, _) -> None:
+        for iterator, options in (
+            (buffered_multi_thread_safetensors_weights_iterator, {"max_workers": 1}),
+            (safetensors_weights_iterator, {}),
+        ):
+            with self.subTest(iterator=iterator.__name__):
+                self._close_during_prefetch(iterator, options)
+
+    def _close_during_prefetch(self, iterator, options) -> None:
+        started = threading.Event()
+        stopped = threading.Event()
+
+        def read(path: str, cancel_event: threading.Event) -> None:
+            with open(path, "rb"):
+                started.set()
+                cancel_event.wait(timeout=5)
+            stopped.set()
+
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch(
+                "sglang.srt.model_loader.weight_utils._prefetch_checkpoint_file", read
+            ),
+        ):
+            paths = self._create_safetensors_files(tmpdir, num_shards=1)
+            it = iterator(paths, prefetch=True, prefetch_num_threads=1, **options)
+            next(it)
+            self.assertTrue(started.wait(timeout=5))
+            it.close()
+            self.assertTrue(stopped.is_set())
 
     @patch("torch.distributed.is_initialized", return_value=False)
     def test_buffered_loader_drops_cache_after_each_loaded_shard(self, _):

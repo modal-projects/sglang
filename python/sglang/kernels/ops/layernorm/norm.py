@@ -20,6 +20,7 @@ from sglang.kernels.jit.utils import (
 from sglang.kernels.jit.utils.arch import resolve_compile_arch
 from sglang.kernels.kernel_api_logging import debug_kernel_api
 from sglang.kernels.ops._cuda_arch_guard import is_cuda_sm_at_least
+from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -202,6 +203,8 @@ def precompile_rmsnorm(
     """Build both schedules of a signature at once, so a token count seen for the first time
     (e.g. inside a CUDA graph capture) never compiles."""
     decode, prefill, threshold = _schedule_rmsnorm(dim, dtype.itemsize, mode.fused_add)
+    if envs.SGLANG_OPT_GLM_LOOP_BATCH_INVARIANT.get():
+        decode = prefill
     modules = parallel_compile(
         functools.partial(
             _jit_rmsnorm_module,

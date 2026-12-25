@@ -74,6 +74,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
 )
+from sglang.srt.model_executor.runner_utils import capture_mode
 from sglang.srt.models.deepseek_common.utils import (
     FORWARD_ABSORB_CORE_ATTENTION_BACKENDS,
     _is_cpu,
@@ -108,6 +109,14 @@ if TYPE_CHECKING:
 
 def is_kv_b_lora_active(attn_module: DeepseekV2AttentionMLA) -> bool:
     return getattr(getattr(attn_module, "kv_b_proj", None), "set_lora", False)
+
+
+def _use_bf16_bmm_small_m() -> bool:
+    return (
+        capture_mode.get_is_capture_mode()
+        and not is_batch_invariant_mode_enabled()
+        and not envs.SGLANG_OPT_GLM_LOOP_BATCH_INVARIANT.get()
+    )
 
 
 @dataclass(frozen=True)
@@ -1138,8 +1147,7 @@ class DeepseekMLAForwardMixin:
         elif padded_query is not None:
             out_view = padded_query[:, : self.num_local_heads, : self.kv_lora_rank]
             if (
-                get_is_capture_mode()
-                and not is_batch_invariant_mode_enabled()
+                _use_bf16_bmm_small_m()
                 and can_use_bf16_bmm_small_m(q_nope, self.w_kc)
                 and (out_view.stride(0) * 2) % 16 == 0
                 and (out_view.stride(1) * 2) % 16 == 0
@@ -1212,10 +1220,8 @@ class DeepseekMLAForwardMixin:
                         self.w_scale,
                         torch.bfloat16,
                     )
-            elif (
-                get_is_capture_mode()
-                and not is_batch_invariant_mode_enabled()
-                and can_use_bf16_bmm_small_m(q_nope, self.w_kc)
+            elif _use_bf16_bmm_small_m() and can_use_bf16_bmm_small_m(
+                q_nope, self.w_kc
             ):
                 _fused_split_prep = False
                 if (
@@ -1706,11 +1712,9 @@ class DeepseekMLAForwardMixin:
                 Mxfp8SwizzledInput,
                 accepts_mxfp8_swizzled_input,
             )
-            from sglang.srt.model_executor.runner import get_is_capture_mode
 
             if (
-                get_is_capture_mode()
-                and not is_batch_invariant_mode_enabled()
+                _use_bf16_bmm_small_m()
                 and accepts_mxfp8_swizzled_input(self.o_proj)
                 and can_use_bf16_bmm_small_m_mxfp8(attn_output, self.w_vc)
             ):
@@ -1819,18 +1823,14 @@ class DeepseekMLAForwardMixin:
             )
             attn_bmm_output = attn_bmm_output.transpose(0, 1).flatten(1, 2)
         else:
-            from sglang.srt.model_executor.runner import get_is_capture_mode
-
             attn_bmm_output = torch.empty(
                 (attn_output.shape[0], self.num_local_heads * self.v_head_dim),
                 dtype=attn_output.dtype,
                 device=attn_output.device,
             )
             out_view = attn_bmm_output.view(-1, self.num_local_heads, self.v_head_dim)
-            if (
-                get_is_capture_mode()
-                and not is_batch_invariant_mode_enabled()
-                and can_use_bf16_bmm_small_m(attn_output, self.w_vc)
+            if _use_bf16_bmm_small_m() and can_use_bf16_bmm_small_m(
+                attn_output, self.w_vc
             ):
                 bf16_bmm_small_m(attn_output, self.w_vc, out=out_view)
             else:

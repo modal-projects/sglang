@@ -424,6 +424,7 @@ class GroupCoordinator:
     use_pynccl: bool  # a hint of whether to use PyNccl
     use_mscclpp: bool  # a hint of whether to use MSCCL++
     use_custom_allreduce: bool  # a hint of whether to use CustomAllreduce
+    ordered_bf16: bool = False
     use_torch_symm_mem_all_reduce: (
         bool  # a hint of whether to use TorchSymmMemAllReduce
     )
@@ -874,6 +875,13 @@ class GroupCoordinator:
             inplace_all_reduce(input_, group_name=self.unique_name)
             return input_
 
+        if self.ordered_bf16 and input_.dtype == torch.bfloat16:
+            return outplace_all_reduce(
+                input_,
+                group_name=self.unique_name,
+                outplace_all_reduce_method="ordered",
+            )
+
         pynccl_comm = self.get_available_pynccl_comm()
         if torch.compiler.is_compiling():
             if self._can_use_flashinfer_allreduce(input_):
@@ -1180,6 +1188,8 @@ class GroupCoordinator:
     def _all_reduce_out_place(
         self, input_: torch.Tensor, outplace_all_reduce_method: str
     ) -> torch.Tensor:
+        if outplace_all_reduce_method == "ordered":
+            return self.ca_comm.ordered_bf16_all_reduce(input_)
         pynccl_comm = self.get_available_pynccl_comm()
         if outplace_all_reduce_method == "auto":
             outplace_all_reduce_method = self._resolve_outplace_all_reduce_method(

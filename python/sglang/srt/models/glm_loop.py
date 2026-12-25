@@ -39,6 +39,7 @@ from sglang.srt.configs.glm_loop import (
     resolve_glm_loop_layout,
 )
 from sglang.srt.configs.model_config import dsa_layer_skips_topk, get_dsa_index_topk
+from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers.attention.dsa.dsa_loop import (
     CurrentBankWindow,
@@ -57,7 +58,8 @@ from sglang.srt.models.glm5_next import (
     Glm5NextForConditionalGeneration,
     Glm5NextModel,
 )
-from sglang.srt.runtime_context import get_parallel, get_platform
+from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
+from sglang.srt.true_on_policy.config import should_use_tp_invariant_tree_all_reduce
 
 logger = logging.getLogger(__name__)
 
@@ -295,6 +297,20 @@ def damp_beta(gate: nn.Module, cycle_input: torch.Tensor) -> torch.Tensor:
     matching the training reference (torch picks the dtype default rather than
     the transformer's rms_norm_eps).
     """
+    if (
+        envs.SGLANG_OPT_GLM_LOOP_BATCH_INVARIANT.get()
+        and cycle_input.dtype == torch.bfloat16
+    ):
+        rows = cycle_input.reshape(-1, cycle_input.size(-1))
+        min_prefill_reduction_rows = 16
+        padding = min_prefill_reduction_rows - len(rows)
+        x = torch.nn.functional.pad(rows, (0, 0, 0, padding)) if padding > 0 else rows
+        z = x.float()
+        inv = torch.rsqrt(z.square().mean(-1, keepdim=True) + torch.finfo(z.dtype).eps)
+        norm = (z * inv).to(x.dtype)
+        scores = (norm.float() * gate.weight.float()).sum(-1, keepdim=True)
+        beta = (scores + gate.bias.float()).to(x.dtype).sigmoid()
+        return beta[: len(rows)].view(*cycle_input.shape[:-1], 1)
     gate_input = torch.nn.functional.rms_norm(cycle_input, (cycle_input.size(-1),))
     return torch.sigmoid(gate(gate_input))
 
@@ -715,6 +731,7 @@ class GlmLoopDecoderLayer(Glm5NextDecoderLayer):
                         or exported_hidden.gated_shared_output.dtype == torch.bfloat16
                     )
                     and not is_in_breakable_cuda_graph()
+                    and not envs.SGLANG_OPT_GLM_LOOP_BATCH_INVARIANT.get()
                     and not is_batch_invariant_mode_enabled()
                     and ar_fusion.get_registered_comm(tp) is not None
                     and ar_fusion.prepushed_one_shot(tp, exported_hidden.m)
@@ -747,6 +764,7 @@ class GlmLoopDecoderLayer(Glm5NextDecoderLayer):
             gate_b = gate.bias if gate is not None else None
             if (
                 exported_hidden.shape[0] <= 16
+                and not envs.SGLANG_OPT_GLM_LOOP_BATCH_INVARIANT.get()
                 and not is_batch_invariant_mode_enabled()
                 and can_use_glm_loop_region_entry(
                     exported_hidden, residual, cycle_input, beta_in, gate_w, gate_b
@@ -813,6 +831,47 @@ def _cycle0_topk(
     return topk_indices
 
 
+def _enable_ordered_bf16() -> None:
+    parallel = get_parallel()
+    group = parallel.tp_group
+    if (
+        group.world_size != 8
+        or parallel.attn_tp_group is not group
+        or parallel.moe_ep_group is not group
+    ):
+        raise ValueError(
+            "GLM LoopLM batch invariance requires TP8 and EP8 on one group"
+        )
+    comm = get_exec().comm
+    if (
+        not comm.enforce_disable_flashinfer_allreduce_fusion
+        or comm.enable_quant_communications
+        or should_use_tp_invariant_tree_all_reduce()
+    ):
+        raise ValueError(
+            "Use --enforce-disable-flashinfer-allreduce-fusion without quantized "
+            "communication or tree all-reduce for GLM LoopLM batch invariance"
+        )
+    if (
+        not callable(getattr(group.ca_comm, "ordered_bf16_all_reduce", None))
+        or group.ca_comm.disabled
+    ):
+        raise RuntimeError("GLM LoopLM batch invariance requires CustomAllReduceV2")
+    if (
+        get_exec().kernel.dsa_topk_backend != "flashinfer"
+        or not envs.SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC.get()
+        or envs.SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK.get() != "small"
+    ):
+        raise ValueError(
+            "Use --dsa-topk-backend flashinfer with "
+            "SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC=1 and "
+            "SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK=small"
+        )
+    if envs.SGLANG_DISABLE_DSA_INDEXER_FUSION.get():
+        raise ValueError("GLM LoopLM batch invariance requires the fused DSA indexer")
+    group.ordered_bf16 = True
+
+
 class GlmLoopModel(Glm5NextModel):
     """The backbone with cycle-1.. slots aliased onto the cycle-0 parameters."""
 
@@ -825,6 +884,14 @@ class GlmLoopModel(Glm5NextModel):
         self.loop_layout = resolve_glm_loop_layout(config)
         if self.loop_layout is None:
             raise ValueError("GlmLoopModel requires a GLM LoopLM config")
+        if (
+            envs.SGLANG_OPT_GLM_LOOP_BATCH_INVARIANT.get()
+            and envs.SGLANG_DSA_INDEXER_BF16_LOGITS.get()
+        ):
+            raise ValueError(
+                "SGLANG_OPT_GLM_LOOP_BATCH_INVARIANT requires FP32 indexer logits. "
+                "Unset SGLANG_DSA_INDEXER_BF16_LOGITS."
+            )
         # Read by _build_layer during super().__init__().
         self._loop_alias_sources: dict = {}
         self._loop_alias_of = dict(self.loop_layout.alias_pairs)
@@ -898,6 +965,7 @@ class GlmLoopModel(Glm5NextModel):
         )
 
     def _configure_loop_slots(self) -> None:
+        invariant = envs.SGLANG_OPT_GLM_LOOP_BATCH_INVARIANT.get()
         layout = self.loop_layout
         index_topk = get_dsa_index_topk(self.config)
         last_cycle = layout.cycles - 1
@@ -931,6 +999,18 @@ class GlmLoopModel(Glm5NextModel):
             )
             attach_padded_query_buffer(layer.self_attn, self.loop_state.query_buffer)
             enable_small_m_gemv(layer)
+            if invariant:
+                if hasattr(layer.mlp, "gate"):
+                    layer.mlp.gate.invariant_logits = True
+                indexer = layer.self_attn.indexer
+                if indexer is not None:
+                    if not indexer.use_dsa_indexer_fusion:
+                        raise ValueError(
+                            "Expected a merged GLM LoopLM indexer projection"
+                        )
+                    indexer.invariant_head_gates = True
+                    indexer.sampled_prefill_topk = None
+                    indexer.use_exact_fused_indexer_topk = False
             if cycle is None:
                 continue
             # Cycle 0 hands the Top-K it attended to its paired slots even
@@ -947,6 +1027,8 @@ class GlmLoopModel(Glm5NextModel):
                 attn.attn_mqa.loop_current_bank = self.loop_state.current_bank
         if self._uses_index_share():
             self._force_mla_on_every_slot()
+        if invariant:
+            _enable_ordered_bf16()
 
     def _uses_index_share(self) -> bool:
         """Whether a prelude, cycle-0 or coda slot reuses an anchor's Top-K.

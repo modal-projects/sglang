@@ -35,10 +35,16 @@ def is_supported_arch() -> bool:
 
 
 def select_mxfp8_small_m_config(
-    m: int, n: int, k: int
+    m: int, n: int, k: int, *, batch_invariant: bool = False
 ) -> Optional[Tuple[int, int, int]]:
-    if k % 128 != 0 or m <= 0:
+    if k <= 0 or k % 128 != 0 or m <= 0:
         return None
+    if batch_invariant:
+        if m > 64 or n < 4096:
+            return None
+        tok = max(8, 1 << (m - 1).bit_length())
+        stages = 2 if k <= 256 else (6 if tok == 64 else 8)
+        return tok, stages, 1
     if m <= 8:
         return _SM100_SMALL_M_CONFIGS_LE8.get((n, k))
     if m <= 16:
@@ -52,6 +58,17 @@ def can_use_mxfp8_small_m_gemm_sm100(
     w: torch.Tensor,
     w_scale: torch.Tensor,
 ) -> Optional[Tuple[int, int, int]]:
+    if not supports_mxfp8_gemm_sm100(x, x_scale, w, w_scale):
+        return None
+    return select_mxfp8_small_m_config(x.shape[0], w.shape[0], x.shape[1])
+
+
+def supports_mxfp8_gemm_sm100(
+    x: torch.Tensor,
+    x_scale: torch.Tensor,
+    w: torch.Tensor,
+    w_scale: torch.Tensor,
+) -> bool:
     if not (
         x.is_cuda
         and w.is_cuda
@@ -74,22 +91,20 @@ def can_use_mxfp8_small_m_gemm_sm100(
         and x_scale.data_ptr() % 16 == 0
         and w_scale.data_ptr() % 16 == 0
     ):
-        return None
+        return False
     m, k = x.shape
     n, k_w = w.shape
-    if k != k_w:
-        return None
-    cfg = select_mxfp8_small_m_config(m, n, k)
-    if cfg is None:
-        return None
-    num_k_tiles = k // 128
-    num_n_tiles = (n + 127) // 128
-    if (
-        x_scale.numel() < num_k_tiles * 512
-        or w_scale.numel() < num_n_tiles * num_k_tiles * 512
-    ):
-        return None
-    return cfg
+    scale_tile = ((k + 127) // 128) * 512
+    return (
+        m > 0
+        and n > 0
+        and n % 8 == 0
+        and k == k_w
+        and k > 0
+        and k % 32 == 0
+        and x_scale.numel() >= ((m + 127) // 128) * scale_tile
+        and w_scale.numel() >= ((n + 127) // 128) * scale_tile
+    )
 
 
 @cache_once

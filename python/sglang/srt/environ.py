@@ -772,6 +772,7 @@ class Envs:
     # Set 0 to use remapped indices, or 1 to opt in on other SM10x configurations.
     SGLANG_ENABLE_GLM_LOOP_COMPACT_KV_DECODE = EnvBool(None)
     SGLANG_OPT_GLM_LOOP_SINGLE_SPLIT_OUTPUT = EnvBool(True)
+    SGLANG_OPT_GLM_LOOP_BATCH_INVARIANT = EnvBool(False)
     # GLM LoopLM at 64 query heads per rank (DP attention) on an fp8 KV cache: run the
     # decode-phase sparse MLA of up to 32 rows, both banks of a later cycle in one
     # launch and one softmax, on the tcgen05 kernel glm_loop_fp8_dual_bank_decode_h64

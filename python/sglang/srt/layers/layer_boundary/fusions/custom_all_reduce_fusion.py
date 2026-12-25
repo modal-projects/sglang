@@ -26,6 +26,7 @@ from sglang.kernels.ops.gemm.mxfp8_small_m_gemm_push_sm100 import (
     mxfp8_small_m_gemm_push_sm100,
     select_mxfp8_small_m_push_config,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.communication import ar_fusion
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layer_boundary import (
@@ -549,6 +550,7 @@ class CustomAllReduceFusion:
             and not is_in_breakable_cuda_graph()
             # The norm's reduction order changes with the launch geometry.
             and not is_batch_invariant_mode_enabled()
+            and not envs.SGLANG_OPT_GLM_LOOP_BATCH_INVARIANT.get()
             and not get_attn_tp_context().input_scattered
             and not get_exec().comm.enable_quant_communications
             and TokenAxis.ATTN_TP not in plan.fused_input_rows(forward_batch).sharded

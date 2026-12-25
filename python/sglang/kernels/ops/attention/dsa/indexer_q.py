@@ -16,9 +16,11 @@ from sglang.kernels.ops.attention.dsv4.utils import make_name
 # Indexer q is laid out [rope | nope] (V4 is [nope | rope]) -> kRopeFirst=true.
 @cache_once
 def _jit_main_q_indexer_rope_first_quant_module(
-    dtype: torch.dtype, hadamard: bool, neox_style: bool
+    dtype: torch.dtype, hadamard: bool, neox_style: bool, weight_dtype: torch.dtype
 ):
-    args = make_cpp_args(dtype, is_arch_support_pdl(), True, hadamard, neox_style)
+    args = make_cpp_args(
+        dtype, is_arch_support_pdl(), True, hadamard, neox_style, weight_dtype
+    )
     return load_jit(
         make_name(
             "main_q_indexer_rope_first_quant"
@@ -50,7 +52,7 @@ def fused_q_indexer_rope_first_quant(
         (*q_input.shape[:-1], 1), dtype=torch.float32, device=q_input.device
     )
     module = _jit_main_q_indexer_rope_first_quant_module(
-        q_input.dtype, hadamard, neox_style
+        q_input.dtype, hadamard, neox_style, weight.dtype
     )
     module.forward(
         q_input,

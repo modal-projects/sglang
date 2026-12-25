@@ -703,6 +703,39 @@ class CustomAllReduceV2:
     # graph inputs are not registered on ROCm: capture takes the same kernel
     all_gather_reg = all_gather_unreg
 
+    def ordered_bf16_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
+        """Stage through the pull workspace, including during graph capture.
+
+        Non-multicast pull sums in FP32 rank order. Staging preserves the caller's
+        input and avoids the push protocol's signed-zero remapping.
+        """
+        if self.disabled or not self._has_pull:
+            raise RuntimeError("Ordered BF16 all-reduce requires the v2 pull workspace")
+        if input.dtype != torch.bfloat16 or input.nbytes % 16:
+            raise ValueError("Ordered all-reduce requires whole 16-byte BF16 vectors")
+        if input.numel() == 0:
+            return torch.empty_like(input)
+        x = input.contiguous()
+        # The Blackwell staging copy can use 32-byte loads.
+        if x.data_ptr() % 32:
+            x = x.clone()
+        if x.nbytes <= self._max_pull_size:
+            algo = (
+                AllReduceAlgo.ONE_SHOT_PULL
+                if x.nbytes <= self.config.eager.one_shot_pull_threshold
+                else AllReduceAlgo.TWO_SHOT_PULL
+            )
+            return custom_all_reduce(self.obj, x, algo)
+        flat = x.view(-1)
+        out = torch.empty_like(flat)
+        size = self._max_pull_size // x.element_size()
+        for start in range(0, flat.numel(), size):
+            block = slice(start, start + size)
+            out[block].copy_(
+                custom_all_reduce(self.obj, flat[block], AllReduceAlgo.TWO_SHOT_PULL)
+            )
+        return out.view_as(x)
+
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
         nbytes = input.numel() * input.element_size()
         if self._inbox is not None and self.forced_algo is None:

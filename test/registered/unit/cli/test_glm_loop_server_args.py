@@ -3,12 +3,15 @@
 import unittest
 from types import SimpleNamespace
 
+import torch
+
 from sglang.srt.arg_groups.glm_loop_hook import (
     apply_glm_loop_autotune_skips,
     apply_glm_loop_defaults,
     validate_glm_loop_server_args,
 )
 from sglang.srt.arg_groups.overrides import (
+    _deterministic_attention_backend,
     collect_model_override_declarations,
     resolution_result,
     validate_declarations,
@@ -112,6 +115,50 @@ def resolve_and_validate(
 
 
 class TestGlmLoopServerArgs(CustomTestCase):
+    def test_deterministic_dsa_requires_matching_prefill_and_decode(self):
+        def resolve(
+            capability=(10, 3), hf_config=None, dtype=torch.bfloat16, **updates
+        ):
+            args = make_server_args(
+                _model_config=SimpleNamespace(
+                    hf_config=hf_config or make_hf_config(), dtype=dtype
+                ),
+                enable_deterministic_inference=True,
+                speculative_algorithm=None,
+                dsa_topk_backend="flashinfer",
+                dsa_prefill_backend="trtllm",
+                dsa_decode_backend="trtllm",
+            )
+            for key, value in updates.items():
+                setattr(args, key, value)
+            with override_platform(
+                is_cuda=True, device_capability=capability, has_flashinfer=True
+            ):
+                return _deterministic_attention_backend(args)
+
+        self.assertEqual(resolve(), {})
+        for case in (
+            dict(capability=(9, 0)),
+            dict(capability=(10, 1)),
+            dict(encoder_only=True),
+            dict(dtype=torch.float16),
+            dict(hf_config=make_hf_config(kv_lora_rank=256)),
+            dict(hf_config=SimpleNamespace(model_type="deepseek_v32")),
+            dict(kv_cache_dtype="fp8_e4m3"),
+            dict(dsa_prefill_backend="flashmla_sparse"),
+            dict(dsa_decode_backend="prims_ts"),
+            dict(dsa_topk_backend="sgl-kernel"),
+            dict(decode_attention_backend="triton"),
+            dict(speculative_algorithm="EAGLE"),
+            dict(enable_hisparse=True),
+            dict(enable_prefill_cp=True),
+        ):
+            with (
+                self.subTest(case=case),
+                self.assertRaisesRegex(ValueError, "Deterministic DSA"),
+            ):
+                resolve(**case)
+
     def test_dsa_defaults_reach_the_new_architecture(self):
         args = make_server_args(
             attention_backend=None,

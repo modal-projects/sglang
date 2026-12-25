@@ -1909,7 +1909,13 @@ def forward_dual_bank_trtllm(
             attention_kwargs=attention_kwargs,
         )
         for (kv_cache, rows), lens in zip(
-            _bank_rows(backend, layer, prefix_slots, current_slots),
+            _bank_rows(
+                backend,
+                layer,
+                prefix_slots,
+                current_slots,
+                flat=attention_kwargs.get("batch_invariant", False),
+            ),
             (prefix_lens, current_lens),
         )
     ]
@@ -1925,7 +1931,9 @@ def forward_dual_bank_trtllm(
     return out.view(num_rows, 1, num_heads, -1)
 
 
-def _bank_rows(backend, layer: RadixAttention, prefix_slots, current_slots):
+def _bank_rows(
+    backend, layer: RadixAttention, prefix_slots, current_slots, *, flat=False
+):
     """``[(kv_cache, row ids)]`` of the prefix and current banks as the raw-fp8
     sparse kernels address them. Each bank's sub-pool has its own entry, so its
     own slot-to-row scale."""
@@ -1935,7 +1943,8 @@ def _bank_rows(backend, layer: RadixAttention, prefix_slots, current_slots):
         (layer.layer_id, current_slots),
     ):
         row_cache = backend.sparse_rows(backend.kv_layers.read(layer_id).key())
-        banks.append((row_cache.paged, row_cache.row_ids(slots)))
+        kv = row_cache.rows_2d if flat else row_cache.paged
+        banks.append((kv, row_cache.row_ids(slots)))
     return banks
 
 
@@ -2060,6 +2069,9 @@ def _trtllm_sparse_with_lse(
     )
     for start in range(0, rows, step):
         end = min(start + step, rows)
+        if kwargs.get("batch_invariant"):
+            # Prefix and sliding-window banks have different lengths for the same row.
+            kwargs["sparse_mla_top_k_lens"] = lens[start:end]
         flashinfer.decode.trtllm_batch_decode_with_kv_cache_mla(
             query=query[start:end],
             block_tables=slots[start:end].unsqueeze(1),

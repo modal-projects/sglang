@@ -815,7 +815,11 @@ def handle_deterministic_inference(server_args: Any):
                     "implements on those archs."
                 )
 
-        if attention_backend not in RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND:
+        if attention_backend == "dsa":
+            envs.SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC.set(True)
+            if envs.SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK.get() is None:
+                envs.SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK.set("small")
+        elif attention_backend not in RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND:
             # Currently, only certain backends support radix cache. Support for other backends is in progress
             declare_resolution(
                 server_args,

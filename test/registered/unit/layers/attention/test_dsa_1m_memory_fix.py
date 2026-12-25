@@ -25,6 +25,7 @@ from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
 from sglang.srt.layers.attention.dsa.paged_mqa_logits_backend import (
     DSAPagedMQALogitsBackend,
 )
+from sglang.srt.layers.attention.dsa.utils import _fp8_mqa_logits_torch
 from sglang.srt.layers.attention.dsa_backend import (
     DeepseekSparseAttnBackend,
     DeepseekSparseAttnMultiStepBackend,
@@ -113,6 +114,109 @@ def _make_stub_indexer(index_topk: int = 8, sm_count: int = 148) -> Indexer:
     indexer.paged_mqa_logits_backend = DSAPagedMQALogitsBackend.DEEPGEMM
     indexer._mqa_logits_budget_bytes = {}
     return indexer
+
+
+class _IndexedCpuQuery(torch.Tensor):
+    @property
+    def device(self) -> torch.device:
+        return torch.device("cpu:0")
+
+
+@pytest.mark.parametrize(
+    "first_len,lite", [(2050, False), (196608, False), (32768, True)]
+)
+def test_invariant_prefill_ranks_uncompressed_scores(
+    first_len: int, lite: bool
+) -> None:
+    indexer = _make_stub_indexer(index_topk=2048)
+    indexer.n_heads = 32
+    indexer.linear_gate = None
+    indexer.logits_with_pp_recv = False
+    indexer.dsa_enable_prefill_cp = False
+    indexer.tp_split_min_rows = None
+    indexer.use_exact_fused_indexer_topk = True
+    indexer.sampled_prefill_topk = (
+        dsa_indexer.SampledPrefillTopk.LITE_TOPK if lite else None
+    )
+
+    lengths = torch.tensor([first_len, 2049], dtype=torch.int32)
+    starts = torch.tensor([0, first_len], dtype=torch.int32)
+    batch = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        seq_lens_cpu=lengths,
+        extend_seq_lens_cpu=[1, 1],
+    )
+    metadata = DSAIndexerMetadata(
+        attn_metadata=SimpleNamespace(
+            indexer_seq_lens=lengths,
+            indexer_seq_lens_cpu=lengths,
+            indexer_k_start_end=(starts, starts + lengths),
+            indexer_k_start_cpu=None,
+            dsa_seqlens_expanded=lengths,
+            token_to_batch_idx=torch.arange(2, dtype=torch.int32),
+            topk_indices_offset=starts,
+            cu_seqlens_q=torch.arange(3, dtype=torch.int32),
+            indexer_logical_page_table=None,
+            real_page_table=torch.zeros(2, 1, dtype=torch.int32),
+            page_table_1=torch.zeros(2, 1, dtype=torch.int32),
+            shard_q_bounds=None,
+        ),
+        topk_transform_method=TopkTransformMethod.RAGGED,
+        topk_backend=DSATopKBackend.FLASHINFER,
+    )
+
+    # BF16 rounds the last two scores to a tie at the cutoff.
+    q = torch.zeros(2, 32, 2)
+    q[:, 0, 0] = q[:, 1, 1] = 1
+    weights = torch.ones(2, 32, 1)
+    weights[:, 1] = 1.001
+    keys = torch.zeros(first_len + 2049, 2)
+    keys[first_len:-2, 0] = 2
+    keys[-2, 0] = keys[-1, 1] = 1
+    kv = keys.to(torch.float8_e4m3fn), torch.ones(len(keys), 1)
+    pool = SimpleNamespace(index_page_size=64, get_index_k_scale_buffer=lambda *a: kv)
+
+    def select(
+        logits: torch.Tensor,
+        offsets: torch.Tensor,
+        lengths: torch.Tensor,
+        topk: int,
+        *,
+        row_starts: torch.Tensor,
+        **kwargs: object,
+    ) -> torch.Tensor:
+        assert logits.dtype == torch.float32
+        assert logits[1, -1] > logits[1, -2]
+        return offsets[:, None] + DSATopKBackend.TORCH.topk_func(
+            logits, lengths, topk, row_starts
+        )
+
+    with (
+        mock.patch.multiple(
+            dsa_indexer,
+            get_token_to_kv_pool=lambda: pool,
+            get_global_indexer_capturer=lambda: None,
+            dsa_shards_index_k=lambda: False,
+            is_cp_active=lambda batch: False,
+            is_batch_invariant_mode_enabled=lambda: True,
+            use_mx_indexer_logits=lambda: True,
+            use_bf16_indexer_logits=lambda: False,
+            resolve_fp8_mqa_logits_fn=lambda: _fp8_mqa_logits_torch,
+        ),
+        envs.SGLANG_DSA_FUSE_TOPK.override(True),
+        mock.patch.dict(
+            sys.modules, {"flashinfer": SimpleNamespace(top_k_ragged_transform=select)}
+        ),
+    ):
+        result, _ = indexer._get_topk_ragged(
+            batch,
+            0,
+            q.to(torch.float8_e4m3fn).as_subclass(_IndexedCpuQuery),
+            weights,
+            metadata,
+        )
+    expected = torch.cat((torch.arange(2047), torch.tensor([2048])))
+    assert torch.equal(result[1].sort().values, expected + first_len)
 
 
 def _fake_paged_mqa_logits(

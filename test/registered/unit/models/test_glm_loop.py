@@ -1760,6 +1760,23 @@ class TestLoopHiSparsePrefixSlots(CustomTestCase):
 
 
 class TestInGraphStaticSwaWindowLocs(CustomTestCase):
+    def test_repeated_layers_keep_shared_tables_until_replay_finishes(self):
+        from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
+        from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
+
+        backend = object.__new__(DeepseekSparseAttnBackend)
+        for config, end in (
+            (make_config(), SharedReadEnds.POST_REPLAY),
+            (make_config(cycles=1), SharedReadEnds.IN_REPLAY),
+            (SimpleNamespace(), SharedReadEnds.IN_REPLAY),
+        ):
+            backend._loop_layout = resolve_glm_loop_layout(config)
+            for mode in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
+                self.assertIs(backend.shared_read_ends(mode), end)
+            self.assertIs(
+                backend.shared_read_ends(ForwardMode.EXTEND), SharedReadEnds.UNKNOWN
+            )
+
     def test_in_graph_static_swa_translation_only_active_during_capture(self):
         from sglang.srt.layers.attention.dsa import dsa_loop
         from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend

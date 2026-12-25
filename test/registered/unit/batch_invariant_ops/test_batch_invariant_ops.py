@@ -151,6 +151,54 @@ class TestBatchInvariantOps(CustomTestCase):
             if original_mode is not None:
                 deep_gemm.use_deterministic_algorithms(original_mode)
 
+    @unittest.mock.patch.object(
+        batch_invariant_ops, "_ENABLE_MM_COMPARISON_TEST", False
+    )
+    def test_mm_dtype_transposed_weight(self):
+        if not (
+            batch_invariant_ops.DEEPGEMM_BLACKWELL
+            and batch_invariant_ops._ENABLE_MM_DEEPGEMM
+        ):
+            self.skipTest("DeepGEMM is unavailable on this device")
+        a = torch.randn(129, 6144, dtype=torch.bfloat16)
+        with set_batch_invariant_mode(True):
+            for n in (256, 264):
+                with self.subTest(n=n):
+                    b = torch.randn(n, 6144, dtype=torch.bfloat16).T
+                    ref = torch.mm(a, b.contiguous(), out_dtype=torch.float32)
+                    y = torch.mm(a, b, out_dtype=torch.float32)
+                    torch.testing.assert_close(y, ref, rtol=0, atol=0)
+                    torch.cuda.reset_peak_memory_stats()
+                    before = torch.cuda.memory_allocated()
+                    row = torch.mm(a[:1], b, out_dtype=torch.float32)
+                    extra = torch.cuda.max_memory_allocated() - before
+                    self.assertLess(extra, b.nbytes)
+                    torch.testing.assert_close(row, ref[:1], rtol=0, atol=0)
+
+    def test_mm_dtype_fallbacks(self):
+        if not batch_invariant_ops.DEEPGEMM_BLACKWELL:
+            self.skipTest("DeepGEMM is unavailable on this device")
+        a = torch.randn(4, 64, dtype=torch.bfloat16)
+        b = torch.randn(32, 64, dtype=torch.bfloat16).T
+        unaligned = torch.randn(32 * 64 + 1, dtype=a.dtype)[1:].view(32, 64)
+        with set_batch_invariant_mode(True):
+            zeros = torch.zeros_like(a)
+            self.assertEqual(
+                torch.mm(zeros, b, out_dtype=torch.float32).count_nonzero(), 0
+            )
+            for x, w in (
+                (a, unaligned.T),
+                (unaligned[:4], b),
+                (a[:1].as_strided((1, 64), (65, 1)), b),
+                (a, b[:, :17]),
+                (a, b[:, ::2]),
+                (a, b[:, :8]),
+            ):
+                with self.subTest(shape=w.shape, stride=x.stride()):
+                    ref = torch.mm(x, w.contiguous(), out_dtype=torch.float32)
+                    y = torch.mm(x, w, out_dtype=torch.float32)
+                    torch.testing.assert_close(y, ref, rtol=0, atol=0)
+
     def test_flashinfer_mxfp8_batch_invariance(self):
         """On SM100-family parts the deterministic mode quantizes MXFP8
         activations and runs the dense MXFP8 GEMM through FlashInfer's

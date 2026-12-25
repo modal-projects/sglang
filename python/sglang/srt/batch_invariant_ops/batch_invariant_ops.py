@@ -1411,7 +1411,7 @@ def _get_or_make_ones(shape, device, dtype) -> torch.Tensor:
 
 def _rms_norm_aten_compat(input, normalized_shape, weight=None, eps=None):
     if eps is None:
-        eps = torch.finfo(input.dtype).eps
+        eps = torch.finfo(torch.promote_types(input.dtype, torch.float32)).eps
     if weight is None:
         weight = _get_or_make_ones(normalized_shape, input.device, input.dtype)
     assert tuple(normalized_shape) == (input.shape[-1],), (

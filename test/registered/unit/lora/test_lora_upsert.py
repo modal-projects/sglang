@@ -64,6 +64,7 @@ def _make_manager(*, lora_no_cpu_backup=False) -> LoRAManager:
     manager.lora_refs = {}
     manager.num_pinned_loras = 0
     manager.lora_no_cpu_backup = lora_no_cpu_backup
+    manager.lora_strict_loading = False
     manager.attn_dp_enabled = False
     manager.max_device_loras = 4
     manager.base_hf_config = MagicMock(vocab_size=32000)

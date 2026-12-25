@@ -30,11 +30,18 @@ from sglang.srt.hf_transformers import AutoConfig
 from sglang.srt.layers.utils import get_layer_id
 from sglang.srt.lora.backend.base_backend import BaseLoRABackend
 from sglang.srt.lora.lora_config import (
+    LORA_FUSED_MEMBER_SLOTS,
+    LORA_FUSED_MEMBERS,
     LoRAConfig,
     get_normalized_target_modules,
     is_dsv41_lora_config,
 )
-from sglang.srt.lora.utils import get_lora_layer_slots
+from sglang.srt.lora.utils import (
+    DSA_INDEXER_LORA_NAMES,
+    get_hidden_dim,
+    get_lora_layer_slots,
+    get_stacked_multiply,
+)
 from sglang.srt.model_loader.loader import DefaultModelLoader
 
 # Matches both per-expert keys ("...experts.0.<module>...") and shared-outer
@@ -67,15 +74,18 @@ class LoRAAdapter(nn.Module):
         lora_backend: BaseLoRABackend,
         base_model: Optional[torch.nn.Module] = None,
         keep_weights_on_device: bool = False,
+        strict_glm_loop: bool = False,
     ):
         super().__init__()
         self.uid: str = uid
+        self._strict_glm_loop = strict_glm_loop
         self.keep_weights_on_device: bool = keep_weights_on_device
         self.config: LoRAConfig = config
         self.normalized_target_modules = get_normalized_target_modules(
             config.target_modules, base_hf_config, base_model=base_model
         )
-        assert self.config.hf_config["peft_type"].lower() == "lora"
+        if self.config.hf_config["peft_type"].lower() != "lora":
+            raise ValueError("Expected a LoRA adapter")
         self.base_hf_config: AutoConfig = base_hf_config
         self.load_config: LoadConfig = load_config
         self.lora_backend: BaseLoRABackend = lora_backend
@@ -165,6 +175,12 @@ class LoRAAdapter(nn.Module):
         ):
             self._process_weight(name, loaded_weight)
 
+        if (
+            self._strict_glm_loop
+            and not any(layer.weights for layer in self.layers)
+            and not self.embedding_layers
+        ):
+            raise ValueError(f"No LoRA weights in {model_path}")
         self._normalize_weights()
 
     def initialize_weights_from_tensors(self, tensors: Dict[str, torch.Tensor]):
@@ -206,7 +222,10 @@ class LoRAAdapter(nn.Module):
             # tensors are staged, normalized and pinned once and keep their own names.
             for slot in slots[1:]:
                 self.layers[slot] = self.layers[slots[0]]
-            self.layers[slots[0]].weights[name] = self._stage_weight(loaded_weight)
+            weights = self.layers[slots[0]].weights
+            if self._strict_glm_loop and name in weights:
+                raise ValueError(f"Duplicate LoRA weight {name!r}")
+            weights[name] = self._stage_weight(loaded_weight)
         elif "embed_tokens" in name or "lm_head" in name:
             # Check if this module is declared in target_modules before loading.
             # When normalized_target_modules is {"all"} (e.g. target_modules was
@@ -218,6 +237,8 @@ class LoRAAdapter(nn.Module):
                 or module_name in self.normalized_target_modules
             ):
                 self.embedding_layers[name] = self._stage_weight(loaded_weight)
+            elif self._strict_glm_loop:
+                raise ValueError(f"Unexpected LoRA weight {name!r}")
             else:
                 logger.debug(
                     f"Skipping {name} as '{module_name}' is not in adapter's target_modules: {self.config.target_modules}"
@@ -229,6 +250,105 @@ class LoRAAdapter(nn.Module):
                 f"LoRA adapter {self.uid} has lora_added_tokens_size {self.config.lora_added_tokens_size} specified in the config, "
                 f"but the loaded weight '{name}' has shape {loaded_weight.shape[0]} in first dimension"
             )
+        elif self._strict_glm_loop:
+            raise ValueError(f"Unexpected LoRA weight {name!r}")
+
+    def validate_finite_weights(self, dtype: torch.dtype) -> None:
+        # Reduce before casting so the check needs no second adapter-sized buffer.
+        checks = {}
+        groups = [layer.weights for layer in self.layers.children()]
+        for weights in (*groups, self.embedding_layers):
+            for name, weight in weights.items():
+                if not weight.numel():
+                    continue
+                bounds = torch.stack(torch.aminmax(weight))
+                valid = torch.isfinite(bounds.to(dtype)).all()
+                if ".experts." in name and ".lora_B." in name:
+                    valid &= torch.isfinite((bounds * self.scaling).to(dtype)).all()
+                checks.setdefault(weight.device, {})[name] = valid
+
+        for group in checks.values():
+            valid = torch.stack(list(group.values())).tolist()
+            if not all(valid):
+                name = list(group)[valid.index(False)]
+                raise ValueError(f"Non-finite LoRA weight {name!r}")
+
+    def _validate_glm_loop_layer(self, weights: Dict[str, torch.Tensor]) -> None:
+        # Gate/up stacking can synthesize a missing factor. Check the checkpoint first.
+        factors = {"A": set(), "B": set()}
+        rank = self.config.r
+        for name, weight in weights.items():
+            path, _, suffix = name.rpartition(".lora_")
+            side, _, tail = suffix.partition(".")
+            if (
+                side not in factors
+                or not name.endswith(".weight")
+                or not weight.is_floating_point()
+            ):
+                raise ValueError(f"Invalid LoRA weight {name!r} ({weight.dtype})")
+            leaf = path.rsplit(".", 1)[-1]
+            target, member = LORA_FUSED_MEMBER_SLOTS.get(leaf, (leaf, None))
+            qualified = ".".join(path.rsplit(".", 2)[-2:])
+            if qualified in DSA_INDEXER_LORA_NAMES:
+                target = qualified
+            if (
+                "all" not in self.normalized_target_modules
+                and target not in self.normalized_target_modules
+            ):
+                raise ValueError(f"Unexpected LoRA weight {name!r}")
+            expert = _MOE_EXPERT_PATTERN.search(path)
+            if (
+                weight.numel() == 0
+                and member is not None
+                and (not expert or leaf == "up_proj")
+            ):
+                continue
+            if (
+                expert
+                and leaf == "up_proj"
+                and name.replace(".up_proj.", ".gate_proj.") not in weights
+            ):
+                raise ValueError(f"Missing gate projection for {name!r}")
+            routed = ".experts." in path
+            if routed:
+                target += "_moe"
+            slot = get_lora_layer_slots(self.base_model, get_layer_id(name))[0]
+            inp, out = get_hidden_dim(
+                target, self.base_hf_config, self.base_model, slot
+            )
+            if member is not None:
+                if target == "fused_qkv_a_proj_with_mqa":
+                    q = self.base_hf_config.q_lora_rank
+                    out = (q, out - q)[member]
+                else:
+                    out //= get_stacked_multiply(target, self.base_model)
+            elif (
+                not expert
+                and leaf in LORA_FUSED_MEMBERS
+                and weight.shape == (rank * len(LORA_FUSED_MEMBERS[leaf]), inp)
+                and side == "A"
+            ):
+                factors[side].add((path, tail))
+                continue
+            expected = (rank, inp) if side == "A" else (out, rank)
+            shape = (
+                weight.shape[1:] if path.endswith(f".experts.{leaf}") else weight.shape
+            )
+            if shape != expected:
+                raise ValueError(
+                    f"LoRA weight {name!r} has shape {shape}, expected {expected}"
+                )
+            # A shared outer factor can be paired with numbered inner factors.
+            if routed and weight.ndim == 2:
+                packed = re.sub(r"\.experts\.\d+\.", ".experts.", path)
+                other = "B" if side == "A" else "A"
+                outer = weights.get(f"{packed}.lora_{other}.{tail}")
+                if outer is not None and outer.ndim == 3 and outer.shape[0] == 1:
+                    path = packed
+            factors[side].add((path, tail))
+        missing = factors["A"] ^ factors["B"]
+        if missing:
+            raise ValueError(f"Missing LoRA factor for {min(missing)[0]}")
 
     def _normalize_weights(self):
         dsv41 = is_dsv41_lora_config(self.base_hf_config)
@@ -251,6 +371,8 @@ class LoRAAdapter(nn.Module):
                         raise ValueError(f"Missing LoRA {other} for {proj}")
             self._normalize_shared_expert_moe(layer.weights)
             self._rename_expert_w_to_proj(layer.weights)
+            if self._strict_glm_loop:
+                self._validate_glm_loop_layer(layer.weights)
             # Stack gate_proj + x_proj → in_proj for Mamba layers (before gate_up normalization)
             self._normalize_in_proj(layer.weights)
             # Stack in_proj_q + in_proj_k + in_proj_v + in_proj_z → in_proj_qkvz for GDN layers

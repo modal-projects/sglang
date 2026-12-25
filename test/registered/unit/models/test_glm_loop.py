@@ -27,10 +27,13 @@ from sglang.srt.layers.cp.interleave import (
     InterleaveContextParallelMetadata,
     InterleaveCPStrategy,
 )
+from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecisionConfig
 from sglang.srt.layers.rotary_embedding.mrope import MRotaryEmbedding
 from sglang.srt.lora.lora import LoRAAdapter
 from sglang.srt.lora.lora_config import LoRAConfig
+from sglang.srt.lora.lora_manager import LoRAManager
+from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.lora.utils import get_hidden_dim, get_lora_layer_slots
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, unwrap_write_loc
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
@@ -64,6 +67,7 @@ from sglang.srt.models.glm_loop import (
     serve_block_fp8_experts_as_mxfp8,
 )
 from sglang.srt.models.glm_loop_nextn import GlmLoopForConditionalGenerationNextN
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -1920,6 +1924,104 @@ class TestLoopLoraLayerSlots(CustomTestCase):
         nn.Module.__init__(self.model)
         self.model.config = self.config
         self.model.loop_layout = resolve_glm_loop_layout(self.config)
+
+    def test_strict_load_keeps_indexer_projections_distinct(self) -> None:
+        key = "model.layers.0.self_attn.indexer.wk"
+        adapter = LoRAAdapter(
+            uid="indexer",
+            config=LoRAConfig.from_dict(
+                dict(peft_type="LORA", r=2, lora_alpha=2, target_modules=["indexer.wk"])
+            ),
+            base_hf_config=self.config,
+            load_config=None,
+            lora_backend=None,
+            base_model=self.model,
+            strict_glm_loop=True,
+        )
+        weights = {
+            f"{key}.lora_A.weight": torch.ones(2, self.config.hidden_size),
+            f"{key}.lora_B.weight": torch.ones(self.config.index_head_dim, 2),
+        }
+        adapter.initialize_weights_from_tensors(weights)
+        self.assertEqual(set(adapter.layers[0].weights), set(weights))
+
+    def test_strict_load_checks_pairs_before_stacking_or_replacing_a_slot(self) -> None:
+        cfg = self.config
+        cfg.q_lora_rank = cfg.kv_lora_rank = cfg.moe_intermediate_size = 4
+        cfg.n_routed_experts = 2
+        self.model.model = nn.Module()
+        self.model.model.layers = nn.ModuleList([nn.Module()])
+        layer = self.model.model.layers[0]
+        layer.self_attn = nn.Module()
+        layer.self_attn.fused_qkv_a_proj_with_mqa = ReplicatedLinear(8, 16)
+        targets = ["q_a_proj", "gate_proj", "up_proj", "down_proj"]
+        args = self.enterContext(
+            get_context().override_server_args(
+                lora_strict_loading=True, experts_shared_outer_loras=True
+            )
+        )
+        self.enterContext(get_parallel().override(tp_rank=0))
+        manager = LoRAManager(
+            self.model,
+            cfg,
+            2,
+            None,
+            torch.float32,
+            args,
+            lora_backend="triton_v2",
+            max_lora_rank=64,
+            target_modules=targets,
+        )
+        ref = LoRARef("live", "live", "/live", False)
+        q = "model.layers.0.self_attn.q_a_proj"
+        expert = "model.layers.5.mlp.experts"
+        config = dict(peft_type="LORA", r=64, lora_alpha=64, target_modules=targets)
+        live = {
+            f"{q}.lora_A.weight": torch.ones(64, 8),
+            f"{q}.lora_B.weight": torch.ones(4, 64),
+        }
+        result = manager.load_lora_adapter_from_tensors(ref, live, config)
+        self.assertTrue(result.success, result.error_message)
+        manager.fetch_new_loras({"live"})
+        slot = manager.memory_pool.get_buffer_id("live")
+        b = manager.memory_pool.B_buffer["fused_qkv_a_proj_with_mqa"][0][slot]
+        snapshot = b.clone()
+        config = dict(config, r=16, lora_alpha=16)
+        smaller = {
+            f"{q}.lora_A.weight": torch.ones(16, 8),
+            f"{q}.lora_B.weight": torch.full((4, 16), 2.0),
+        }
+        for proj in ("gate_proj", "up_proj"):
+            smaller[f"{expert}.{proj}.lora_A.weight"] = torch.ones(1, 16, 8)
+            smaller[f"{expert}.{proj}.lora_B.weight"] = torch.ones(2, 4, 16)
+        for key, replacement in (
+            (f"{q}.lora_B.weight", torch.ones(3, 16)),
+            (f"{q}.lora_B.weight", torch.full((4, 16), float("nan"))),
+            (f"{expert}.gate_proj.lora_B.weight", torch.ones(2, 5, 16)),
+            (f"{q}.lora_A.weight", None),
+            (f"{expert}.up_proj.lora_A.weight", None),
+            (f"{expert}.up_proj.lora_B.weight", None),
+        ):
+            with self.subTest(key=key):
+                broken = smaller.copy()
+                if replacement is None:
+                    del broken[key]
+                else:
+                    broken[key] = replacement
+                result = manager.load_lora_adapter_from_tensors(
+                    ref, broken, config, upsert=True
+                )
+                self.assertFalse(result.success)
+                self.assertIn(key.split(".lora_")[0], result.error_message)
+                self.assertEqual(manager.configs["live"].r, 64)
+                torch.testing.assert_close(b, snapshot)
+        result = manager.load_lora_adapter_from_tensors(
+            ref, smaller, config, upsert=True
+        )
+        self.assertTrue(result.success, result.error_message)
+        torch.testing.assert_close(b[:4, :16], smaller[f"{q}.lora_B.weight"])
+        with self.assertRaisesRegex(ValueError, "exceeds --max-lora-rank"):
+            manager.init_lora_shapes(max_lora_rank=8, target_modules=targets)
 
     def test_a_checkpoint_layer_maps_to_every_slot_that_runs_it(self):
         self.assertEqual(get_lora_layer_slots(self.model, 2), (2,))

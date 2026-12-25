@@ -373,6 +373,7 @@ def test_the_adapter_keeps_dense_projections_per_member():
     """Normalization no longer stacks dense projections; routed-expert gate/up still are."""
     adapter = LoRAAdapter.__new__(LoRAAdapter)
     adapter.base_hf_config = SimpleNamespace()
+    adapter._strict_glm_loop = False
     object.__setattr__(adapter, "base_model", None)
     object.__setattr__(adapter, "_moe_is_gated_by_layer", {})
     names = [

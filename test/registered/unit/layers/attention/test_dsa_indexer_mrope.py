@@ -5,12 +5,15 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
+from sglang.srt.layers.rotary_embedding import get_rope_wrapper
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     enable_breakable_cuda_graph,
 )
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     enable_tc_piecewise_cuda_graph,
 )
+from sglang.srt.runtime_context import create_context, use_context
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -140,6 +143,50 @@ class TestDSAIndexerMRoPE(unittest.TestCase):
                     torch.testing.assert_close(
                         eager_rows_mutated, expected_mutated, rtol=0, atol=0
                     )
+
+    def test_mla_does_not_round_the_indexer_table(self):
+        """MLA casts its table to bf16 on first use. The indexer must read the same
+        fp32 rows before and after, or its keys change after the first forward."""
+        runtime = create_context(ServerArgs(model_path="dummy"), role="scheduler")
+        self.enterContext(use_context(runtime))
+        scaling = {"rope_type": "default", "mrope_section": [8, 12, 12]}
+        self.addCleanup(torch.set_default_dtype, torch.get_default_dtype())
+        torch.set_default_dtype(torch.bfloat16)
+        with (
+            patch("sglang.srt.layers.rotary_embedding.base._is_cuda", True),
+            patch.dict("sglang.srt.layers.rotary_embedding.factory._ROPE_DICT"),
+        ):
+            mla_rope = get_rope_wrapper(
+                64,
+                rotary_dim=64,
+                max_position=4096,
+                base=8_000_000,
+                rope_scaling=scaling,
+                is_neox_style=False,
+            )
+            indexer = Indexer(
+                hidden_size=64,
+                index_n_heads=32,
+                index_head_dim=128,
+                rope_head_dim=64,
+                index_topk=2048,
+                q_lora_rank=128,
+                max_position_embeddings=4096,
+                rope_theta=8_000_000,
+                layer_id=0,
+                scale_fmt=None,
+                rope_scaling=scaling,
+                is_neox_style=False,
+            )
+        positions = torch.arange(4096).repeat(3, 1)
+        with patch("torch.cuda.is_current_stream_capturing", return_value=False):
+            before, _ = indexer._fused_rope_args(positions.clone())
+            mla_rope._match_cos_sin_cache_dtype(torch.empty(1, dtype=torch.bfloat16))
+            after, _ = indexer._fused_rope_args(positions.clone())
+
+        self.assertEqual(mla_rope.cos_sin_cache.dtype, torch.bfloat16)
+        self.assertFalse(torch.equal(before, before.bfloat16().float()))
+        self.assertTrue(torch.equal(after, before))
 
 
 if __name__ == "__main__":

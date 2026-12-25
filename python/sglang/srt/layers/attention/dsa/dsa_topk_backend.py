@@ -262,9 +262,9 @@ class DSATopKBackend(Enum):
             if topk_transform_method == TopkTransformMethod.PAGED:
                 if row_slice is not None and cu_seqlens_q_topk is not None:
                     cu_seqlens_q_topk = cu_seqlens_q_topk[: logits.shape[0] + 1]
-                row_to_batch, page_table_row_starts = _build_flashinfer_paged_args(
-                    attn_metadata=attn_metadata,
-                    row_starts=row_starts,
+                packed_score_starts = row_starts
+                row_to_batch, request_page_starts = _build_flashinfer_paged_args(
+                    row_starts=packed_score_starts,
                     cu_seqlens_q_topk=cu_seqlens_q_topk,
                     batch_idx_list=batch_idx_list,
                     device=logits.device,
@@ -284,8 +284,8 @@ class DSATopKBackend(Enum):
                     deterministic=envs.SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC.get(),
                     tie_break=_flashinfer_tie_break_value(),
                     dsa_graph_safe=True,
-                    row_starts=row_starts,
-                    page_table_row_starts=page_table_row_starts,
+                    row_starts=packed_score_starts,
+                    page_table_row_starts=request_page_starts,
                 )
             elif topk_transform_method == TopkTransformMethod.RAGGED:
                 if topk_indices_offset is None:
@@ -512,7 +512,6 @@ def _topk_transform_v2_ragged(
 
 
 def _build_flashinfer_paged_args(
-    attn_metadata,
     row_starts: Optional[torch.Tensor],
     cu_seqlens_q_topk: Optional[torch.Tensor],
     batch_idx_list: Optional[List[int]],
@@ -553,18 +552,14 @@ def _build_flashinfer_paged_args(
                 output_size=num_rows,
             )
 
-    if row_starts is not None and row_to_batch is None:
+    if row_starts is None:
+        return row_to_batch, None
+    if row_to_batch is None:
         raise RuntimeError(
             "PAGED topk_transform with row_starts requires cu_seqlens_q metadata."
         )
 
-    page_table_row_starts = row_starts
-    if page_table_row_starts is not None and row_to_batch is not None:
-        page_table_row_starts = (
-            page_table_row_starts - attn_metadata.cu_seqlens_k[:-1][row_to_batch]
-        )
-
-    return row_to_batch, page_table_row_starts
+    return row_to_batch, torch.zeros_like(row_starts)
 
 
 def _flashinfer_tie_break_value() -> int:

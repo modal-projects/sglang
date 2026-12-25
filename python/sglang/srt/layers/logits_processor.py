@@ -41,6 +41,7 @@ from sglang.kernels.ops.sampling.softcap_row_argmax import (
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.beam_search.logits_capture import BeamLogitsCapture
+from sglang.srt.configs.glm_loop import is_glm_loop_config
 from sglang.srt.distributed.device_communicators import triton_symm_mem_ag
 from sglang.srt.distributed.device_communicators.vocab_exchange import (
     hidden_all_gather,
@@ -87,6 +88,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_forward,
     get_parallel,
+    get_platform,
     get_spec,
 )
 from sglang.srt.true_on_policy import should_force_bfloat16_lm_head
@@ -684,6 +686,7 @@ class LogitsProcessor(nn.Module):
     input_logprob_processor_cls = InputLogprobProcessor
     # deferred_argmax via row_gather (Muse Spark, Hopper)
     use_row_gather = False
+    _lm_head_pad_rows = 0
 
     def __init__(
         self,
@@ -717,6 +720,9 @@ class LogitsProcessor(nn.Module):
         self.use_attn_tp_group = get_parallel().enable_dp_lm_head
         self.use_tp_lm_head_all_to_all = get_parallel().enable_tp_lm_head_all_to_all
         self.use_fp32_lm_head = _use_fp32_lm_head(config)
+        if is_glm_loop_config(config) and get_platform().is_sm100:
+            # cuBLAS changes the BF16 reduction order at 16 rows and below on Blackwell.
+            self._lm_head_pad_rows = 32
         self.next_token_logits_dtype = get_next_token_logits_dtype(config)
         self.use_fp32_lm_head_output = getattr(
             config, "enable_lm_head_output_fp32", False
@@ -1897,6 +1903,10 @@ class LogitsProcessor(nn.Module):
         if _lm_head_uses_mm_out_dtype(hidden_states, weight) and (
             self.use_fp32_lm_head or self.use_fp32_lm_head_output
         ):
+            if self._lm_head_pad_rows:
+                mm_dtype_copy += self._lm_head_pad_rows * (
+                    weight.shape[1] * weight.element_size() + weight.shape[0] * 4
+                )
             return mm_dtype_copy, 0
         if self.use_fp32_lm_head:
             cast_dtype = torch.float32
@@ -1947,6 +1957,19 @@ class LogitsProcessor(nn.Module):
                     sm12x_fp32_lm_head_applies,
                 )
 
+                rows = hidden_states.shape[0]
+                if (
+                    self._lm_head_pad_rows
+                    and 0 < rows <= 16
+                    and hidden_states.dtype == torch.bfloat16
+                ):
+                    padded = torch.nn.functional.pad(
+                        hidden_states, (0, 0, 0, self._lm_head_pad_rows - rows)
+                    )
+                    logits = torch.mm(
+                        padded, lm_head.weight.T, out_dtype=torch.float32
+                    )[:rows]
+                    return logits if out is None else out.copy_(logits)
                 if sm12x_fp32_lm_head_applies(hidden_states, lm_head.weight, out):
                     logits = sm12x_fp32_lm_head(hidden_states, lm_head.weight, out)
                 elif out is None and _gfx1250_lmhead_applies(

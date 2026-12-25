@@ -276,6 +276,7 @@ class LoRAAdapter(nn.Module):
     def _validate_glm_loop_layer(self, weights: Dict[str, torch.Tensor]) -> None:
         # Gate/up stacking can synthesize a missing factor. Check the checkpoint first.
         factors = {"A": set(), "B": set()}
+        expert_layouts = {}
         rank = self.config.r
         for name, weight in weights.items():
             path, _, suffix = name.rpartition(".lora_")
@@ -312,6 +313,11 @@ class LoRAAdapter(nn.Module):
             routed = ".experts." in path
             if routed:
                 target += "_moe"
+                layout = expert_layouts.setdefault((target, side), weight.ndim)
+                if layout != weight.ndim:
+                    raise ValueError(
+                        f"Cannot mix packed and numbered expert weights for {name!r}"
+                    )
             slot = get_lora_layer_slots(self.base_model, get_layer_id(name))[0]
             inp, out = get_hidden_dim(
                 target, self.base_hf_config, self.base_model, slot

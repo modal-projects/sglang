@@ -407,6 +407,7 @@ class LoRAManager:
             config.hf_config,
             config.added_tokens_config,
             upsert=True,
+            from_path=True,
         )
 
     @property
@@ -1145,7 +1146,38 @@ class LoRAManager:
         )
         lora_adapter.initialize_weights()
         self._validate_lora_weights(lora_ref, lora_adapter)
+        self._retain_glm_weights(lora_adapter)
         self.loras[lora_ref.lora_id] = lora_adapter
+
+    def _retain_glm_weights(self, adapter: LoRAAdapter) -> None:
+        if not self._strict_glm_loop or adapter.keep_weights_on_device:
+            return
+
+        # Startup adapters determine the pool layout and still need all experts here.
+        pool = getattr(self, "memory_pool", None)
+        local = (
+            pool is not None
+            and pool.moe_use_local_expert_ids
+            and pool.experts_shared_outer_loras
+        )
+        groups = [layer.weights for layer in adapter.layers.children()]
+        groups.extend((adapter.embedding_layers, adapter.added_tokens_embeddings))
+        for weights in groups:
+            for name, weight in list(weights.items()):
+                if (
+                    local
+                    and ".experts." in name
+                    and weight.ndim == 3
+                    and weight.shape[0] > 1
+                ):
+                    start = pool.moe_ep_rank * pool._num_experts_local
+                    bank = weight.narrow(0, start, pool._num_experts_local).clone()
+                    del weights[name]
+                    for i, row in enumerate(bank, start):
+                        key = name.replace(".experts.", f".experts.{i}.", 1)
+                        weights[key] = row
+                else:
+                    weights[name] = weight.clone()
 
     def load_lora_weights_from_tensors(
         self, lora_ref: LoRARef, tensors: Dict[str, torch.Tensor]
@@ -1246,6 +1278,7 @@ class LoRAManager:
         config_dict: Dict,
         added_tokens_config: Optional[Dict] = None,
         upsert: bool = False,
+        from_path: bool = False,
     ) -> LoRAUpdateOutput:
         """
         Load a single LoRA adapter from tensors and config dict.
@@ -1289,6 +1322,10 @@ class LoRAManager:
             new_lora = self._create_lora_adapter_from_tensors(
                 lora_ref, new_config, tensors
             )
+            if from_path and self._strict_glm_loop:
+                self._retain_glm_weights(new_lora)
+                if not self.lora_no_cpu_backup:
+                    tensors.clear()
         except Exception as e:
             return self.create_lora_update_result(
                 success=False,

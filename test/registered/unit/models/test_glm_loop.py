@@ -1,12 +1,16 @@
 """Unit tests for srt/models/glm_loop: the LoopLM slot sharing and schedule."""
 
 import copy
+import json
 import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
+from safetensors.torch import save_file
 from torch import nn
 
 from sglang.srt.configs.glm_loop import (
@@ -14,6 +18,7 @@ from sglang.srt.configs.glm_loop import (
     expand_glm_loop_config,
     resolve_glm_loop_layout,
 )
+from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.layers.attention.dsa import dsa_loop
 from sglang.srt.layers.attention.dsa.dsa_loop import (
     SPARSE_TOPK_GRANULARITY,
@@ -30,6 +35,7 @@ from sglang.srt.layers.cp.interleave import (
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecisionConfig
 from sglang.srt.layers.rotary_embedding.mrope import MRotaryEmbedding
+from sglang.srt.lora.layers import FusedMoEWithLoRA
 from sglang.srt.lora.lora import LoRAAdapter
 from sglang.srt.lora.lora_config import LoRAConfig
 from sglang.srt.lora.lora_manager import LoRAManager
@@ -1945,7 +1951,7 @@ class TestLoopLoraLayerSlots(CustomTestCase):
         adapter.initialize_weights_from_tensors(weights)
         self.assertEqual(set(adapter.layers[0].weights), set(weights))
 
-    def test_strict_load_checks_pairs_before_stacking_or_replacing_a_slot(self) -> None:
+    def _strict_manager(self, targets: list[str]) -> LoRAManager:
         cfg = self.config
         cfg.q_lora_rank = cfg.kv_lora_rank = cfg.moe_intermediate_size = 4
         cfg.n_routed_experts = 2
@@ -1954,24 +1960,117 @@ class TestLoopLoraLayerSlots(CustomTestCase):
         layer = self.model.model.layers[0]
         layer.self_attn = nn.Module()
         layer.self_attn.fused_qkv_a_proj_with_mqa = ReplicatedLinear(8, 16)
-        targets = ["q_a_proj", "gate_proj", "up_proj", "down_proj"]
         args = self.enterContext(
             get_context().override_server_args(
-                lora_strict_loading=True, experts_shared_outer_loras=True
+                lora_strict_loading=True,
+                experts_shared_outer_loras=True,
+                weight_loader_disable_mmap=False,
             )
         )
         self.enterContext(get_parallel().override(tp_rank=0))
-        manager = LoRAManager(
+        return LoRAManager(
             self.model,
             cfg,
             2,
-            None,
+            LoadConfig(),
             torch.float32,
             args,
             lora_backend="triton_v2",
             max_lora_rank=64,
             target_modules=targets,
         )
+
+    def test_mapped_expert_banks_keep_only_owned_rows_after_load_and_upsert(
+        self,
+    ) -> None:
+        targets = ["q_a_proj", "gate_proj", "up_proj", "down_proj"]
+        with (
+            patch("sglang.srt.lora.mem_pool._get_moe_ep_context", return_value=(2, 1)),
+            patch(
+                "sglang.srt.lora.mem_pool.LoRAMemoryPool._has_moe_module",
+                return_value=True,
+            ),
+        ):
+            manager = self._strict_manager(targets)
+            manager.target_modules.update({"gate_up_proj_moe", "down_proj_moe"})
+            for layer in (5, 9):
+                experts = object.__new__(FusedMoEWithLoRA)
+                experts.base_layer = SimpleNamespace(
+                    is_shared_fused_moe=False,
+                    moe_tp_rank=0,
+                    moe_runner_config=SimpleNamespace(is_gated=True),
+                )
+                experts.tp_size = 1
+                experts._uses_interleaved_gate_up = False
+                experts.intermediate_size_per_partition = 4
+                manager.lora_modules[layer][f"model.layers.{layer}.mlp.experts"] = (
+                    experts
+                )
+            manager.init_memory_pool()
+        root = Path(self.enterContext(TemporaryDirectory()))
+        config = dict(peft_type="LORA", r=64, lora_alpha=64, target_modules=targets)
+        (root / "adapter_config.json").write_text(json.dumps(config))
+        ref = LoRARef("live", "live", str(root), False)
+        path = root / "adapter_model.safetensors"
+        key = "model.layers.5.mlp.experts.down_proj"
+        pool = manager.memory_pool
+        for value in (2.0, 3.0):
+            inner = torch.ones(2, 64, 4)
+            inner[1].fill_(value)
+            outer = torch.full((1, 8, 64), value + 1)
+            save_file(
+                {f"{key}.lora_A.weight": inner, f"{key}.lora_B.weight": outer}, path
+            )
+            result = manager.load_lora_adapter(ref, upsert=True)
+            self.assertTrue(result.success, result.error_message)
+            # Updates to the underlying file must not change the retained tensors.
+            with path.open("r+b") as f:
+                f.seek(-outer.nbytes, 2)
+                f.write(bytes(outer.nbytes))
+            path.unlink()
+            manager.fetch_new_loras({"live"})
+            slot = pool.get_buffer_id("live")
+            for layer in (5, 9):
+                torch.testing.assert_close(
+                    pool.A_buffer["down_proj_moe"][layer][slot], inner[1:]
+                )
+                torch.testing.assert_close(
+                    pool.B_buffer["down_proj_moe"][layer][slot], outer
+                )
+            weights = manager.loras["live"].layers[5].weights
+            self.assertEqual(
+                sum(t.untyped_storage().nbytes() for t in weights.values()),
+                inner[1].nbytes + outer.nbytes,
+            )
+            torch.testing.assert_close(weights[f"{key}.lora_B.weight"], outer)
+
+        for expert in (0, 1):
+            conflict = f"model.layers.5.mlp.experts.{expert}.down_proj.lora_A.weight"
+            save_file(
+                {
+                    f"{key}.lora_A.weight": inner,
+                    f"{key}.lora_B.weight": outer,
+                    conflict: torch.full_like(inner[expert], 99),
+                },
+                path,
+            )
+            result = manager.load_lora_adapter(ref, upsert=True)
+            self.assertFalse(result.success)
+            self.assertIn("packed and numbered", result.error_message)
+            for layer in (5, 9):
+                torch.testing.assert_close(
+                    pool.A_buffer["down_proj_moe"][layer][slot], inner[1:]
+                )
+
+        inner[0].fill_(float("nan"))
+        save_file({f"{key}.lora_A.weight": inner, f"{key}.lora_B.weight": outer}, path)
+        result = manager.load_lora_adapter(ref, upsert=True)
+        self.assertFalse(result.success)
+        self.assertIn("Non-finite", result.error_message)
+
+    def test_strict_load_checks_pairs_before_stacking_or_replacing_a_slot(self) -> None:
+        targets = ["q_a_proj", "gate_proj", "up_proj", "down_proj"]
+        manager = self._strict_manager(targets)
         ref = LoRARef("live", "live", "/live", False)
         q = "model.layers.0.self_attn.q_a_proj"
         expert = "model.layers.5.mlp.experts"

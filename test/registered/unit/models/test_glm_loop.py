@@ -1999,6 +1999,7 @@ class TestLoopLoraLayerSlots(CustomTestCase):
             (f"{q}.lora_B.weight", torch.full((4, 16), float("nan"))),
             (f"{expert}.gate_proj.lora_B.weight", torch.ones(2, 5, 16)),
             (f"{q}.lora_A.weight", None),
+            (f"{q}.lora_B.weight", None),
             (f"{expert}.up_proj.lora_A.weight", None),
             (f"{expert}.up_proj.lora_B.weight", None),
         ):
@@ -2012,7 +2013,7 @@ class TestLoopLoraLayerSlots(CustomTestCase):
                     ref, broken, config, upsert=True
                 )
                 self.assertFalse(result.success)
-                self.assertIn(key.split(".lora_")[0], result.error_message)
+                self.assertIn(key, result.error_message)
                 self.assertEqual(manager.configs["live"].r, 64)
                 torch.testing.assert_close(b, snapshot)
         result = manager.load_lora_adapter_from_tensors(

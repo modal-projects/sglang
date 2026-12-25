@@ -348,7 +348,9 @@ class LoRAAdapter(nn.Module):
             factors[side].add((path, tail))
         missing = factors["A"] ^ factors["B"]
         if missing:
-            raise ValueError(f"Missing LoRA factor for {min(missing)[0]}")
+            path, tail = min(missing)
+            side = "B" if (path, tail) in factors["A"] else "A"
+            raise ValueError(f"Missing LoRA factor {path}.lora_{side}.{tail}")
 
     def _normalize_weights(self):
         dsv41 = is_dsv41_lora_config(self.base_hf_config)

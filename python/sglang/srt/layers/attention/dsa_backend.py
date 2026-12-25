@@ -1034,9 +1034,8 @@ class DeepseekSparseAttnBackend(
         self.forward_metadata: DSAMetadata
         self.device = model_runner.device
         assert isinstance(model_runner.page_size, int)
-        self.num_splits = (
-            1 if get_exec().deterministic.enable_deterministic_inference else 0
-        )
+        self.deterministic = get_exec().deterministic.enable_deterministic_inference
+        self.num_splits = 1 if self.deterministic else 0
         hf_config = model_runner.model_config.hf_config
         self._loop_layout = resolve_glm_loop_layout(hf_config)
         self.use_dsa = is_deepseek_dsa(hf_config)
@@ -1124,7 +1123,8 @@ class DeepseekSparseAttnBackend(
         # Dense MHA expands prefix KV outside the DSA metadata path. Keep
         # sharded prefill on the sparse kernels with explicit scratch addresses.
         self.supports_mha_one_shot: bool = (
-            dsa_supports_dense_attention(hf_config)
+            not self.deterministic
+            and dsa_supports_dense_attention(hf_config)
             and (self.attn_dcp_size == 1 or self.dsa_shards_index_k)
             and self._kv_shard_pool is None
         )
@@ -1153,7 +1153,7 @@ class DeepseekSparseAttnBackend(
             and self.physical_page_size == 64
             and 1 <= self.local_num_q_heads <= 32
             and self.hisparse_coordinator is None
-            and not get_exec().deterministic.enable_deterministic_inference
+            and not self.deterministic
         ):
             from sglang.kernels.ops.attention.dsa.flashmla_token_pack import (
                 flashmla_token_pack_available,
@@ -1163,7 +1163,7 @@ class DeepseekSparseAttnBackend(
         # Opt-in exact fast path for the Triton sparse-MLA prefill kernel.
         self.dsa_triton_union: int = _resolve_dsa_triton_union(
             union=get_exec().kernel.dsa_triton_union,
-            deterministic=get_exec().deterministic.enable_deterministic_inference,
+            deterministic=self.deterministic,
         )
         self.dsa_topk_backend: DSATopKBackend = DSATopKBackend.resolve(model_runner)
         self.flashmla_kv_num_q_heads = _flashmla_kv_padded_heads(self.num_q_heads)
@@ -5841,6 +5841,7 @@ class DeepseekSparseAttnBackend(
         split_query = (
             (q, q_rope)
             if not fused_h64
+            and not self.deterministic
             and dsa_loop.trtllm_split_decode_applies(
                 self,
                 layer=layer,
@@ -6182,8 +6183,6 @@ class DeepseekSparseAttnBackend(
                 and not torch.cuda.is_current_stream_capturing(),
             )
 
-        multi_ctas_kv_counter_buffer = self._multi_ctas_kv_counter_for(batch_size)
-
         kernel_heads = trtllm_padded_heads(num_heads)
         if kernel_heads != num_heads:
             padded_q = q_all.new_zeros((batch_size, kernel_heads, head_dim))
@@ -6191,7 +6190,8 @@ class DeepseekSparseAttnBackend(
             q_all = padded_q
         q = q_all.view(batch_size, 1, kernel_heads, head_dim)
         row_cache = self.sparse_rows(k_cache, memoize=k_cache_is_pool_view)
-        kv = row_cache.paged
+        # The invariant kernel bounds row IDs by the declared tensor extent.
+        kv = row_cache.rows_2d if self.deterministic else row_cache.paged
         if row_plan.meta_pad_rows:
             # CP graph metadata includes the physical shard's padding; its
             # eager attention bridge can narrow Q to the live local rows.
@@ -6219,11 +6219,20 @@ class DeepseekSparseAttnBackend(
             max_seq_len=metadata.max_seq_len_k,
             sparse_mla_top_k=sparse_mla_top_k,
             bmm1_scale=bmm1_scale,
-            backend="trtllm-gen",
+            backend="auto" if self.deterministic else "trtllm-gen",
             skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get(),
             sparse_mla_top_k_lens=sparse_mla_top_k_lens,
-            multi_ctas_kv_counter_buffer=multi_ctas_kv_counter_buffer,
+            multi_ctas_kv_counter_buffer=(
+                None
+                if self.deterministic
+                else self._multi_ctas_kv_counter_for(batch_size)
+            ),
         )
+        if self.deterministic:
+            attention_kwargs["batch_invariant"] = True
+            # Decode passes full context lengths. Sparse MLA needs the selected key counts.
+            seq_lens = metadata.dsa_cache_seqlens_int32[:batch_size]
+            attention_kwargs["sparse_mla_top_k_lens"] = seq_lens
 
         attn_output = None
         if (

@@ -44,6 +44,7 @@ def _trtllm_backend(metadata, *, dsa_index_topk, **overrides):
     backend = SimpleNamespace(
         forward_metadata=metadata,
         _trtllm_fused_q=False,
+        deterministic=False,
         kv_cache_dtype=torch.bfloat16,
         kv_layers=_routed(
             SimpleNamespace(get_key_buffer=lambda _layer_id: torch.zeros((24, 3)))
@@ -524,15 +525,22 @@ def test_merge_banks_hopper_output_contract():
         (3, True, True, 2, 64, torch.bfloat16, 9),
     ],
 )
+@pytest.mark.parametrize("deterministic", [False, True])
 def test_trtllm_prefill_writes_graph_output(
-    tokens, dual_bank, breakable, step, heads, out_dtype, sm_major
+    tokens, dual_bank, breakable, step, heads, out_dtype, sm_major, deterministic
 ):
     rows, width = 4, 4
     layer = RadixAttention(heads, 3, 1.0, 1, 0, v_head_dim=2)
     layer.loop_prefix_layer_id = 1 if dual_bank else None
-    slots = torch.zeros(tokens, width, dtype=torch.int32)
-    lens = torch.full((tokens,), width, dtype=torch.int32)
-    metadata = SimpleNamespace(cache_seqlens_int32=lens, max_seq_len_k=width)
+    arena = torch.zeros((24, 2, 3), dtype=torch.bfloat16)
+    slots = torch.full((rows, width), len(arena) - 1, dtype=torch.int32)
+    lens = torch.arange(1, tokens + 1, dtype=torch.int32) * 2
+    window_lens = torch.arange(1, tokens + 1, dtype=torch.int32)
+    metadata = SimpleNamespace(
+        cache_seqlens_int32=lens,
+        dsa_cache_seqlens_int32=lens.clamp(max=width),
+        max_seq_len_k=width,
+    )
     backend = _trtllm_backend(
         metadata,
         dsa_index_topk=width,
@@ -540,6 +548,11 @@ def test_trtllm_prefill_writes_graph_output(
         _get_fused_topk_page_table=lambda indices: indices,
         workspace_buffer=torch.empty(32, dtype=torch.uint8),
         device_sm_major=sm_major,
+        deterministic=deterministic,
+        kv_layers=_routed(
+            SimpleNamespace(get_key_buffer=lambda i: arena[:, i])
+        ).layer_router,
+        sparse_rows=lambda kv, **kwargs: SparseRowCache(kv, page_size=4),
     )
     backend._multi_ctas_kv_counter_for = lambda rows: None
     batch = SimpleNamespace(
@@ -579,6 +592,20 @@ def test_trtllm_prefill_writes_graph_output(
     flashinfer.decode = decode
 
     def kernel(*, query, out=None, lse=None, **kwargs):
+        if deterministic:
+            assert kwargs["batch_invariant"]
+            assert kwargs["multi_ctas_kv_counter_buffer"] is None
+            # The live row is in the partial page at the end of this layer's view.
+            assert kwargs["block_tables"].max() < kwargs["kv_cache"].numel() // 3
+            start = sum(calls)
+            expected = lens if start < tokens else window_lens
+            start %= tokens
+            torch.testing.assert_close(
+                kwargs["sparse_mla_top_k_lens"],
+                expected[start : start + query.shape[0]].clamp(max=width),
+            )
+        else:
+            assert not kwargs.get("batch_invariant")
         calls.append(query.shape[0])
         if out is None:
             out = torch.empty((*query.shape[:-1], 2), dtype=torch.bfloat16)
@@ -608,10 +635,11 @@ def test_trtllm_prefill_writes_graph_output(
         patch.object(
             dsa_loop,
             "_current_bank_window",
-            return_value=(slots, torch.ones(tokens, dtype=torch.bool), lens),
-        ),
-        patch.object(
-            dsa_loop, "_bank_rows", return_value=[(torch.zeros(1), slots)] * 2
+            return_value=(
+                slots[:tokens],
+                torch.ones(tokens, dtype=torch.bool),
+                window_lens,
+            ),
         ),
         patch.object(merge_state, "_merge_attn_banks_kernel") as merge_kernel,
         patch(
@@ -644,7 +672,7 @@ def test_trtllm_prefill_writes_graph_output(
             None,
             batch,
             save_kv_cache=False,
-            topk_indices=torch.zeros(rows, width, dtype=torch.int32),
+            topk_indices=slots,
         )
     if dual_bank and sm_major < 10:
         assert dual_bank_forward.call_args.kwargs["out"] is None

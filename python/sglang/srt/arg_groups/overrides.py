@@ -1509,6 +1509,59 @@ def _deterministic_rocm_rccl_check(view: Any) -> dict:
     return {}
 
 
+def _validate_deterministic_dsa(cfg: Any) -> None:
+    import torch
+
+    from sglang.srt.configs.glm_loop import is_glm_loop_config
+
+    model = model_config_of(cfg)
+    platform = get_platform()
+    if (
+        not is_glm_loop_config(model.hf_config)
+        or cfg.encoder_only
+        or not platform.is_cuda
+        or platform.device_capability not in _TRTLLM_GEN_CAPABILITIES
+        or not platform.has_flashinfer
+    ):
+        raise ValueError(
+            "Deterministic DSA requires GLM LoopLM with FlashInfer on SM100, SM103 or SM107."
+        )
+    text = getattr(model.hf_config, "text_config", model.hf_config)
+    if model.dtype != torch.bfloat16 or (text.kv_lora_rank, text.qk_rope_head_dim) != (
+        512,
+        64,
+    ):
+        raise ValueError(
+            "Deterministic DSA requires BF16 activations and 512 latent and 64 rotary channels."
+        )
+    if (
+        cfg.dsa_prefill_backend != "trtllm"
+        or cfg.dsa_decode_backend != "trtllm"
+        or cfg.dsa_topk_backend != "flashinfer"
+        or cfg.kv_cache_dtype not in ("bf16", "bfloat16")
+        or cfg.prefill_attention_backend is not None
+        or cfg.decode_attention_backend is not None
+    ):
+        raise ValueError(
+            "Deterministic DSA requires --attention-backend dsa with no phase "
+            "overrides, --dsa-prefill-backend trtllm --dsa-decode-backend trtllm "
+            "--dsa-topk-backend flashinfer --kv-cache-dtype bfloat16."
+        )
+    if cfg.speculative_algorithm or cfg.enable_prefill_cp or cfg.enable_hisparse:
+        raise ValueError(
+            "Deterministic DSA does not support speculative decoding, "
+            "prefill context parallelism or HiSparse."
+        )
+    if (
+        envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get() is not None
+        or envs.SGLANG_DSA_INDEXER_BF16_LOGITS.get()
+        or envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get()
+    ):
+        raise ValueError(
+            "Deterministic DSA requires full softmax and DeepGEMM FP32 index scores."
+        )
+
+
 @register_post_process
 def _deterministic_attention_backend(view: Any) -> dict:
     if not view.enable_deterministic_inference:
@@ -1616,6 +1669,8 @@ def _deterministic_attention_backend(view: Any) -> dict:
             f"You can explicitly set --attention-backend to one of {DETERMINISTIC_ATTENTION_BACKEND_CHOICES}."
         )
         return {"attention_backend": backend}
+    elif view.attention_backend == "dsa":
+        _validate_deterministic_dsa(view)
     elif view.attention_backend not in DETERMINISTIC_ATTENTION_BACKEND_CHOICES:
         # User explicitly specified an incompatible attention backend
         raise ValueError(

@@ -1863,6 +1863,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             clean_logits=clean_logits,
         )
 
+    def _match_paged_logits(self) -> bool:
+        # Paged decode scores FP8 keys in FP32 even with power-of-two K scales.
+        return self._INDEX_K_DTYPE == "fp8" and is_batch_invariant_mode_enabled()
+
     def _mqa_logits(
         self,
         q_fp8: torch.Tensor,
@@ -1874,7 +1878,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         alloc_ctx=None,
     ) -> torch.Tensor:
         q_padded, w_padded, _ = self._pad_heads_for_deep_gemm(q_fp8, weights)
-        if use_mx_indexer_logits():
+        if use_mx_indexer_logits() and not self._match_paged_logits():
             return fp8_mqa_logits_mx(
                 q_padded, kv_fp8, w_padded, ks, ke, alloc_ctx=alloc_ctx
             )
@@ -2586,7 +2590,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
             k_scale = k_scale.view(torch.float32).squeeze(-1)
             kv_fp8 = (k_fp8, k_scale)
-        mx_logits = use_mx_indexer_logits()
+        mx_keys = use_mx_indexer_logits()
+        match_decode = mx_keys and self._match_paged_logits()
+        mx_logits = mx_keys and not match_decode
         bf16_logits = use_bf16_indexer_logits() or mx_logits
         # MX logits are compressed: row i's column j is key ks[i] + j, so masks and top-k take zero row starts
         logits_ks = torch.zeros_like(ks) if mx_logits else ks
@@ -2599,9 +2605,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if self.linear_gate is not None:
             # Once, before K-axis chunking.
             q_fp8, weights = self._select_flashindexer_heads(q_fp8, weights, x)
+        allow_fused_topk = not capture and not match_decode
         if (
             self.sampled_prefill_topk is not None
-            and not capture
+            and allow_fused_topk
             and isinstance(metadata, DSAIndexerMetadata)
             and not metadata.force_unfused_topk
         ):
@@ -2632,7 +2639,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     row_lo=row_lo,
                 )
                 return topk_result, None
-        if not capture and self._should_use_exact_fused_indexer_topk(
+        if allow_fused_topk and self._should_use_exact_fused_indexer_topk(
             num_heads=q_fp8.shape[1],
             max_seq_len=max_seq_len,
             mx_logits=mx_logits,

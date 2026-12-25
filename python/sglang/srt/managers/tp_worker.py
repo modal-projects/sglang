@@ -24,6 +24,7 @@ import torch
 from sglang.srt.beam_search.batch_tail import is_beam_only_batch
 from sglang.srt.beam_search.logits_capture import capture_pre_sample_logits
 from sglang.srt.configs.draft_parallel import DraftParallelLayout
+from sglang.srt.configs.glm_loop import GLM_LOOP_ARCHITECTURE
 from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadGroup
 from sglang.srt.configs.nemotron_decision import is_nemotron_decision
 from sglang.srt.dllm.overlap import run_overlap as run_dllm_overlap
@@ -599,6 +600,24 @@ class TpModelWorker(BaseTpWorker):
         single_token_read = (
             is_nemotron_decision(self.model_config.hf_config) or is_beam_classifier
         )
+        if (
+            GLM_LOOP_ARCHITECTURE in (self.model_config.hf_config.architectures or ())
+            and isinstance(allocator, SWATokenToKVPoolAllocator)
+            and not allocator.swa_req_ring
+            and kv_shard_size == 1
+            and not is_cp_sharded_padded()
+            and not self.enable_spec
+            and self.dllm_algorithm is None
+            and envs.SGLANG_DECODE_PROJECTION_HEADROOM.get() <= 1
+        ):
+            chunk = get_schedule().chunked_prefill_size or 0
+            window = self.model_runner.sliding_window_size or 0
+            # Overlap can hold two chunks beside the retained window before eviction.
+            single_token_read = (
+                kv_capacity > self.model_config.context_len + 2 * allocator.page_size
+                and 0 < window <= chunk
+                and allocator.size_swa > 2 * chunk + window + allocator.page_size
+            )
         kv_page_overhead = 1
         if single_token_read and isinstance(allocator, BaseTokenToKVPoolAllocator):
             kv_page_overhead = allocator.page_size * kv_shard_size

@@ -2,12 +2,15 @@
 
 import unittest
 from types import SimpleNamespace as NS
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.configs.glm_loop import GLM_LOOP_ARCHITECTURE
+from sglang.srt.environ import envs
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.mem_cache.allocator.page_interleave import PageInterleavePoolAllocator
+from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
 from sglang.srt.mem_cache.kv.layout.mla import MLASubPoolSpec
 from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
@@ -110,7 +113,11 @@ class TestDcpLogicalCapacity(CustomTestCase):
         for config in (
             patch(
                 "sglang.srt.managers.tp_worker.get_schedule",
-                return_value=NS(max_prefill_tokens=16384, max_queued_requests=None),
+                return_value=NS(
+                    max_prefill_tokens=16384,
+                    max_queued_requests=None,
+                    chunked_prefill_size=4096,
+                ),
             ),
         ):
             config.start()
@@ -129,6 +136,36 @@ class TestDcpLogicalCapacity(CustomTestCase):
         self.assertEqual(info[0], 64)
         self.assertEqual(info[4], 64 * 3)
         self.assertEqual(info[5], 64 * 3 - 6)
+
+    def test_glm_loop_prompt_retains_one_output_token(self) -> None:
+        worker = self.make_worker(1)
+        worker.model_config.context_len = 262_144
+        worker.model_config.hf_config.architectures = [GLM_LOOP_ARCHITECTURE]
+        worker.model_runner.sliding_window_size = 128
+        allocator = Mock(spec=SWATokenToKVPoolAllocator, swa_req_ring=False)
+        worker.model_runner.token_to_kv_pool_allocator = allocator
+        for full, window, page, spec, prompt_limit in (
+            (812_032, 81_152, 64, False, 262_143),
+            (262_208, 81_152, 64, False, 262_138),
+            (262_146, 81_152, 1, False, 262_138),
+            (812_032, 4_224, 64, False, 262_138),
+            (812_032, 8_256, 64, False, 262_138),
+            (812_032, 81_152, 64, True, 262_138),
+        ):
+            with self.subTest(full=full, window=window, page=page, spec=spec):
+                allocator.page_size = page
+                worker.model_runner.max_total_num_tokens = full
+                allocator.size_swa = window
+                worker.enable_spec = spec
+                info = TpModelWorker.get_worker_info(worker)
+                self.assertEqual(info[4:6], (262_144, prompt_limit))
+
+        worker.enable_spec = False
+        allocator.page_size = 1
+        worker.model_runner.max_total_num_tokens = 262_147
+        with envs.SGLANG_DECODE_PROJECTION_HEADROOM.override(1.5):
+            info = TpModelWorker.get_worker_info(worker)
+            self.assertEqual(info[4:6], (262_144, 262_138))
 
     def test_decision_worker_reserves_one_output_token(self):
         """Decision keeps full context when KV fits and stays schedulable on a fixed pool."""

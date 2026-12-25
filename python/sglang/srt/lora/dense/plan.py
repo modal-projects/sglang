@@ -15,6 +15,7 @@ from functools import cache
 
 import pydantic
 
+from sglang.srt.layers.quantization.mxfp8_input import batch_invariant_or_deterministic
 from sglang.srt.lora.utils import Phase
 
 logger = logging.getLogger(__name__)
@@ -178,9 +179,10 @@ class _PlansFileModel(pydantic.BaseModel):
     model_config = pydantic.ConfigDict(extra="forbid")
 
     rows: list[_PlanRowModel]
+    _from_override: bool = pydantic.PrivateAttr(default=False)
 
 
-def _read_table(name: str) -> dict | None:
+def _read_table(name: str) -> _PlansFileModel | None:
     from sglang.srt.environ import envs
 
     override_dir = envs.SGLANG_LORA_DENSE_CONFIG_DIR.get()
@@ -192,16 +194,17 @@ def _read_table(name: str) -> dict | None:
                     "dense LoRA table %r loaded from override dir %s", name, directory
                 )
             with open(path) as handle:
-                return json.load(handle)
+                table = _PlansFileModel.model_validate(json.load(handle))
+            table._from_override = directory == override_dir
+            return table
     return None
 
 
 @cache
 def load_plans(architecture: str) -> _PlansFileModel | None:
-    raw = _read_table(f"{architecture}.plans.json")
-    if raw is None:
+    table = _read_table(f"{architecture}.plans.json")
+    if table is None:
         return None
-    table = _PlansFileModel.model_validate(raw)
     for row in table.rows:
         try:
             DensePlan(**row.spec.model_dump())
@@ -216,6 +219,15 @@ class DensePlanTable:
     def __init__(self, architecture: str, max_rank: int) -> None:
         table = load_plans(architecture)
         self._rows = table.rows if table is not None else []
+        if (
+            table is None or not table._from_override
+        ) and batch_invariant_or_deterministic():
+            linear = _PlanRowModel(
+                name="deterministic.linear",
+                kinds=[DenseLoraKind.LINEAR],
+                spec=_PlanSpecModel(overlap=Overlap.A),
+            )
+            self._rows = [linear, *self._rows]
         self._max_rank = max_rank
         self._bounds = sorted(
             {row.max_tokens for row in self._rows if row.max_tokens is not None}

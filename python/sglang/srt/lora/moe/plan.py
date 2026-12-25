@@ -14,6 +14,7 @@ import pydantic
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from sglang.kernels.ops.lora.moe.activation import ActivationFn
+from sglang.srt.layers.quantization.mxfp8_input import batch_invariant_or_deterministic
 from sglang.srt.lora.utils import Phase
 
 logger = logging.getLogger(__name__)
@@ -587,6 +588,7 @@ class _PlansFileModel(pydantic.BaseModel):
     domain: _DomainModel = pydantic.Field(default_factory=_DomainModel)
     scenarios: list[_PlanRowModel] = pydantic.Field(default_factory=list)
     fallback: list[_PlanRowModel]
+    _from_override: bool = pydantic.PrivateAttr(default=False)
 
 
 _CONFIG_DIR = os.path.join(os.path.dirname(__file__), "configs")
@@ -610,7 +612,7 @@ def _validate_tile_ladder(rules: list[_TileRuleModel]) -> None:
         raise ValueError("tile rules must not be shadowed for every rank")
 
 
-def _read_table(name: str) -> dict | None:
+def _read_table(name: str) -> _PlansFileModel | None:
     from sglang.srt.environ import envs
 
     override_dir = envs.SGLANG_LORA_MOE_CONFIG_DIR.get()
@@ -622,16 +624,17 @@ def _read_table(name: str) -> dict | None:
                     "MoE LoRA table %r loaded from override dir %s", name, directory
                 )
             with open(path) as handle:
-                return json.load(handle)
+                table = _PlansFileModel.model_validate(json.load(handle))
+            table._from_override = directory == override_dir
+            return table
     return None
 
 
 @cache
 def _load_plans(architecture: str) -> _PlansFileModel:
-    raw = _read_table(f"{architecture}.plans.json")
-    if raw is None:
+    table = _read_table(f"{architecture}.plans.json")
+    if table is None:
         raise RuntimeError(f"no MoE LoRA plan table for architecture {architecture}")
-    table = _PlansFileModel.model_validate(raw)
     for row in (*table.scenarios, *table.fallback):
         layouts = (row.layout,) if row.layout is not None else ("per_expert", "shared")
         plans = [
@@ -811,4 +814,13 @@ def resolve_plans(
             ),
             tiles=_tile_table(row.tiles, physical_rank),
         )
+    if (
+        is_shared_outer
+        and quant_family == "mxfp8"
+        and vendor == "cutedsl"
+        and not table._from_override
+        and batch_invariant_or_deterministic()
+    ):
+        # One-pass decode skips the BF16 roundings of the weighted rank and delta.
+        selected[Phase.DECODE] = selected[Phase.PREFILL]
     return selected

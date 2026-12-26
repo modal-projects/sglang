@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
-from typing import Callable, Generic, List, Optional, TypeVar
+from typing import Any, Callable, Dict, Generic, List, Optional, Tuple, TypeVar
 
 logger = logging.getLogger(__name__)
 
@@ -151,3 +151,75 @@ class FanOutCommunicator(Generic[T]):
         all_message = [r.message for r in results]
         all_message = " | ".join(all_message)
         return all_success, all_message
+
+
+class KeyedFanOutCommunicator(Generic[T]):
+    """Concurrent fan-out communicator multiplexing in-flight requests by a key."""
+
+    def __init__(
+        self,
+        send: Callable[[Any], None],
+        fan_out: int,
+        key_fn: Callable[[Any], str],
+    ):
+        self._send = send
+        self._fan_out = fan_out
+        self._key_fn = key_fn
+        self._live_senders: Optional[int] = None
+        self._pending: Dict[
+            str, Tuple[asyncio.Event, List[T], List[Optional[int]], int]
+        ] = {}
+
+    async def __call__(self, obj: Any) -> List[T]:
+        key = self._key_fn(obj)
+        assert key not in self._pending, f"duplicate in-flight communicator key: {key}"
+        event = asyncio.Event()
+        values: List[T] = []
+        senders: List[Optional[int]] = []
+        self._pending[key] = (event, values, senders, self._fan_out)
+        try:
+            self._send(obj)
+            await event.wait()
+            return values
+        finally:
+            self._pending.pop(key, None)
+
+    def set_fan_out(self, fan_out: int, live_senders: Optional[int] = None):
+        self._fan_out = fan_out
+        self._live_senders = live_senders
+        for key, (event, values, senders, expected) in list(self._pending.items()):
+            if fan_out < expected:
+                if live_senders is not None:
+                    kept = [
+                        (value, sender)
+                        for value, sender in zip(values, senders)
+                        if sender is None or sender < live_senders
+                    ]
+                    values[:] = [value for value, _ in kept]
+                    senders[:] = [sender for _, sender in kept]
+                self._pending[key] = (event, values, senders, fan_out)
+                if len(values) >= fan_out:
+                    event.set()
+
+    def handle_recv(self, recv_obj: T, sender: Optional[int] = None):
+        key = self._key_fn(recv_obj)
+        entry = self._pending.get(key)
+        if entry is None:
+            logger.debug(
+                "Dropping keyed communicator response without active waiter: %s (key=%s)",
+                type(recv_obj).__name__,
+                key,
+            )
+            return
+        if (
+            sender is not None
+            and self._live_senders is not None
+            and sender >= self._live_senders
+        ):
+            logger.debug("Dropping a reply from retired DP rank %d", sender)
+            return
+        event, values, senders, fan_out = entry
+        values.append(recv_obj)
+        senders.append(sender)
+        if len(values) >= fan_out:
+            event.set()

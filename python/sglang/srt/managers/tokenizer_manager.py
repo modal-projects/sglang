@@ -133,7 +133,6 @@ from sglang.srt.managers.io_struct import (
     FreezeGCReq,
     GenerateReqInput,
     HealthCheckOutput,
-    LoadLoRAAdapterReqInput,
     OpenSessionReqOutput,
     PauseContinueBroadcastReq,
     PauseGenerationReqInput,
@@ -179,7 +178,10 @@ from sglang.srt.managers.req_types import (
     get_request_return_hidden_states_mode,
 )
 from sglang.srt.managers.scheduler_input_blocker import input_blocker_guard_region
-from sglang.srt.managers.tokenizer_control_mixin import TokenizerControlMixin
+from sglang.srt.managers.tokenizer_control_mixin import (
+    _MAX_CONCURRENT_LORA_PREPARES,
+    TokenizerControlMixin,
+)
 from sglang.srt.managers.tokenizer_manager_score_mixin import TokenizerManagerScoreMixin
 from sglang.srt.managers.utils import (
     compute_num_reserved_tokens,
@@ -1283,6 +1285,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Please note that, unlike `model_update_lock`, this does not block inference, allowing
         # LoRA updates and inference to overlap.
         self.lora_update_lock = asyncio.Lock()
+        # Per-adapter lock and concurrency bound for off-lock LoRA prepares.
+        self._lora_name_locks: Dict[str, list] = {}
+        self._lora_prepare_semaphore = asyncio.Semaphore(_MAX_CONCURRENT_LORA_PREPARES)
+        # Refcount of adapters with a queued or active op on lora_update_lock;
+        # non-resident catalog re-points skip the lock unless their own name is in flight.
+        self._lora_ops_in_flight: Dict[str, int] = {}
         # A cache for mapping the lora_name for LoRA adapters that have been loaded at any
         # point to their latest LoRARef objects, so that they can be
         # dynamically loaded if needed for inference
@@ -3877,11 +3885,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             return
 
         async with self.is_pause_cond:
-            self.is_pause = True
-            if obj.mode != "abort":
-                await self._async_dispatch_to_scheduler(obj)
-            else:
-                await self._abort_all_until_unlocked()
+            await self._pause_generation_locked(obj)
+
+    async def _pause_generation_locked(self, obj: PauseGenerationReqInput):
+        self.is_pause = True
+        if obj.mode != "abort":
+            await self._async_dispatch_to_scheduler(obj)
+        else:
+            await self._abort_all_until_unlocked()
 
     async def _abort_all_until_unlocked(self):
         # we are using the model_update_lock to check if there is still on-going requests.
@@ -3900,9 +3911,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             return
 
         async with self.is_pause_cond:
-            self.is_pause = False
-            await self._async_dispatch_to_scheduler(obj)
-            self.is_pause_cond.notify_all()
+            await self._continue_generation_locked(obj)
+
+    async def _continue_generation_locked(self, obj: ContinueGenerationReqInput):
+        self.is_pause = False
+        await self._async_dispatch_to_scheduler(obj)
+        self.is_pause_cond.notify_all()
 
     async def _pause_continue_through_router(
         self, obj: Union[PauseGenerationReqInput, ContinueGenerationReqInput]
@@ -5700,13 +5714,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     "trainer instead of implicitly reloaded."
                 )
             logger.info(f"Reloading evicted adapter: {lora_path}")
-            load_result = await self.load_lora_adapter(
-                LoadLoRAAdapterReqInput(
-                    lora_name=new_lora_ref.lora_name,
-                    lora_path=new_lora_ref.lora_path,
-                    pinned=new_lora_ref.pinned,
-                )
-            )
+            load_result = await self._load_lora_adapter_on_demand(new_lora_ref)
             if (
                 not load_result.success
                 and "already loaded" not in load_result.error_message

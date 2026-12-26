@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import hashlib
 import logging
@@ -12,12 +13,17 @@ import fastapi
 import msgspec
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.lora.lora_config import LoRAConfig
 from sglang.srt.lora.lora_registry import LoRARef
-from sglang.srt.managers.communicator import FanOutCommunicator
+from sglang.srt.managers.communicator import (
+    FanOutCommunicator,
+    KeyedFanOutCommunicator,
+)
 from sglang.srt.managers.io_struct import (
     TENSOR_LORA_PATH,
     AddExternalCorpusReqInput,
     AddExternalCorpusReqOutput,
+    ApplyLoRAAdapterReqInput,
     AttachHiCacheStorageReqInput,
     AttachHiCacheStorageReqOutput,
     BeginWeightUpdateReqInput,
@@ -37,6 +43,7 @@ from sglang.srt.managers.io_struct import (
     DestroyWeightsUpdateGroupReqOutput,
     DetachHiCacheStorageReqInput,
     DetachHiCacheStorageReqOutput,
+    DiscardPreparedLoRAAdapterReqInput,
     DumperControlReqInput,
     DumperControlReqOutput,
     ElasticControlOutput,
@@ -70,6 +77,8 @@ from sglang.srt.managers.io_struct import (
     PdRoleSwitchReqOutput,
     PluginWeightUpdateReqInput,
     PluginWeightUpdateReqOutput,
+    PrepareLoRAAdapterReqInput,
+    PrepareLoRAAdapterReqOutput,
     ProfileReq,
     ProfileReqOutput,
     ProfileReqType,
@@ -97,6 +106,7 @@ from sglang.srt.managers.io_struct import (
     UnloadLoRAAdapterReqOutput,
     UpdateCacheLinkerReqInput,
     UpdateCacheLinkerReqOutput,
+    UpdateLoRAAdapterReqInput,
     UpdateWeightsFromDistributedReqInput,
     UpdateWeightsFromDistributedReqOutput,
     UpdateWeightsFromIPCReqInput,
@@ -129,6 +139,8 @@ if TYPE_CHECKING:
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
 
 logger = logging.getLogger(__name__)
+
+_MAX_CONCURRENT_LORA_PREPARES = 4
 
 # Declarative spec: (attr_name_prefix, response_type[, mode])
 # Each entry creates self.{prefix}_communicator and registers
@@ -170,6 +182,7 @@ _COMMUNICATOR_SPECS = [
     ("end_weight_update", EndWeightUpdateReqOutput),
     ("plugin_weight_update", PluginWeightUpdateReqOutput),
     ("update_lora_adapter", LoRAUpdateOutput),
+    ("prepare_lora_adapter", PrepareLoRAAdapterReqOutput, "keyed_prepare_id"),
     ("dumper_control", DumperControlReqOutput),
     ("scale_elastic_ep", ScaleElasticEPReqOutput),
     ("rpc", RpcReqOutput),
@@ -227,6 +240,10 @@ def check_one_payload_per_engine_rank(payloads: List[bytes]) -> None:
         )
 
 
+class _LoRAPrepareUnsupported(ValueError):
+    """The server cannot read adapters while serving: its layout or its config."""
+
+
 class TokenizerControlMixin:
     """Mixin for TokenizerManager's control-plane operations (weights, cache, lora,
     profile, internal state, etc.) -- everything that talks to the scheduler via
@@ -239,11 +256,18 @@ class TokenizerControlMixin:
         for spec in _COMMUNICATOR_SPECS:
             name, resp_type = spec[0], spec[1]
             mode = spec[2] if len(spec) > 2 else "queueing"
-            comm = FanOutCommunicator(
-                self._dispatch_to_scheduler,
-                get_parallel().num_dp_ranks,
-                mode,
-            )
+            if mode == "keyed_prepare_id":
+                comm = KeyedFanOutCommunicator(
+                    self._dispatch_to_scheduler,
+                    get_parallel().num_dp_ranks,
+                    key_fn=lambda obj: obj.prepare_id,
+                )
+            else:
+                comm = FanOutCommunicator(
+                    self._dispatch_to_scheduler,
+                    get_parallel().num_dp_ranks,
+                    mode,
+                )
             setattr(self, f"{name}_communicator", comm)
             dispatch_pairs.append((resp_type, comm.handle_recv))
             self._control_communicator_by_type[resp_type] = comm
@@ -644,7 +668,7 @@ class TokenizerControlMixin:
         """Drop deferred publications after an aborted or failed session: the
         backends must forget the zeroed identities the names never served."""
         pending, self._pending_lora_publications = self._pending_lora_publications, {}
-        async with self.lora_update_lock:
+        async with self._acquire_lora_update_lock(*pending):
             for ref in pending.values():
                 self.pending_lora_unloads[ref.lora_name] = ref.lora_id
                 result = _merge_lora_update_results(
@@ -666,7 +690,7 @@ class TokenizerControlMixin:
     async def _publish_pending_adapters(self: TokenizerManager) -> None:
         """Commit deferred publications: the names become servable atomically."""
         pending, self._pending_lora_publications = self._pending_lora_publications, {}
-        async with self.lora_update_lock:
+        async with self._acquire_lora_update_lock(*pending):
             for name, ref in pending.items():
                 await self.lora_registry.register(ref)
                 self.lora_ref_cache[name] = ref
@@ -931,7 +955,7 @@ class TokenizerControlMixin:
                 obj.lora_path,
             )
 
-            async with self.lora_update_lock:
+            async with self._acquire_lora_update_lock(obj.lora_name):
                 if obj.lora_name in self.pending_lora_unloads:
                     raise ValueError(
                         f"LoRA adapter '{obj.lora_name}' has an incomplete unload. "
@@ -945,10 +969,8 @@ class TokenizerControlMixin:
                             f"LoRA adapter '{obj.lora_name}' is awaiting publication; "
                             "commit or abort its session before loading over it."
                         )
-                # A same-name adapter keeps its lora_id under upsert; otherwise
-                # the ref mints a new one.
                 new_adapter, reused = await self.lora_registry.register_or_reuse(
-                    LoRARef(
+                    self._catalog_ref(
                         lora_name=obj.lora_name,
                         lora_path=obj.lora_path,
                         pinned=obj.pinned,
@@ -989,6 +1011,360 @@ class TokenizerControlMixin:
                 success=False,
                 error_message=str(e),
             )
+
+    async def update_lora_adapter(
+        self: TokenizerManager,
+        obj: UpdateLoRAAdapterReqInput,
+        _: Optional[fastapi.Request] = None,
+    ) -> LoadLoRAAdapterReqOutput:
+        """Load an adapter, or replace a loaded one's weights, read while serving."""
+        self.auto_create_handle_loop()
+
+        try:
+            _check_lora_update_supported()
+            return await self._update_lora_adapter(obj)
+        except ValueError as e:
+            return LoadLoRAAdapterReqOutput(
+                success=False,
+                error_message=str(e),
+            )
+
+    @contextlib.contextmanager
+    def _track_lora_ops(self: TokenizerManager, *lora_names: str):
+        in_flight = self.__dict__.setdefault("_lora_ops_in_flight", {})
+        for name in lora_names:
+            in_flight[name] = in_flight.get(name, 0) + 1
+        try:
+            yield
+        finally:
+            for name in lora_names:
+                remaining = in_flight[name] - 1
+                if remaining:
+                    in_flight[name] = remaining
+                else:
+                    del in_flight[name]
+
+    @contextlib.asynccontextmanager
+    async def _acquire_lora_update_lock(self: TokenizerManager, *lora_names: str):
+        with self._track_lora_ops(*lora_names):
+            async with self.lora_update_lock:
+                yield
+
+    @contextlib.asynccontextmanager
+    async def _acquire_lora_name_lock(self: TokenizerManager, lora_name: str):
+        locks = self.__dict__.setdefault("_lora_name_locks", {})
+        entry = locks.get(lora_name)
+        if entry is None:
+            entry = [asyncio.Lock(), 0]
+            locks[lora_name] = entry
+        entry[1] += 1
+        try:
+            async with entry[0]:
+                yield
+        finally:
+            entry[1] -= 1
+            if entry[1] == 0:
+                del locks[lora_name]
+
+    def _get_lora_prepare_semaphore(self: TokenizerManager) -> asyncio.Semaphore:
+        sem = self.__dict__.get("_lora_prepare_semaphore")
+        if sem is None:
+            sem = asyncio.Semaphore(_MAX_CONCURRENT_LORA_PREPARES)
+            self._lora_prepare_semaphore = sem
+        return sem
+
+    def _discard_prepared_lora_adapter(
+        self: TokenizerManager, prepare_id: str
+    ) -> None:
+        if (
+            hasattr(self, "send_to_scheduler")
+            or "_dispatch_to_scheduler" in self.__dict__
+        ):
+            self._dispatch_to_scheduler(
+                DiscardPreparedLoRAAdapterReqInput(prepare_id=prepare_id)
+            )
+
+    def _repoint_non_resident_lora(
+        self: TokenizerManager, obj: UpdateLoRAAdapterReqInput
+    ) -> LoadLoRAAdapterReqOutput:
+        # Residency is the engine's: an adapter not loaded is only re-pointed,
+        # and the next request naming it loads the new version.
+        self._check_lora_config(lora_name=obj.lora_name, lora_path=obj.lora_path)
+        adapter = self._catalog_ref(
+            lora_name=obj.lora_name, lora_path=obj.lora_path, pinned=obj.pinned
+        )
+        self.lora_ref_cache[obj.lora_name] = adapter
+        return LoadLoRAAdapterReqOutput(success=True)
+
+    async def _load_lora_adapter_on_demand(
+        self: TokenizerManager, lora_ref: LoRARef
+    ) -> LoadLoRAAdapterReqOutput:
+        """Load an adapter a request names, while serving if the server can."""
+        # The update resolves the name by upsert, which several tokenizer workers
+        # cannot do consistently (_validate_lora_upsert_supported).
+        with self._track_lora_ops(lora_ref.lora_name):
+            if get_serving().tokenizer_worker_num == 1:
+                try:
+                    return await self._update_lora_adapter(
+                        UpdateLoRAAdapterReqInput(
+                            lora_name=lora_ref.lora_name,
+                            lora_path=lora_ref.lora_path,
+                            pinned=bool(lora_ref.pinned),
+                        ),
+                        new_name_only=True,
+                    )
+                except _LoRAPrepareUnsupported:
+                    pass
+                except ValueError as e:
+                    return LoadLoRAAdapterReqOutput(
+                        success=False, error_message=str(e)
+                    )
+            # Re-read the catalog in case a re-point landed before fallback.
+            current = self.lora_ref_cache.get(lora_ref.lora_name, lora_ref)
+            return await self.load_lora_adapter(
+                LoadLoRAAdapterReqInput(
+                    lora_name=current.lora_name,
+                    lora_path=current.lora_path,
+                    pinned=current.pinned,
+                )
+            )
+
+    async def _update_lora_adapter(
+        self: TokenizerManager,
+        obj: UpdateLoRAAdapterReqInput,
+        new_name_only: bool = False,
+    ) -> LoadLoRAAdapterReqOutput:
+        """Prepare on every rank while serving, then switch every rank at one step."""
+        logger.info(
+            "Start update Lora adapter. Lora name=%s, path=%s",
+            obj.lora_name,
+            obj.lora_path,
+        )
+        # Non-resident catalog re-points touch neither the prepare worker nor the
+        # scheduler, so skip lora_update_lock unless this adapter already has a
+        # locked op queued or running (or is pending unload/publication).
+        in_flight = self.__dict__.setdefault("_lora_ops_in_flight", {})
+        if (
+            not new_name_only
+            and not obj.pinned
+            and obj.lora_name not in in_flight
+            and obj.lora_name not in self.pending_lora_unloads
+            and obj.lora_name not in self._pending_lora_publications
+            and obj.lora_name not in self.lora_registry.get_all_adapters()
+        ):
+            self._validate_lora_upsert_supported()
+            return self._repoint_non_resident_lora(obj)
+
+        with self._track_lora_ops(obj.lora_name):
+            async with self._acquire_lora_name_lock(obj.lora_name):
+                async with self.lora_update_lock:
+                    self._check_lora_update_allowed(obj.lora_name)
+                    adapter, reused = await self.lora_registry.register_or_reuse(
+                        self._catalog_ref(
+                            lora_name=obj.lora_name,
+                            lora_path=obj.lora_path,
+                            pinned=obj.pinned,
+                        ),
+                        upsert=True,
+                    )
+                    if reused and new_name_only:
+                        return LoadLoRAAdapterReqOutput(success=True)
+                    if not reused and not new_name_only and not obj.pinned:
+                        return self._repoint_non_resident_lora(obj)
+                    if reused and get_parallel().pp_size > 1:
+                        raise ValueError(
+                            "Replacing LoRA weights is not supported with pipeline parallelism"
+                        )
+                    load = LoadLoRAAdapterReqInput(
+                        lora_name=obj.lora_name,
+                        lora_path=obj.lora_path,
+                        pinned=obj.pinned,
+                        lora_id=adapter.lora_id,
+                        # A new name loads with ordinary failure cleanup: it has no readers
+                        # whose weights could disagree across ranks.
+                        upsert=reused,
+                    )
+
+                prepare_id = uuid.uuid4().hex
+                # Prepare outside the global lora_update_lock so distinct adapters
+                # pipeline concurrently while same-name updates stay serialized.
+                async with self._get_lora_prepare_semaphore():
+                    # Shielded: a cancelled caller still takes its own replies, which would
+                    # otherwise reach the next caller.
+                    t_prepare0 = time.perf_counter()
+                    prepare_task = asyncio.create_task(
+                        self.prepare_lora_adapter_communicator(
+                            PrepareLoRAAdapterReqInput(load=load, prepare_id=prepare_id)
+                        )
+                    )
+                    try:
+                        replies = await asyncio.shield(prepare_task)
+                    except BaseException:
+
+                        def _discard_on_done(
+                            task: asyncio.Task, _pid: str = prepare_id
+                        ) -> None:
+                            if task.cancelled() or task.exception() is not None:
+                                return
+                            if any(r.prepared for r in task.result()):
+                                self._discard_prepared_lora_adapter(_pid)
+
+                        prepare_task.add_done_callback(_discard_on_done)
+                        raise
+                    prepare_s = time.perf_counter() - t_prepare0
+                not_prepared = [r for r in replies if not r.prepared]
+                if not_prepared:
+                    reasons = " | ".join(dict.fromkeys(r.message for r in not_prepared))
+                    error = (
+                        _LoRAPrepareUnsupported
+                        if any(r.unsupported for r in not_prepared)
+                        else ValueError
+                    )
+                    raise error(
+                        f"LoRA adapter '{obj.lora_name}' was not prepared while serving; "
+                        f"nothing changed. {reasons}"
+                    )
+
+                # TODO: scope pause_mode="retract" to requests running adapter.lora_id
+                # rather than engine-wide retraction if multi-LoRA ever needs retract.
+                retract = reused and obj.pause_mode == "retract"
+                prepared_held = True
+                try:
+                    async with contextlib.AsyncExitStack() as stack:
+                        if retract:
+                            # Take is_pause_cond first: an abort pause holds it until
+                            # requests drop the model lock, and an evicted adapter's
+                            # reload holds that lock while it waits.
+                            await stack.enter_async_context(self.is_pause_cond)
+                        await stack.enter_async_context(self.lora_update_lock)
+                        self._check_lora_update_allowed(obj.lora_name)
+                        current_id = await self.lora_registry.get_lora_id(obj.lora_name)
+                        if reused:
+                            if current_id != adapter.lora_id:
+                                raise ValueError(
+                                    f"LoRA adapter '{obj.lora_name}' changed while it was being "
+                                    "prepared; nothing changed."
+                                )
+                        else:
+                            if current_id is not None:
+                                if new_name_only:
+                                    return LoadLoRAAdapterReqOutput(success=True)
+                                raise ValueError(
+                                    f"LoRA adapter '{obj.lora_name}' changed while it was being "
+                                    "prepared; nothing changed."
+                                )
+                        prepared_held = False
+                        return await self._switch_to_prepared_lora_adapter(
+                            obj,
+                            adapter,
+                            reused,
+                            load,
+                            prepare_id,
+                            retract=retract,
+                            prepare_s=prepare_s,
+                        )
+                finally:
+                    if prepared_held:
+                        self._discard_prepared_lora_adapter(prepare_id)
+
+    async def _switch_to_prepared_lora_adapter(
+        self: TokenizerManager,
+        obj: UpdateLoRAAdapterReqInput,
+        adapter: LoRARef,
+        reused: bool,
+        load: LoadLoRAAdapterReqInput,
+        prepare_id: str,
+        retract: bool,
+        prepare_s: float = 0.0,
+    ) -> LoadLoRAAdapterReqOutput:
+        """Switch to prepare_id's adapter and record it; needs lora_update_lock."""
+        t_switch0 = time.perf_counter()
+        rank_results = await self._switch_lora_adapter_on_ranks(
+            ApplyLoRAAdapterReqInput(
+                load=load,
+                prepare_id=prepare_id,
+                weight_version=obj.weight_version,
+            ),
+            retract,
+        )
+        switch_s = time.perf_counter() - t_switch0
+        result = _merge_lora_update_results(rank_results)
+        result.timings = {"prepare_s": prepare_s, "switch_s": switch_s}
+        if result.success:
+            self._update_weight_version_if_provided(obj.weight_version)
+            if reused:
+                await self.lora_registry.refresh(adapter)
+            else:
+                await self.lora_registry.register(adapter)
+            self.lora_ref_cache[obj.lora_name] = adapter
+        elif (
+            not reused
+            and obj.lora_name not in self.lora_registry.get_all_adapters()
+            and _lora_load_needs_cleanup(rank_results, obj.lora_name)
+        ):
+            self.pending_lora_unloads[obj.lora_name] = adapter.lora_id
+
+        for evicted in await self._evict_lru_over_cap():
+            del result.loaded_adapters[evicted]
+
+        return result
+
+    def _catalog_ref(
+        self: TokenizerManager, lora_name: str, lora_path: str, pinned: Optional[bool]
+    ) -> LoRARef:
+        defined = self.lora_ref_cache.get(lora_name)
+        identity = {} if defined is None else {"lora_id": defined.lora_id}
+        return LoRARef(
+            lora_name=lora_name, lora_path=lora_path, pinned=pinned, **identity
+        )
+
+    def _check_lora_config(
+        self: TokenizerManager, lora_name: str, lora_path: str
+    ) -> None:
+        max_lora_rank = get_lora().max_lora_rank
+        rank = LoRAConfig(lora_path).r
+        if max_lora_rank is not None and rank > max_lora_rank:
+            raise ValueError(
+                f"LoRA adapter '{lora_name}' at {lora_path} has rank {rank}, above "
+                f"--max-lora-rank {max_lora_rank}"
+            )
+
+    def _check_lora_update_allowed(self: TokenizerManager, lora_name: str) -> None:
+        if lora_name in self.pending_lora_unloads:
+            raise ValueError(
+                f"LoRA adapter '{lora_name}' has an incomplete unload. "
+                "Retry the unload before loading it again."
+            )
+        self._validate_lora_upsert_supported()
+        if lora_name in self._pending_lora_publications:
+            raise ValueError(
+                f"LoRA adapter '{lora_name}' is awaiting publication; "
+                "commit or abort its session before updating it."
+            )
+
+    async def _switch_lora_adapter_on_ranks(
+        self: TokenizerManager, apply: ApplyLoRAAdapterReqInput, retract: bool
+    ) -> List[LoRAUpdateOutput]:
+        """Switch every rank at one step; a retract needs is_pause_cond held."""
+        if not retract:
+            return await self.update_lora_adapter_communicator(apply)
+        if self.is_pause:
+            # A pause someone else started stays theirs, cache policy included.
+            return await self.update_lora_adapter_communicator(apply)
+        try:
+            await self._pause_generation_locked(PauseGenerationReqInput(mode="retract"))
+            flushed = await self.flush_cache()
+            if not flushed.success:
+                self._discard_prepared_lora_adapter(apply.prepare_id)
+                return [
+                    LoRAUpdateOutput(
+                        success=False,
+                        error_message=f"Cache not flushed: {flushed.message}",
+                    )
+                ]
+            return await self.update_lora_adapter_communicator(apply)
+        finally:
+            await self._continue_generation_locked(ContinueGenerationReqInput())
 
     async def _evict_lru_over_cap(self: TokenizerManager) -> list:
         """Unload LRU adapters until the registry is back under
@@ -1089,7 +1465,7 @@ class TokenizerControlMixin:
                     "character separates the adapter name from the tensor key in "
                     "streamed weight updates."
                 )
-            async with self.lora_update_lock:
+            async with self._acquire_lora_update_lock(obj.lora_name):
                 if obj.lora_name in self.pending_lora_unloads:
                     raise ValueError(
                         f"LoRA adapter '{obj.lora_name}' has an incomplete unload. "
@@ -1182,15 +1558,24 @@ class TokenizerControlMixin:
                     "abort its weight-update session instead of unloading it."
                 )
 
-            async with self.lora_update_lock:
-                result = await self._unload_lora_adapter_locked(obj)
-                # Explicit unload is a DELETE: drop the reload-catalog entry too.
-                # The max_loaded_loras LRU loop calls _unload_lora_adapter_locked
-                # directly — an EVICT — and must keep the entry so disk-backed
-                # adapters can be implicitly reloaded later.
-                if result.success:
-                    self.lora_ref_cache.pop(obj.lora_name, None)
-                return result
+            async with self._acquire_lora_name_lock(obj.lora_name):
+                async with self._acquire_lora_update_lock(obj.lora_name):
+                    loaded = (
+                        obj.lora_name in self.pending_lora_unloads
+                        or await self.lora_registry.get_lora_id(obj.lora_name)
+                        is not None
+                    )
+                    if loaded or obj.lora_name not in self.lora_ref_cache:
+                        result = await self._unload_lora_adapter_locked(obj)
+                    else:
+                        result = UnloadLoRAAdapterReqOutput(success=True)
+                    # Explicit unload is a DELETE: drop the reload-catalog entry too.
+                    # The max_host_loras LRU loop calls _unload_lora_adapter_locked
+                    # directly — an EVICT — and must keep the entry so disk-backed
+                    # adapters can be implicitly reloaded later.
+                    if result.success:
+                        self.lora_ref_cache.pop(obj.lora_name, None)
+                    return result
         except ValueError as e:
             return UnloadLoRAAdapterReqOutput(success=False, error_message=str(e))
 

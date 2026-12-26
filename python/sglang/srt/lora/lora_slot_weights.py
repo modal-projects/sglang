@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import bisect
 import math
+import os
 from typing import TYPE_CHECKING, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 import msgspec
@@ -45,9 +46,22 @@ class AdapterFileTensor(msgspec.Struct, frozen=True):
 
 
 def adapter_files(path: str, load_config: LoadConfig) -> Optional[List[str]]:
-    """The safetensors files the default loader reads; None if others or no mmap."""
+    """The safetensors (or .safetensors.bpxz delta) files the prepare loader reads."""
     if get_model().weight_loader_disable_mmap:
         return None
+    if os.path.isdir(path):
+        bpxz = sorted(
+            os.path.join(path, name)
+            for name in os.listdir(path)
+            if name.endswith(".safetensors.bpxz")
+        )
+        if bpxz:
+            plain = sorted(
+                os.path.join(path, name)
+                for name in os.listdir(path)
+                if name.endswith(".safetensors")
+            )
+            return sorted(plain + bpxz)
     _, files, use_safetensors = DefaultModelLoader(load_config)._prepare_weights(
         path, None, True
     )

@@ -27,7 +27,10 @@ from sglang.srt.managers.load_snapshot import ShmLoadSnapshotWriter
 from sglang.srt.managers.utils import compute_num_reserved_tokens
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
-from sglang.srt.observability.metrics_collector import tokenizer_metric_labels
+from sglang.srt.observability.metrics_collector import (
+    priority_metrics_enabled,
+    tokenizer_metric_labels,
+)
 from sglang.srt.observability.request_logger import (
     WHITELISTED_HEADERS,
     RequestLogger,
@@ -460,7 +463,7 @@ def _build_metrics_config(ext: ModuleType):
         # directory (set before the schedulers start); `/metrics` merges them.
         multiproc_dir=os.environ["PROMETHEUS_MULTIPROC_DIR"],
         labels=tokenizer_metric_labels(),
-        priority_label=get_schedule().enable_priority_scheduling,
+        priority_label=priority_metrics_enabled(),
         bucket_time_to_first_token=obs.bucket_time_to_first_token,
         bucket_inter_token_latency=obs.bucket_inter_token_latency,
         bucket_e2e_request_latency=obs.bucket_e2e_request_latency,

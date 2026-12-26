@@ -78,6 +78,10 @@ class Observability(msgspec.Struct):
         bool,
         "Enable --enable-metrics-for-all-schedulers when you want schedulers on all TP ranks (not just TP 0) to record request metrics separately. This is especially useful when dp_attention is enabled, as otherwise all metrics appear to come from TP 0.",
     ] = False
+    disable_priority_metrics: A[
+        bool,
+        "Disable per-priority Prometheus metric labels even when --enable-priority-scheduling is enabled. Totals continue to be reported without the priority label, avoiding unbounded metric cardinality for high-cardinality integer priorities.",
+    ] = False
     load_snapshot_publish_interval: A[
         int,
         "Publish load snapshot to shared memory every N decode iterations. Prefill and idle always publish immediately.",

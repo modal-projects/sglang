@@ -413,7 +413,7 @@ class SchedulerDllmMixin:
         )
 
         new_batch.prefill_stats = PrefillStats.from_adder(
-            adder, running_batch.reqs, self.enable_priority_scheduling
+            adder, running_batch.reqs, self.enable_priority_metrics
         )
 
         return new_batch

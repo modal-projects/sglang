@@ -370,7 +370,7 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         self.enable_hierarchical_cache = enable_hierarchical_cache
         self.enable_streaming_session = enable_streaming_session
         self.last_log_time = time.perf_counter()
-        self._known_priorities: Set[int] = set()
+        self._active_priorities: Dict[Gauge, Set[Optional[int]]] = {}
         # Window pool series carry the window's name (`window_<length>`); a
         # custom label of that name is overridden on them (`_log_window_gauge`).
         window_labelnames = [name for name in labels if name != "window"] + ["window"]
@@ -1478,7 +1478,7 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
                 "pp_rank": parallel.pp_rank,
                 "moe_ep_rank": parallel.moe_ep_rank,
             }
-            if enable_priority_scheduling:
+            if priority_metrics_enabled(enable_priority_scheduling):
                 labels["priority"] = ""
             if parallel.dp_rank is not None:
                 labels["dp_rank"] = parallel.dp_rank
@@ -1514,17 +1514,27 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
 
     def _log_gauge_queue_count(self, gauge: Gauge, data: QueueCount) -> None:
         # Log a QueueCount to gauge: total under default labels, per-priority breakdown under priority="<int>".
-        # NOTE: When priority scheduling is enabled, the total is recorded under
+        # NOTE: When priority metrics are enabled, the total is recorded under
         # priority="" (the default label value). Per-priority breakdowns are recorded
         # with priority="<int>". Grafana queries should use priority="" for totals.
         gauge.labels(**self.labels).set(data.total)
-        if data.by_priority is not None:
-            self._known_priorities.update(data.by_priority.keys())
-            for priority in self._known_priorities:
-                value = data.by_priority.get(priority, 0)
+        if data.by_priority is None or "priority" not in self.labels:
+            return
+        active = {p for p, v in data.by_priority.items() if v}
+        prev = self._active_priorities.get(gauge)
+        if prev:
+            for priority in prev - active:
                 labels = dict(self.labels)
                 labels["priority"] = str(priority)
-                gauge.labels(**labels).set(value)
+                gauge.labels(**labels).set(0)
+        for priority in active:
+            labels = dict(self.labels)
+            labels["priority"] = str(priority)
+            gauge.labels(**labels).set(data.by_priority[priority])
+        if active:
+            self._active_priorities[gauge] = active
+        elif prev:
+            self._active_priorities.pop(gauge, None)
 
     def _log_histogram(self, histogram, data: Union[int, float]) -> None:
         histogram.labels(**self.labels).observe(data)
@@ -1933,6 +1943,18 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         )
 
 
+def priority_metrics_enabled(
+    enable_priority_scheduling: Optional[bool] = None,
+) -> bool:
+    """Whether per-priority Prometheus metric labels should be emitted."""
+    if enable_priority_scheduling is None:
+        enable_priority_scheduling = get_schedule().enable_priority_scheduling
+    return (
+        enable_priority_scheduling
+        and not get_observability().disable_priority_metrics
+    )
+
+
 def tokenizer_metric_labels() -> Dict[str, str]:
     """The labels on every ``TokenizerMetricsCollector`` metric. The priority
     and custom labels start empty; each request fills them in."""
@@ -1942,7 +1964,7 @@ def tokenizer_metric_labels() -> Dict[str, str]:
             get_disagg().disaggregation_mode
         ),
     }
-    if get_schedule().enable_priority_scheduling:
+    if priority_metrics_enabled():
         labels["priority"] = ""
     for label in get_observability().tokenizer_metrics_allowed_custom_labels or ():
         labels[label] = ""

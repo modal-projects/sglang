@@ -625,6 +625,10 @@ class Scheduler(
         self.lora_prepare_address = lora_prepare_node_address(port_args.instance_id)
         self.schedule_policy = get_schedule().schedule_policy
         self.enable_priority_scheduling = get_schedule().enable_priority_scheduling
+        self.enable_priority_metrics = (
+            self.enable_priority_scheduling
+            and not get_observability().disable_priority_metrics
+        )
         self.abort_on_priority_when_disabled = (
             get_schedule().abort_on_priority_when_disabled
         )
@@ -972,7 +976,7 @@ class Scheduler(
     def init_metrics_collector(self) -> None:
         self.metrics_collector_context = SchedulerMetricsCollector.init_new(
             server_args=self.server_args,
-            enable_priority_scheduling=self.enable_priority_scheduling,
+            enable_priority_scheduling=self.enable_priority_metrics,
             enable_lora=self.enable_lora,
             enable_hierarchical_cache=self.enable_hierarchical_cache,
         )
@@ -5831,7 +5835,7 @@ class Scheduler(
         new_batch.prefill_stats = PrefillStats.from_adder(
             adder,
             running_batch.reqs,
-            self.enable_priority_scheduling,
+            self.enable_priority_metrics,
             num_pending_tokens=self.load_inquirer._get_num_pending_tokens(
                 chunk_deduct=(
                     self.chunked_req.extend_len if self.chunked_req is not None else 0

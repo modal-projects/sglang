@@ -263,6 +263,14 @@ class SchedulerMetricsReporter:
         # cache_hit_rate stats keep their per-report semantics.
         self.recent_cache_hit_rate = 0.0
 
+    @property
+    def _priority_metrics_enabled(self) -> bool:
+        return getattr(
+            self.scheduler,
+            "enable_priority_metrics",
+            self.scheduler.enable_priority_scheduling,
+        )
+
     def _current_gen_throughput(self, now: float) -> float:
         """last_gen_throughput, decayed to 0 once decode-stats stop arriving.
 
@@ -830,7 +838,7 @@ class SchedulerMetricsReporter:
                     num_write_bytes_per_gpu=write_bytes,
                 )
 
-            priority_enabled = self.scheduler.enable_priority_scheduling
+            priority_enabled = self._priority_metrics_enabled
             effective_input_tokens = (
                 prefill_stats.log_input_tokens
                 - prefill_stats.reprocessed_log_input_tokens
@@ -1022,7 +1030,7 @@ class SchedulerMetricsReporter:
                 spec_num_draft_tokens = spec_snapshot["num_draft_tokens"]
 
         if self.scheduler.disaggregation_mode == DisaggregationMode.DECODE:
-            self._update_decode_queue_stats(self.scheduler.enable_priority_scheduling)
+            self._update_decode_queue_stats(self._priority_metrics_enabled)
             msg += f"pre-allocated usage: {self.scheduler.disagg_decode_prealloc_queue.num_tokens_pre_allocated / self.scheduler.max_total_num_tokens:.2f}, "
             msg += f"#prealloc-req: {len(self.scheduler.disagg_decode_prealloc_queue.queue)}, "
             msg += f"#transfer-req: {len(self.scheduler.disagg_decode_transfer_queue.queue)}, "
@@ -1072,7 +1080,7 @@ class SchedulerMetricsReporter:
         if self.is_stats_logging_rank:
             logger.info(msg)
         if self.current_scheduler_metrics_enabled:
-            priority_enabled = self.scheduler.enable_priority_scheduling
+            priority_enabled = self._priority_metrics_enabled
 
             # Basics
             self.stats.num_running_reqs = QueueCount.from_reqs(
@@ -1542,7 +1550,7 @@ class SchedulerMetricsReporter:
             self.scheduler.pool_stats_observer.session_held_tokens()
         )
 
-        priority_enabled = self.scheduler.enable_priority_scheduling
+        priority_enabled = self._priority_metrics_enabled
         self.stats.num_running_reqs = QueueCount.from_reqs(
             self.scheduler.running_batch.reqs, priority_enabled
         )

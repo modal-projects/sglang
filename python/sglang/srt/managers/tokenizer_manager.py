@@ -986,6 +986,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.max_req_len = None
         self.max_req_input_len = None
         self.enable_priority_scheduling = get_schedule().enable_priority_scheduling
+        self.enable_priority_metrics = (
+            self.enable_priority_scheduling
+            and not get_observability().disable_priority_metrics
+        )
         self.default_priority_value = get_schedule().default_priority_value
         self.num_reserved_tokens = compute_num_reserved_tokens()
         self.validate_total_tokens = True
@@ -4935,7 +4939,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         labels = dict(self.metrics_collector.labels)
         if custom_labels:
             labels.update(custom_labels)
-        if self.enable_priority_scheduling:
+        if (
+            getattr(self, "enable_priority_metrics", self.enable_priority_scheduling)
+            and "priority" in self.metrics_collector.labels
+        ):
             priority = getattr(state.obj, "priority", None)
             if priority is not None:
                 labels["priority"] = str(priority)
